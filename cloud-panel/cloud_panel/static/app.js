@@ -37,7 +37,9 @@ inspectorToggle?.addEventListener("click", () => {
   const open = cloudInspector.hidden;
   cloudInspector.hidden = !open;
   inspectorToggle.setAttribute("aria-expanded", open ? "true" : "false");
-  inspectorToggle.textContent = open ? "Masquer les informations du cloud" : "Afficher les informations du cloud";
+  inspectorToggle.setAttribute("aria-label", open ? "Masquer les informations du cloud" : "Afficher les informations du cloud");
+  const inspectorLabel = qs(".inspector-toggle-label", inspectorToggle);
+  if (inspectorLabel) inspectorLabel.textContent = open ? "Masquer les informations du cloud" : "Afficher les informations du cloud";
 });
 
 function rt(p) { return p === "/" ? BASE : `${PP}${p.startsWith("/") ? p : "/" + p}`; }
@@ -424,19 +426,54 @@ function refreshAfterMutation() {
 }
 
 // ── Navigation ──
-function navigate(p) {
+function applyUrlState() {
+  const u = new URL(window.location.href);
+  S.path = u.searchParams.get("path") || "";
+  S.search = u.searchParams.get("search") || "";
+  S.view = ["files", "history", "links", "stats", "trash"].includes(u.searchParams.get("view"))
+    ? u.searchParams.get("view")
+    : "files";
+  S.sortKey = ["name", "size", "date", "type", "created"].includes(u.searchParams.get("sort")) ? u.searchParams.get("sort") : "name";
+  S.sortDir = u.searchParams.get("direction") === "desc" ? "desc" : "asc";
+  S.page = Math.max(1, Number.parseInt(u.searchParams.get("page") || "1", 10) || 1);
+  S.viewMode = u.searchParams.get("viewmode") === "grid" ? "grid" : "list";
+  S.globalSearch = Boolean(u.searchParams.get("global"));
+  const searchInput = $("searchInput");
+  if (searchInput) searchInput.value = S.search;
+  const globalSearch = $("globalSearch");
+  if (globalSearch) globalSearch.checked = S.globalSearch;
+}
+
+function rememberScrollPosition() {
+  const state = window.history.state;
+  if (state && typeof state === "object") {
+    window.history.replaceState({ ...state, scrollY: window.scrollY }, "", window.location.href);
+  }
+}
+
+function navigate(p, { push = true } = {}) {
   clearTimeout(S.searchTimer);
-  if (p !== S.path) S.directoryFingerprint = null;
+  const changedPath = p !== S.path;
+  const changedView = S.view !== "files";
+  if (push && (changedPath || changedView)) rememberScrollPosition();
+  if (changedPath) S.directoryFingerprint = null;
   S.view = "files"; S.path = p; S.page = 1; S.hasMore = true; S.selected = new Set(); S.selectedItems = new Map(); S.focusedIdx = -1; S.selectionMode = false;
-  ["files","history","links","stats"].forEach(x => { const el = $(x + "View"); if (el) el.hidden = x !== "files"; });
-  qsa(".sidebar-link").forEach(b => b.classList.toggle("active", b.dataset.nav === "files"));
-  updateUrl();
+  ["files","history","links","stats","trash"].forEach(x => { const el = $(x + "View"); if (el) el.hidden = x !== "files"; });
+  qsa(".cloud-view-nav .nav-btn").forEach(b => {
+    const isActive = b.dataset.nav === "files" || b.dataset.nav === "root";
+    b.classList.toggle("active", isActive);
+    b.setAttribute("aria-selected", String(isActive));
+  });
+  $("cloudViewsMenu")?.classList.remove("active");
+  const viewLabel = $("cloudViewMoreLabel");
+  if (viewLabel) viewLabel.textContent = "Vues";
+  updateUrl({ push: push && (changedPath || changedView) });
   renderBreadcrumb();
   loadFiles({ reason: "navigation" });
   stopEvents();
   connectEvents();
 }
-function updateUrl() {
+function updateUrl({ push = false } = {}) {
   const u = new URL(window.location.href);
   if (S.path) u.searchParams.set("path", S.path); else u.searchParams.delete("path");
   u.searchParams.set("view", S.view);
@@ -446,7 +483,9 @@ function updateUrl() {
   if (S.sortKey !== "name") u.searchParams.set("sort", S.sortKey); else u.searchParams.delete("sort");
   if (S.sortDir !== "asc") u.searchParams.set("direction", S.sortDir); else u.searchParams.delete("direction");
   if (S.page > 1) u.searchParams.set("page", String(S.page)); else u.searchParams.delete("page");
-  window.history.replaceState({}, "", u.toString());
+  const state = { cloud: true, scrollY: push ? 0 : window.scrollY };
+  const method = push ? "pushState" : "replaceState";
+  window.history[method](state, "", u.toString());
 }
 
 // ── Load files ──
@@ -753,22 +792,20 @@ function wireRowEvents(tr, _f, _i) {
     }
     openFileActionMenu(f, tr.querySelector(".action-btn"));
   });
-  tr.addEventListener("dblclick", (e) => {
-    if (tr.classList.contains("is-busy")) return;
-    if (e.target.closest("button,a,input")) return;
-    const f = tr._cloudItem;
-    if (f.is_dir) navigate(f.path);
-    else openPreview(f);
-  });
   tr.addEventListener("click", (e) => {
     if (tr.classList.contains("is-busy")) return;
-    if (e.target.closest("button,a,input")) return;
+    if (e.target.closest("button,a,input,.row-check")) return;
     const f = tr._cloudItem;
     const i = Number(tr.dataset.index);
     if (e.ctrlKey || e.metaKey) { toggleSelect(f); S.lastRangeIdx = i; return; }
     if (e.shiftKey) { rangeSelectTo(i); renderFiles(); renderBulkBar(); return; }
     S.focusedIdx = i;
-    if (S.selectionMode) toggleSelect(f);
+    if (S.selectionMode) {
+      toggleSelect(f);
+      return;
+    }
+    if (f.is_dir) navigate(f.path);
+    else openPreview(f, tr);
   });
 }
 
@@ -786,25 +823,28 @@ function makeRow(f, i) {
   cb.checked = S.selected.has(f.path);
   cb.setAttribute("aria-label", `Sélectionner ${f.name}`);
   cb.addEventListener("change", () => toggleSelect(tr._cloudItem || f));
-  td0.append(cb);
+  const checkLabel = document.createElement("label");
+  checkLabel.className = "row-check";
+  checkLabel.append(cb);
+  td0.append(checkLabel);
 
   // Name
   const td1 = document.createElement("td");
   const nc = document.createElement("div"); nc.className = "file-name-cell";
   const ic = document.createElement("span"); ic.className = `file-icon ${f.is_dir ? "folder" : fileIcon(f.name)}`; ic.innerHTML = fileIconSVG(fileIcon(f.name, f.is_dir));
-  const nm = document.createElement(f.is_dir ? "button" : "span");
+  const nm = document.createElement("button");
+  nm.type = "button";
   nm.className = `file-name${f.is_dir ? " dir" : ""}`;
   nm.textContent = f.name;
   nm.title = f.name;
-  if (f.is_dir) {
-    nm.type = "button";
-    nm.setAttribute("aria-label", `Ouvrir ${f.name}`);
-    nm.addEventListener("click", () => {
-      const item = tr._cloudItem || f;
-      if (S.selectionMode) toggleSelect(item);
-      else navigate(item.path);
-    });
-  }
+  nm.setAttribute("aria-label", `Ouvrir ${f.name}`);
+  nm.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const item = tr._cloudItem || f;
+    if (S.selectionMode) toggleSelect(item);
+    else if (item.is_dir) navigate(item.path);
+    else openPreview(item, nm);
+  });
   nc.append(ic, nm); td1.append(nc);
   nc.classList.add("file-drag-source");
   nc.setAttribute("aria-label", `Déplacer ${f.name}`);
@@ -881,7 +921,7 @@ function updateRow(tr, f, i) {
   if (name) {
     name.textContent = f.name;
     name.title = f.name;
-    if (f.is_dir) name.setAttribute("aria-label", `Ouvrir ${f.name}`);
+    name.setAttribute("aria-label", `Ouvrir ${f.name}`);
   }
   const type = qs(".type-cell", tr);
   if (type) type.textContent = fileTypeLabel(f);
@@ -1093,7 +1133,7 @@ function wirePointerDragSource(el, itemOrGetter) {
   el.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || (e.pointerType && e.pointerType !== "mouse")) return;
     if (el.classList.contains("is-busy")) return;
-    if (e.target.closest("input, a, .fav-btn, .action-btn, .size-btn")) return;
+    if (e.target.closest("input, a, .fav-btn, .action-btn, .size-btn, .row-check")) return;
     const f = typeof itemOrGetter === "function" ? itemOrGetter() : itemOrGetter;
     pointerDrag = {
       pointerId: e.pointerId,
@@ -1413,9 +1453,12 @@ function openFileActionMenu(file, invoker) {
   const rect = invoker.getBoundingClientRect();
   menu.hidden = false;
   const width = Math.min(240, window.innerWidth - 24);
+  const bottomInset = window.matchMedia("(max-width: 767px)").matches
+    ? (document.body.classList.contains("has-job-status") ? 168 : 84)
+    : 12;
   menu.style.width = `${width}px`;
   menu.style.left = `${Math.max(12, Math.min(window.innerWidth - width - 12, rect.right - width))}px`;
-  menu.style.top = `${Math.min(window.innerHeight - menu.offsetHeight - 12, rect.bottom + 8)}px`;
+  menu.style.top = `${Math.max(12, Math.min(window.innerHeight - bottomInset - menu.offsetHeight, rect.bottom + 8))}px`;
   qs("[role='menuitem']", menu)?.focus();
 }
 
@@ -1873,6 +1916,7 @@ $("confirmOrganizeBtn").addEventListener("click", async () => {
 // Sidebar nav
 qsa("[data-nav]").forEach(b => b.addEventListener("click", () => {
   const v = b.dataset.nav;
+  $("cloudViewsMenu")?.removeAttribute("open");
   if (v === "root") navigate("");
   else if (v === "parent") { const p = S.path.split("/").filter(Boolean).slice(0, -1).join("/"); navigate(p); }
   else if (v === "history") switchView("history");
@@ -1881,9 +1925,43 @@ qsa("[data-nav]").forEach(b => b.addEventListener("click", () => {
   else if (v === "trash") switchView("trash");
 }));
 
+$("btnEditPath")?.addEventListener("click", enablePathInput);
+$("breadcrumb")?.addEventListener("click", (e) => {
+  if (e.target === $("breadcrumb") || e.target.classList.contains("sep")) enablePathInput();
+});
+
+// Close disclosure menus after choosing an action or tapping outside.
+document.addEventListener("click", (event) => {
+  qsa("details.toolbar-menu[open], details.cloud-view-more[open], details.crumb-overflow[open]").forEach((details) => {
+    if (!details.contains(event.target)) details.removeAttribute("open");
+  });
+});
+qsa(".toolbar-menu-panel button, .cloud-view-more-panel button, .crumb-overflow-panel a").forEach((button) => {
+  button.addEventListener("click", () => {
+    button.closest("details")?.removeAttribute("open");
+  });
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  qsa("details.toolbar-menu[open], details.cloud-view-more[open], details.crumb-overflow[open]").forEach((details) => details.removeAttribute("open"));
+});
+
+// Browser back/forward must retrace folders and restore the previous scroll.
+window.addEventListener("popstate", (event) => {
+  applyUrlState();
+  renderSortHeaders();
+  renderBreadcrumb();
+  const result = switchView(S.view, { push: false });
+  const target = Number(event.state?.scrollY);
+  const restore = () => window.scrollTo({ top: Number.isFinite(target) ? target : 0, behavior: "auto" });
+  if (result && typeof result.finally === "function") result.finally(() => requestAnimationFrame(restore));
+  else requestAnimationFrame(restore);
+});
+
 // Cibles de dépôt : Racine / Parent
 makeDropTarget(qs('.cloud-view-nav .nav-btn[data-nav="root"]'), "");
 makeDropTarget(qs('.cloud-view-nav .nav-btn[data-nav="parent"]'), () => S.path.split("/").filter(Boolean).slice(0, -1).join("/"));
+makeDropTarget($("btnParentFolder"), () => S.path.split("/").filter(Boolean).slice(0, -1).join("/"));
 
 // Dépôt de fichiers du bureau sur toute la vue Fichiers (upload)
 (function wireFilesViewUpload() {
@@ -1918,7 +1996,8 @@ makeDropTarget(qs('.cloud-view-nav .nav-btn[data-nav="parent"]'), () => S.path.s
   });
 })();
 
-function switchView(v) {
+function switchView(v, { push = true } = {}) {
+  const changed = S.view !== v;
   if (v !== "files") {
     clearTimeout(S.searchTimer);
     S.searchTimer = null;
@@ -1926,7 +2005,8 @@ function switchView(v) {
     dropQueuedFileLoad();
     S.activeLoad?.controller?.abort();
   }
-  S.view = v; updateUrl();
+  if (push && changed) rememberScrollPosition();
+  S.view = v; updateUrl({ push: push && changed });
   ["files","history","links","stats","trash"].forEach(x => {
     const el = $(x + "View"); if (el) el.hidden = x !== v;
   });
@@ -1935,12 +2015,20 @@ function switchView(v) {
     b.classList.toggle("active", isActive);
     b.setAttribute("aria-selected", String(isActive));
   });
-  if (v === "history") { stopAutoRefresh(); loadHistory(); }
-  if (v === "links") { stopAutoRefresh(); loadLinks(); }
-  if (v === "stats") { stopAutoRefresh(); loadStats(); }
-  if (v === "trash") { stopAutoRefresh(); loadTrash(); }
-  if (v === "files") { stopObserving(); loadFiles({ reason: "view" }); connectEvents(); startAutoRefresh(); }
+  const viewMenu = $("cloudViewsMenu");
+  const viewLabel = $("cloudViewMoreLabel");
+  const secondary = qsa(".cloud-view-more-panel .nav-btn").find((b) => b.dataset.nav === v);
+  if (viewLabel) viewLabel.textContent = secondary?.dataset.viewLabel || "Vues";
+  viewMenu?.classList.toggle("active", Boolean(secondary));
+  if (viewMenu) viewMenu.open = false;
+  let result;
+  if (v === "history") { stopAutoRefresh(); result = loadHistory(); }
+  if (v === "links") { stopAutoRefresh(); result = loadLinks(); }
+  if (v === "stats") { stopAutoRefresh(); result = loadStats(); }
+  if (v === "trash") { stopAutoRefresh(); result = loadTrash(); }
+  if (v === "files") { stopObserving(); result = loadFiles({ reason: "view" }); connectEvents(); startAutoRefresh(); }
   else stopEvents();
+  return result;
 }
 
 // ── Keyboard ──
@@ -2572,45 +2660,84 @@ $("btnEmptyTrash").addEventListener("click", async () => {
 // ── Chemin éditable ──
 function enablePathInput() {
   const input = $("pathInput");
+  const breadcrumb = $("breadcrumb");
   input.value = S.path;
   input.hidden = false;
-  $("breadcrumb").hidden = true;
+  breadcrumb.hidden = true;
   input.focus();
   input.select();
-  input.addEventListener("keydown", (e) => {
+  input.onkeydown = (e) => {
     if (e.key === "Enter") {
       const p = input.value.trim().replace(/^\/+/, "");
       input.hidden = true;
-      $("breadcrumb").hidden = false;
+      breadcrumb.hidden = false;
       navigate(p);
     } else if (e.key === "Escape") {
       input.hidden = true;
-      $("breadcrumb").hidden = false;
+      breadcrumb.hidden = false;
     }
-  });
-  input.addEventListener("blur", () => { input.hidden = true; $("breadcrumb").hidden = false; });
+  };
+  input.onblur = () => { input.hidden = true; breadcrumb.hidden = false; };
 }
+
+function crumbLink(label, path) {
+  const link = document.createElement("a");
+  link.href = "#";
+  link.textContent = label;
+  link.addEventListener("click", (e) => { e.preventDefault(); navigate(path); });
+  makeDropTarget(link, path);
+  return link;
+}
+
 function renderBreadcrumb() {
   const parts = S.path ? S.path.replace(/\\/g, "/").split("/").filter(Boolean) : [];
   const el = $("breadcrumb"); el.replaceChildren();
   el.hidden = false;
-  const rl = document.createElement("a"); rl.href = "#"; rl.textContent = "Cloud";
-  rl.addEventListener("click", (e) => { e.preventDefault(); navigate(""); });
-  makeDropTarget(rl, "");
-  el.append(rl);
-  let acc = "";
-  for (const p of parts) {
-    const sp = document.createElement("span"); sp.className = "sep"; sp.textContent = "/"; el.append(sp);
-    acc = acc ? `${acc}/${p}` : p;
-    const lk = document.createElement("a"); lk.href = "#"; lk.textContent = p;
-    lk.addEventListener("click", (e) => { e.preventDefault(); navigate(acc); });
-    makeDropTarget(lk, acc);
-    el.append(lk);
+  el.append(crumbLink("Cloud", ""));
+  const parentButton = $("btnParentFolder");
+  if (parentButton) parentButton.disabled = parts.length === 0;
+  if (parts.length) {
+    const appendSeparator = () => {
+      const sep = document.createElement("span");
+      sep.className = "sep";
+      sep.textContent = "/";
+      el.append(sep);
+    };
+    const appendPathLink = (index) => {
+      const path = parts.slice(0, index + 1).join("/");
+      const link = crumbLink(parts[index], path);
+      if (index === parts.length - 1) link.classList.add("current");
+      el.append(link);
+    };
+    if (parts.length > 3) {
+      appendSeparator();
+      const overflow = document.createElement("details");
+      overflow.className = "crumb-overflow";
+      const summary = document.createElement("summary");
+      summary.setAttribute("aria-label", "Afficher les dossiers intermédiaires");
+      summary.textContent = "…";
+      const panel = document.createElement("div");
+      panel.className = "crumb-overflow-panel";
+      parts.slice(0, -2).forEach((part, index) => {
+        panel.append(crumbLink(part, parts.slice(0, index + 1).join("/")));
+      });
+      overflow.append(summary, panel);
+      el.append(overflow);
+      for (let index = parts.length - 2; index < parts.length; index += 1) {
+        appendSeparator();
+        appendPathLink(index);
+      }
+    } else {
+      for (let index = 0; index < parts.length; index += 1) {
+        appendSeparator();
+        appendPathLink(index);
+      }
+    }
+  } else {
+    el.querySelector("a")?.classList.add("current");
   }
-  el.addEventListener("click", (e) => {
-    if (e.target === el || e.target.classList.contains("sep")) enablePathInput();
-  });
-  qs("#sidebarPath").textContent = `/mnt/ultra-media/${S.path ? S.path + "/" : ""}`;
+  const sidebarPath = qs("#sidebarPath");
+  if (sidebarPath) sidebarPath.textContent = `/mnt/ultra-media/${S.path ? S.path + "/" : ""}`;
 }
 
 // ── Vues liste / grille, fichiers cachés ──
@@ -2716,21 +2843,13 @@ $("retryButton").addEventListener("click", () => { clearError(); loadFiles({ rea
 
 // ── Init ──
 async function init() {
-  const u = new URL(window.location.href);
-  const v = u.searchParams.get("view") || "files";
-  S.path = u.searchParams.get("path") || "";
-  S.search = u.searchParams.get("search") || "";
-  S.sortKey = ["name", "size", "date", "type", "created"].includes(u.searchParams.get("sort")) ? u.searchParams.get("sort") : "name";
-  S.sortDir = u.searchParams.get("direction") === "desc" ? "desc" : "asc";
-  S.page = Math.max(1, Number.parseInt(u.searchParams.get("page") || "1", 10) || 1);
-  if (u.searchParams.get("viewmode") === "grid") S.viewMode = "grid";
-  S.globalSearch = Boolean(u.searchParams.get("global"));
-  $("searchInput").value = S.search;
-  $("globalSearch").checked = S.globalSearch;
+  if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+  applyUrlState();
   readPersistedFolderSizes();
   renderSortHeaders();
+  renderBreadcrumb();
   await refreshSession();
   await loadFavs();
-  switchView(v);
+  switchView(S.view, { push: false });
 }
 init();

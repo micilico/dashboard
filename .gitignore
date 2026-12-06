@@ -1,5 +1,8 @@
 .env
 
+# Local agent scratch (change briefs)
+.opencode/briefs/
+
 # Local runtimes and generated caches
 .venv*/
 venv/

@@ -542,7 +542,7 @@ suite('Drag & drop (move) logic', () => {
 
   test('breadcrumb crumbs and root/parent nav act as move drop targets', () => {
     assert.ok(appSource.includes("function makeDropTarget"));
-    assert.ok(appSource.includes('makeDropTarget(rl, "")'));
+    assert.ok(appSource.includes("makeDropTarget(link, path)"));
     assert.ok(appSource.includes('data-nav="root"'));
     assert.ok(appSource.includes('data-nav="parent"'));
   });
@@ -912,6 +912,62 @@ suite('Background jobs and live progress', () => {
     assert.ok(buildSource.includes('COMMON / "js" / "live.js"'));
     assert.ok(buildSource.includes("asset-version.txt"));
     assert.ok(buildSource.includes("asset_digest"));
+  });
+});
+
+
+suite('Navigation mobile Cloud', () => {
+  const appSource = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "app.js"),
+    "utf8",
+  );
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "index.html"),
+    "utf8",
+  );
+
+  test('les changements de dossier créent une entrée historique', () => {
+    assert.ok(appSource.includes("pushState"));
+    assert.ok(appSource.includes("popstate"));
+    assert.ok(appSource.includes("rememberScrollPosition"));
+    assert.ok(appSource.includes("scrollRestoration"));
+  });
+
+  test('le retour navigateur restaure le dossier et le défilement', () => {
+    assert.ok(appSource.includes("applyUrlState();"));
+    assert.ok(appSource.includes("event.state?.scrollY"));
+    assert.ok(appSource.includes("window.scrollTo"));
+  });
+
+  test('le fil d’Ariane reste visible et se compacte', () => {
+    assert.ok(html.includes('class="cloud-path-bar"'));
+    assert.ok(html.includes('id="btnParentFolder"'));
+    assert.ok(html.includes('id="btnEditPath"'));
+    assert.ok(appSource.includes("crumb-overflow"));
+  });
+
+  test('un fichier s’ouvre d’un seul clic en liste comme en grille', () => {
+    assert.ok(appSource.includes('const nm = document.createElement("button")'));
+    assert.ok(appSource.includes("else openPreview(f, tr)"));
+    assert.ok(appSource.includes("else openPreview(item)"));
+  });
+
+  test('les actions secondaires sont regroupées dans des menus', () => {
+    assert.ok(html.includes('id="cloudCreateMenu"'));
+    assert.ok(html.includes('id="cloudToolsMenu"'));
+    assert.ok(html.includes('id="cloudViewsMenu"'));
+  });
+
+  test('le menu Vues reste accessible hors de la vue Fichiers', () => {
+    const filesIndex = html.indexOf('id="filesView"');
+    const menuIndex = html.indexOf('id="cloudViewsMenu"');
+    assert.ok(filesIndex > 0 && menuIndex > 0);
+    assert.ok(menuIndex < filesIndex, 'cloudViewsMenu doit être placé avant filesView');
+  });
+
+  test('le label de sélection ne déclenche pas le clic de ligne', () => {
+    assert.ok(appSource.includes('closest("button,a,input,.row-check")'));
+    assert.ok(appSource.includes('.row-check'));
   });
 });
 

@@ -30,7 +30,7 @@ function dashboardPrefixConfig(config = {}) {
 function dashboardNavHref(key, prefixes) {
   const withSlash = (prefix) => `${prefix || ""}/`;
   if (key === "home") return `${withSlash(prefixes.torrent)}?view=home`;
-  if (key === "torrent") return withSlash(prefixes.torrent);
+  if (key === "torrent") return `${withSlash(prefixes.torrent)}?view=torrents`;
   if (key === "prowlarr") return withSlash(prefixes.prowlarr);
   if (key === "cloud") return withSlash(prefixes.cloud);
   if (key === "media") return withSlash(prefixes.media);
@@ -41,18 +41,33 @@ function dashboardNavHref(key, prefixes) {
   return "";
 }
 
+function dashboardBottomHref(key, prefixes) {
+  if (key === "home") return `${normalizeDashboardPrefix(prefixes.torrent)}/?view=home`;
+  if (key === "torrent") return `${normalizeDashboardPrefix(prefixes.torrent)}/?view=torrents`;
+  if (key === "prowlarr") return `${normalizeDashboardPrefix(prefixes.prowlarr)}/?view=search`;
+  return dashboardNavHref(key, prefixes);
+}
+
 function configureDashboardNavigation(config = {}, current = "") {
   const prefixes = dashboardPrefixConfig(config);
-  const links = document.querySelectorAll(".nav [data-shell-nav]");
+  const links = document.querySelectorAll(".nav [data-shell-nav], .bottom-nav [data-shell-nav]");
   links.forEach((link) => {
     const key = link.dataset.shellNav;
-    const href = dashboardNavHref(key, prefixes);
+    const bottom = link.closest(".bottom-nav");
+    const href = bottom ? dashboardBottomHref(key, prefixes) : dashboardNavHref(key, prefixes);
     if (href) link.href = href;
     if (current) {
-      if (key === current) link.setAttribute("aria-current", "page");
+      const bottomPrimary = ["home", "torrent", "prowlarr", "cloud"].includes(key);
+      if (key === current && (!bottom || bottomPrimary)) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
   });
+  const bottomToggle = document.querySelector(".bottom-nav .nav-more-toggle");
+  const secondaryKeys = ["media", "storage", "health", "activity", "stats"];
+  if (bottomToggle) {
+    if (secondaryKeys.includes(current)) bottomToggle.setAttribute("aria-current", "page");
+    else bottomToggle.removeAttribute("aria-current");
+  }
   return prefixes;
 }
 
@@ -66,10 +81,17 @@ function configureMoreNavigation() {
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
       toggle.closest(".nav-more")?.classList.toggle("is-open", open);
       panel.setAttribute("aria-hidden", open ? "false" : "true");
+      if (open) window.requestAnimationFrame?.(() => panel.querySelector("a")?.focus?.());
     };
     toggle.addEventListener("click", () => setOpen(!toggle.closest(".nav-more")?.classList.contains("is-open")));
     document.addEventListener("click", (event) => {
       if (!toggle.closest(".nav-more")?.contains(event.target)) setOpen(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && toggle.getAttribute("aria-expanded") === "true") {
+        setOpen(false);
+        toggle.focus?.();
+      }
     });
     panel.addEventListener("click", () => setOpen(false));
   });
@@ -96,12 +118,32 @@ function configurePrefetchOnHover() {
   document.body.dataset.dashboardPrefetchBound = "true";
   document.addEventListener("mouseover", (event) => {
     const link = event.target && typeof event.target.closest === "function"
-      ? event.target.closest(".nav a[data-shell-nav]")
+      ? event.target.closest(".nav a[data-shell-nav], .bottom-nav a[data-shell-nav]")
       : null;
     if (link && link.href && link.getAttribute("aria-current") !== "page") {
       dashboardPrefetch(link.href);
     }
   }, { passive: true });
+}
+
+function configureViewportHeight() {
+  if (typeof window === "undefined") return;
+  const root = document.documentElement;
+  const viewport = window.visualViewport;
+  const sync = () => {
+    const height = viewport?.height || window.innerHeight;
+    root.style.setProperty("--app-viewport-height", `${Math.max(240, Math.round(height))}px`);
+  };
+  sync();
+  viewport?.addEventListener?.("resize", sync);
+  viewport?.addEventListener?.("scroll", sync);
+  window.addEventListener?.("orientationchange", sync);
+  document.addEventListener("focusin", (event) => {
+    if (!event.target?.matches?.("input, textarea, select")) return;
+    window.setTimeout(() => {
+      event.target.scrollIntoView?.({ block: "nearest", behavior: "auto" });
+    }, 120);
+  });
 }
 
 if (typeof window !== "undefined") {
@@ -116,10 +158,12 @@ if (typeof window !== "undefined") {
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {
+      configureViewportHeight();
       configureMoreNavigation();
       configurePrefetchOnHover();
     }, { once: true });
   } else {
+    configureViewportHeight();
     configureMoreNavigation();
     configurePrefetchOnHover();
   }

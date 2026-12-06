@@ -901,3 +901,80 @@ td input[type="checkbox"] {
 .overview-card .card-head p {
   font-size: 0.94rem;
 }
+
+/* ── Téléchargements actifs (accueil) ── */
+.active-downloads-card {
+  display: grid;
+  gap: 12px;
+  padding: 18px 22px;
+}
+
+.active-downloads-list {
+  display: grid;
+  gap: 8px;
+}
+
+.active-download-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 16px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border-quiet);
+  border-radius: 12px;
+  background: var(--surface-quiet);
+}
+
+.active-download-name {
+  min-width: 0;
+  min-height: 44px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 0;
+  font-weight: 600;
+  text-align: left;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.active-download-name:hover { color: var(--accent-strong); }
+
+.active-download-meta {
+  display: inline-flex;
+  gap: 12px;
+  color: var(--muted);
+  font-size: .84rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.active-download-progress {
+  grid-column: 1 / -1;
+}
+
+.active-download-progress .progress-text {
+  margin-top: 2px;
+  font-size: .8rem;
+}
+
+@media (max-width: 767px) {
+  .active-downloads-card {
+    padding: 14px;
+  }
+
+  .active-downloads-card .card-head h3 {
+    font-size: 1.15rem;
+  }
+
+  .active-download-row {
+    gap: 4px 10px;
+    padding: 10px;
+  }
+
+  .active-download-meta {
+    font-size: .78rem;
+  }
+}

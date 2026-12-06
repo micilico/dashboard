@@ -4,13 +4,12 @@ import hashlib
 import json
 import re
 import shutil
-import sys
 from pathlib import Path
 
-ROOT = Path(__file__).parent
-sys.path.insert(0, str(ROOT.parent))
 from common import resolve_css_imports
 from common.shell import render_shell_files
+
+ROOT = Path(__file__).parent
 
 STATIC = ROOT / "cloud_panel" / "static"
 COMMON = ROOT / "common" if (ROOT / "common").exists() else ROOT.parent / "common"

@@ -5,6 +5,15 @@ input, select, textarea {
 }
 input:hover, select:hover, textarea:hover { border-color: var(--border-hover); }
 select[multiple] { min-height: 120px; }
+.row-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
+}
+.row-check input { width: 20px; height: 20px; margin: 0; }
 .filters, .search-form {
   display: grid; grid-template-columns: repeat(5, minmax(140px, 1fr)) auto;
   gap: 12px; align-items: end; padding: 16px 20px;

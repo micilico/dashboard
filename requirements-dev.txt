@@ -2,6 +2,12 @@
 -r prowlarr-panel/requirements.txt
 -r cloud-panel/requirements.txt
 
+-e ./common
+-e ./torrent-panel
+-e ./prowlarr-panel
+-e ./cloud-panel
+
 pytest==9.1.1
 pytest-asyncio==1.4.0
+pytest-cov==7.1.0
 pip-audit==2.10.1

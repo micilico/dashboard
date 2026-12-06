@@ -15,16 +15,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-_sys_path_root = Path(__file__).resolve().parents[2]
-if str(_sys_path_root) not in sys.path:
-    sys.path.insert(0, str(_sys_path_root))
+from common import build_csp, RateLimiter
+from common.monitoring import init_sentry
+from common.csrf import csrf_cookie_matches, csrf_token_is_valid
+from common.performance import JobManager, safe_error
 
-from common import build_csp, RateLimiter  # noqa: E402
-from common.monitoring import init_sentry  # noqa: E402
-from common.csrf import csrf_cookie_matches, csrf_token_is_valid  # noqa: E402
-from common.performance import JobManager, safe_error  # noqa: E402
-
-from .config import (  # noqa: E402
+from .config import (
     ACTIVITY_PUBLIC_PREFIX,
     AUTO_RELINK_ENABLED,
     AUTO_RELINK_INTERVAL_SECONDS,
@@ -60,50 +56,50 @@ from .config import (  # noqa: E402
     TRACKER_STATS_STATE_PATH,
     TRACKER_STATS_PERSIST_DEBOUNCE_SECONDS,
 )
-from .qbittorrent import QbitConfig, QBittorrentClient, QbitError  # noqa: E402
-from .routes.automations import router as automations_router  # noqa: E402
-from .routes.csrf_guard import (  # noqa: E402
+from .qbittorrent import QbitConfig, QBittorrentClient, QbitError
+from .routes.automations import router as automations_router
+from .routes.csrf_guard import (
     cleanup_csrf_tokens,
     client_key,
     require_action_guard,
 )
-from .routes.dashboard import router as dashboard_router  # noqa: E402
-from .routes.events import router as events_router  # noqa: E402
-from .routes.jobs import router as jobs_router  # noqa: E402
-from .routes.media_automation import router as media_automation_router  # noqa: E402
-from .routes.notifications import router as notifications_router  # noqa: E402
-from .routes.torrents import (  # noqa: E402
+from .routes.dashboard import router as dashboard_router
+from .routes.events import router as events_router
+from .routes.jobs import router as jobs_router
+from .routes.media_automation import router as media_automation_router
+from .routes.notifications import router as notifications_router
+from .routes.torrents import (
     invalidate_tracker_index,
     qbit_error_response,
     router as torrents_router,
     validate_hash,
     validate_magnet,
 )
-from .services.automations import AutomationRuleStore  # noqa: E402
-from .services.auto_relink import AutoRelinkManager  # noqa: E402
-from .services.flows import (  # noqa: E402
+from .services.automations import AutomationRuleStore
+from .services.auto_relink import AutoRelinkManager
+from .services.flows import (
     FlowHistory,
     HostNetworkSampler,
     LiveFlowMonitor,
     RequestFlowMonitor,
 )
-from .services.media_automation import (  # noqa: E402
+from .services.media_automation import (
     build_media_automation_config,
     MediaAutomationConfig,
     MediaAutomationError,
     MediaAutomationManager,
 )
-from .services.notifications import NotificationCenter  # noqa: E402
-from .services.organization_runs import OrganizationRunStore  # noqa: E402
-from .services.organizer import LibraryInventoryCache, VerifiedResumeManager  # noqa: E402
-from .services.metadata import MediaMetadataResolver  # noqa: E402
-from .services.ratio_monitor import RatioMonitor  # noqa: E402
-from .services.stats import StatsStore  # noqa: E402
-from .services.tracker_stats import TrackerStatsStore  # noqa: E402
-from .services.monitoring import close_http_clients, initialize_http_clients  # noqa: E402
-from .services.live import VALID_TOPICS, build_live_hub  # noqa: E402
+from .services.notifications import NotificationCenter
+from .services.organization_runs import OrganizationRunStore
+from .services.organizer import LibraryInventoryCache, VerifiedResumeManager
+from .services.metadata import MediaMetadataResolver
+from .services.ratio_monitor import RatioMonitor
+from .services.stats import StatsStore
+from .services.tracker_stats import TrackerStatsStore
+from .services.monitoring import close_http_clients, initialize_http_clients
+from .services.live import VALID_TOPICS, build_live_hub
+from logging import basicConfig, getLogger
 
-from logging import basicConfig, getLogger  # noqa: E402
 
 basicConfig(level=os.getenv("TORRENT_PANEL_LOG_LEVEL", "INFO"))
 logger = getLogger("torrent_panel")

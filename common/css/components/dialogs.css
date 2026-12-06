@@ -4,9 +4,10 @@ dialog {
   transition: opacity var(--motion-transition) var(--ease-standard), transform var(--motion-transition) var(--ease-standard);
 }
 dialog[open] { opacity: 1; transform: none; }
-.dialog { width: min(480px, calc(100% - 32px)); color: var(--text); padding: 0; border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-panel); border: 1px solid var(--border); }
+.dialog { width: min(480px, calc(100% - 32px)); max-height: min(90vh, 900px); max-height: min(90dvh, 900px); color: var(--text); padding: 0; border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-panel); border: 1px solid var(--border); }
 .dialog::backdrop { background: var(--overlay-scrim); backdrop-filter: blur(8px); }
-.dialog form { display: grid; gap: 16px; padding: 28px; }
+.dialog form { display: grid; gap: 16px; padding: 28px; max-height: inherit; overflow-y: auto; }
+.dialog .dialog-actions { position: sticky; bottom: -28px; z-index: 1; margin: 0 -28px -28px; padding: 14px 28px 28px; background: var(--surface); border-top: 1px solid var(--border); }
 .dialog-name { color: var(--muted); overflow-wrap: anywhere; }
 .toast {
   position: fixed; right: 16px; bottom: 16px; z-index: var(--z-toast);
@@ -26,3 +27,53 @@ dialog[open] { opacity: 1; transform: none; }
   dialog, dialog[open], .toast { transition: none; }
 }
 [hidden] { display: none !important; }
+
+/* ── Mobile dialogs: bottom sheet for short actions, full screen for long forms ── */
+@media (max-width: 767px) {
+  .dialog {
+    width: 100%;
+    max-width: none;
+    max-height: calc(var(--app-viewport-height, 100dvh) - env(safe-area-inset-top, 0px));
+    inset: auto 0 0 0;
+    margin: 0;
+    border-radius: 20px 20px 0 0;
+    border-bottom: 0;
+  }
+
+  .dialog form {
+    padding: 20px;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .dialog .dialog-actions {
+    bottom: calc(-20px - env(safe-area-inset-bottom, 0px));
+    margin: 0 -20px calc(-20px - env(safe-area-inset-bottom, 0px));
+    padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .dialog:is(.organize-dialog, .detail-dialog, .preview-dialog, .edit-dialog, .release-detail-dialog) {
+    width: 100%;
+    max-width: none;
+    height: var(--app-viewport-height, 100dvh);
+    max-height: var(--app-viewport-height, 100dvh);
+    inset: 0;
+    margin: 0;
+    border-radius: 0;
+    border: 0;
+  }
+
+  .dialog:is(.organize-dialog, .detail-dialog, .preview-dialog, .edit-dialog, .release-detail-dialog) form {
+    height: 100%;
+    max-height: none;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Header actions stay part of the header, not a sticky footer. */
+.dialog .edit-head .dialog-actions {
+  position: static;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}

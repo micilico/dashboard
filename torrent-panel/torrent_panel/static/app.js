@@ -126,6 +126,9 @@ const els = {
   homeStatusBadge: document.querySelector("#homeStatusBadge"),
   homeStatusText: document.querySelector("#homeStatusText"),
   criticalAlerts: document.querySelector("#criticalAlerts"),
+  activeDownloadsCard: document.querySelector("#activeDownloadsCard"),
+  activeDownloadsSummary: document.querySelector("#activeDownloadsSummary"),
+  activeDownloadsList: document.querySelector("#activeDownloadsList"),
   servicesGrid: document.querySelector("#servicesGrid"),
   servicesSummary: document.querySelector("#servicesSummary"),
   servicesLink: document.querySelector("#servicesLink"),
@@ -133,6 +136,8 @@ const els = {
   activityList: document.querySelector("#activityList"),
   overviewMetrics: document.querySelector("#overviewMetrics"),
   homeNavLink: document.querySelector("#homeLink, #homeNavLink"),
+  bottomHomeNavLink: document.querySelector("#bottomHomeLink"),
+  bottomTorrentsNavLink: document.querySelector("#bottomTorrentLink"),
   activityNavLink: document.querySelector("#activityLink, #activityNavLink"),
   torrentsNavLink: document.querySelector("#torrentLink, #torrentsNavLink"),
   prowlarrNavLink: document.querySelector("#prowlarrLink, #prowlarrNavLink"),
@@ -140,7 +145,7 @@ const els = {
   storageNavLink: document.querySelector("#storageLink, #storageNavLink"),
   mediaNavLink: document.querySelector("#mediaLink, #mediaNavLink"),
   healthNavLink: document.querySelector("#healthLink, #healthNavLink"),
-  navAlertCount: document.querySelector("#navAlertCount"),
+  navAlertCount: [...document.querySelectorAll("#navAlertCount, #bottomNavAlertCount")],
   statusText: document.querySelector("#statusText"),
   lastCheck: document.querySelector("#lastCheck"),
   rows: document.querySelector("#torrentRows"),
@@ -560,6 +565,14 @@ function setView(view, { push = true } = {}) {
     if (state.activeView === "torrents") els.torrentsNavLink.setAttribute("aria-current", "page");
     else els.torrentsNavLink.removeAttribute?.("aria-current");
   }
+  if (els.bottomHomeNavLink) {
+    if (state.activeView === "home") els.bottomHomeNavLink.setAttribute("aria-current", "page");
+    else els.bottomHomeNavLink.removeAttribute?.("aria-current");
+  }
+  if (els.bottomTorrentsNavLink) {
+    if (state.activeView === "torrents") els.bottomTorrentsNavLink.setAttribute("aria-current", "page");
+    else els.bottomTorrentsNavLink.removeAttribute?.("aria-current");
+  }
   updateUrl(!push);
   if (changed && typeof startLive === "function") startLive();
 }
@@ -724,6 +737,19 @@ function renderFilterNotice() {
   const labels = activeFilterLabels();
   els.filterNotice.textContent = labels.length ? `Filtres actifs : ${labels.join(" · ")}` : "Aucun filtre actif.";
   els.clearActiveFilters.hidden = labels.length === 0;
+  const advancedCount = [
+    state.prefs.status !== DEFAULT_PREFS.status,
+    state.prefs.category !== DEFAULT_PREFS.category,
+    state.prefs.tag !== DEFAULT_PREFS.tag,
+    state.prefs.tracker !== DEFAULT_PREFS.tracker,
+    state.prefs.sort !== DEFAULT_PREFS.sort,
+    state.prefs.direction !== DEFAULT_PREFS.direction,
+  ].filter(Boolean).length;
+  const count = document.querySelector("#filterCount");
+  if (count) {
+    count.hidden = advancedCount === 0;
+    count.textContent = String(advancedCount);
+  }
   renderFilterChips();
 }
 
@@ -967,7 +993,10 @@ function renderRow(torrent) {
     else state.selected.delete(hash);
     renderSelection();
   });
-  selectTd.append(checkbox);
+  const checkLabel = document.createElement("label");
+  checkLabel.className = "row-check";
+  checkLabel.append(checkbox);
+  selectTd.append(checkLabel);
 
   const nameTd = document.createElement("td");
   nameTd.dataset.label = "Nom";
@@ -1027,6 +1056,7 @@ function renderRow(torrent) {
     ? button(isForcedShare ? "Partage normal" : "Partage forcé", isForcedShare ? "primary" : "secondary", () => runTorrentAction([hash], "force-start", { enabled: !isForcedShare }))
     : null;
   const remove = button("Supprimer", "danger", (event) => openDeleteDialog([torrent], event.currentTarget));
+  for (const advanced of [organize, forceShare, remove].filter(Boolean)) advanced.dataset.advanced = "true";
   pauseOrResume.dataset.focusKey = "toggle";
   detail.dataset.focusKey = "details";
   if (organize) organize.dataset.focusKey = "organize";
@@ -1228,8 +1258,10 @@ function createSvgIcon(name) {
 function renderAlerts() {
   const alerts = Array.isArray(state.dashboard.alerts) ? state.dashboard.alerts : [];
   const critical = alerts.filter((item) => item.severity === "critical");
-  els.navAlertCount.hidden = critical.length === 0;
-  els.navAlertCount.textContent = String(critical.length);
+  els.navAlertCount.forEach((node) => {
+    node.hidden = critical.length === 0;
+    node.textContent = String(critical.length);
+  });
   els.criticalAlerts.hidden = critical.length === 0;
   els.criticalAlerts.replaceChildren(
     ...critical.map((item) => {
@@ -1504,7 +1536,48 @@ function retryWorkflow(entryId, scope, trigger) {
   });
 }
 
+function renderActiveDownloads() {
+  if (!els.activeDownloadsCard || !els.activeDownloadsList) return;
+  const active = state.torrents
+    .filter((torrent) => {
+      const stateName = String(torrent.state || "");
+      if (["pausedDL", "pausedUP", "stoppedDL", "stoppedUP", "error", "missingFiles"].includes(stateName)) return false;
+      const progress = Number(torrent.progress) || 0;
+      return progress < 0.999 && (Number(torrent.downloadSpeed) > 0 || progress > 0 || stateName === "downloading" || stateName === "queuedDL");
+    })
+    .slice(0, 5);
+  els.activeDownloadsCard.hidden = active.length === 0;
+  if (!active.length) {
+    els.activeDownloadsList.replaceChildren();
+    return;
+  }
+  if (els.activeDownloadsSummary) {
+    els.activeDownloadsSummary.textContent = `${active.length} téléchargement${active.length > 1 ? "s" : ""} en cours.`;
+  }
+  els.activeDownloadsList.replaceChildren(...active.map((torrent) => {
+    const row = document.createElement("article");
+    row.className = "active-download-row";
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "active-download-name";
+    name.textContent = torrent.name;
+    name.title = torrent.name;
+    name.addEventListener("click", (event) => openDetails(torrent.hash, event.currentTarget));
+    const meta = document.createElement("div");
+    meta.className = "active-download-meta";
+    meta.append(
+      Object.assign(document.createElement("span"), { textContent: formatSpeed(torrent.downloadSpeed) }),
+      Object.assign(document.createElement("span"), { textContent: formatEta(torrent.eta) }),
+    );
+    const progress = renderProgress(torrent);
+    progress.classList.add("active-download-progress");
+    row.append(name, meta, progress);
+    return row;
+  }));
+}
+
 function renderHome() {
+  renderActiveDownloads();
   const backendStatus = state.backendStatus || BACKEND_STATES.loading;
   if (backendStatus === BACKEND_STATES.loading || backendStatus === BACKEND_STATES.unavailable || backendStatus === BACKEND_STATES.empty) {
     const unavailable = backendStatus === BACKEND_STATES.unavailable;
@@ -2299,7 +2372,16 @@ function updateDetails() {
   title.textContent = "Plus";
   const actions = document.createElement("div");
   actions.className = "action-row";
+  const meta = stateMeta(torrent);
+  const isPaused = meta.group === "paused";
+  const isForcedShare = torrent.state === "forcedUP";
+  const canForceShare = isComplete(torrent) || isForcedShare;
   actions.append(
+    button(isPaused ? "Reprendre" : "Pause", isPaused ? "primary" : "secondary", () => {
+      const action = isPaused ? "resume" : "pause";
+      runTorrentAction([torrent.hash], action);
+      els.detailDialog.close();
+    }),
     ...(["missingFiles", "error", "pausedDL", "stoppedDL"].includes(torrent.state)
       ? [button("Réparer l'emplacement", "primary", () => openRelinkDialog([torrent.hash]))]
       : []),
@@ -2308,6 +2390,12 @@ function updateDetails() {
       : []),
     button("Revérifier", "secondary", () => runAdvancedAction(torrent.hash, "recheck", {}, "Revérification demandée.")),
     button("Nouvelle annonce", "secondary", () => runAdvancedAction(torrent.hash, "reannounce", {}, "Nouvelle annonce demandée.")),
+    ...(canForceShare
+      ? [button(isForcedShare ? "Partage normal" : "Partage forcé", isForcedShare ? "primary" : "secondary", () => {
+          runTorrentAction([torrent.hash], "force-start", { enabled: !isForcedShare });
+          els.detailDialog.close();
+        })]
+      : []),
     button(
       torrent.sequentialDownload ? "Séquentiel normal" : "Téléchargement séquentiel",
       torrent.sequentialDownload ? "primary" : "secondary",
@@ -2318,6 +2406,10 @@ function updateDetails() {
         torrent.sequentialDownload ? "Téléchargement séquentiel désactivé." : "Téléchargement séquentiel activé.",
       ),
     ),
+    button("Supprimer", "danger", () => {
+      els.detailDialog.close();
+      openDeleteDialog([torrent], document.activeElement);
+    }),
   );
 
   const form = document.createElement("form");
@@ -3633,6 +3725,19 @@ function bindEvents() {
   });
 }
 
+// Refermer le menu d’actions après une commande ou un clic extérieur.
+document.addEventListener("click", (event) => {
+  document.querySelectorAll(".header-actions-menu[open]").forEach((menu) => {
+    if (!menu.contains(event.target)) menu.removeAttribute("open");
+  });
+});
+document.querySelectorAll(".header-actions-panel button").forEach((button) => {
+  button.addEventListener("click", () => button.closest("details")?.removeAttribute("open"));
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") document.querySelectorAll(".header-actions-menu[open]").forEach((menu) => menu.removeAttribute("open"));
+});
+
 if (els.densityToggle) {
   els.densityToggle.addEventListener("click", () => {
     const panel = document.querySelector(".torrents-panel");
@@ -3664,6 +3769,10 @@ async function init() {
   configureLinks();
   bindEvents();
   applyUrlState();
+  const advancedFilters = document.querySelector("#advancedFilters");
+  if (advancedFilters && window.matchMedia?.("(max-width: 767px)").matches) {
+    advancedFilters.removeAttribute("open");
+  }
   setView(state.activeView, { push: false });
   renderControls();
   restartRefreshTimer();

@@ -205,6 +205,59 @@ def _nav(current: str, *, home_badge: bool = False) -> str:
         </nav>"""
 
 
+BOTTOM_LABELS = {
+    "home": "Accueil",
+    "torrent": "Torrents",
+    "prowlarr": "Recherche",
+    "cloud": "Cloud",
+}
+
+BOTTOM_HREFS = {
+    "home": "/torrent-panel/?view=home",
+    "torrent": "/torrent-panel/?view=torrents",
+    "prowlarr": "/prowlarr-panel/?view=search",
+    "cloud": "/cloud-panel/",
+}
+
+
+def _bottom_link(item: NavItem, current: str, *, home_badge: bool = False) -> str:
+    current_attr = ' aria-current="page"' if item.key == current else ""
+    label = BOTTOM_LABELS.get(item.key, item.label)
+    href = BOTTOM_HREFS.get(item.key, item.href)
+    badge = ""
+    if home_badge and item.key == "home":
+        badge = '\n            <span id="bottomNavAlertCount" class="nav-count" hidden>0</span>'
+    return f"""          <a id="bottom{item.element_id[:1].upper()}{item.element_id[1:]}"{current_attr} href="{href}" data-shell-nav="{item.key}" data-bottom-nav="{item.key}">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24">{item.icon}</svg></span>
+            <span class="nav-label">{label}</span>{badge}
+          </a>"""
+
+
+def _bottom_nav(current: str, *, home_badge: bool = False) -> str:
+    primary_keys = ("home", "torrent", "prowlarr", "cloud")
+    primary = [
+        _bottom_link(item, current, home_badge=home_badge)
+        for item in NAV_ITEMS
+        if item.key in primary_keys
+    ]
+    overflow = [_bottom_link(item, "", home_badge=home_badge) for item in NAV_ITEMS if not item.primary]
+    overflow_links = "\n".join(overflow)
+    secondary_current = any(item.key == current for item in NAV_ITEMS if not item.primary)
+    plus_current = ' aria-current="page"' if secondary_current else ""
+    return f"""        <nav class="bottom-nav" aria-label="Navigation mobile">
+{chr(10).join(primary)}
+          <div class="nav-more bottom-nav-more">
+            <button class="nav-more-toggle" type="button" aria-expanded="false" aria-controls="bottom-nav-more-panel" aria-label="Afficher les destinations secondaires"{plus_current}>
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
+              <span class="nav-label">Plus</span>
+            </button>
+            <div class="nav-more-panel" id="bottom-nav-more-panel" aria-hidden="true">
+{overflow_links}
+            </div>
+          </div>
+        </nav>"""
+
+
 def _status(config: dict[str, object]) -> str:
     meta_id = f' id="{config["meta_id"]}"' if config.get("meta_id") else ""
     time_id = f' id="{config["time_id"]}"' if config.get("time_id") else ""
@@ -239,6 +292,7 @@ def render_shell(current: str) -> str:
     config = dict(SHELL_DEFAULTS[current])
     brand = _brand().format(brand_href=config.get("brand_href", "/torrent-panel/?view=home"))
     nav = _nav(current, home_badge=bool(config.get("home_badge")))
+    bottom_nav = _bottom_nav(current, home_badge=bool(config.get("home_badge")))
     status = _status(config)
     return f"""      {SHELL_START} current="{current}" -->
       <header class="topbar">
@@ -246,13 +300,14 @@ def render_shell(current: str) -> str:
 {nav}
 {status}
       </header>
+{bottom_nav}
       {SHELL_END}"""
 
 
 def render_shell_into_html(html: str, current: str) -> str:
     shell = render_shell(current)
     marker_pattern = re.compile(
-        rf"\s*{re.escape(SHELL_START)}[^>]*-->\s*<header class=\"topbar\">[\s\S]*?</header>\s*{re.escape(SHELL_END)}"
+        rf"\s*{re.escape(SHELL_START)}[^>]*-->[\s\S]*?{re.escape(SHELL_END)}"
     )
     if marker_pattern.search(html):
         return marker_pattern.sub("\n" + shell, html, count=1)

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloud-panel"
+version = "0.1.0"
+description = "File manager panel for the self-hosted dashboard"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dynamic = ["dependencies"]
+
+[tool.setuptools]
+packages = ["cloud_panel", "cloud_panel.routes", "cloud_panel.services"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.package-data]
+cloud_panel = ["static/*", "static/**/*"]

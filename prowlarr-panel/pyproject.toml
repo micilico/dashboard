@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prowlarr-panel"
+version = "0.1.0"
+description = "Prowlarr panel for the self-hosted dashboard"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dynamic = ["dependencies"]
+
+[tool.setuptools]
+packages = ["prowlarr_panel"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.setuptools.package-data]
+prowlarr_panel = ["static/*", "static/**/*"]

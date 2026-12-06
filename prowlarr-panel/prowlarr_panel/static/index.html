@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Prowlarr · Dashboard</title>
-    <link rel="stylesheet" href="./static/dist/app.min.css?v=ba95bb339db0">
+    <link rel="stylesheet" href="./static/dist/app.min.css?v=75e7e607e4d4">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -94,7 +94,54 @@
           </div>
         </div>
       </header>
+        <nav class="bottom-nav" aria-label="Navigation mobile">
+          <a id="bottomHomeLink" href="/torrent-panel/?view=home" data-shell-nav="home" data-bottom-nav="home">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3.75 10.5 12 4l8.25 6.5v8.25a1.5 1.5 0 0 1-1.5 1.5h-3.75V13.5h-6v6.75H5.25a1.5 1.5 0 0 1-1.5-1.5z"></path></svg></span>
+            <span class="nav-label">Accueil</span>
+          </a>
+          <a id="bottomTorrentLink" href="/torrent-panel/?view=torrents" data-shell-nav="torrent" data-bottom-nav="torrent">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 17.25v1.5A2.25 2.25 0 0 0 7.25 21h9.5A2.25 2.25 0 0 0 19 18.75v-1.5"></path></svg></span>
+            <span class="nav-label">Torrents</span>
+          </a>
+          <a id="bottomProwlarrLink" aria-current="page" href="/prowlarr-panel/?view=search" data-shell-nav="prowlarr" data-bottom-nav="prowlarr">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.25 4.25"></path></svg></span>
+            <span class="nav-label">Recherche</span>
+          </a>
+          <a id="bottomCloudLink" href="/cloud-panel/" data-shell-nav="cloud" data-bottom-nav="cloud">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8.5 18.25h8.25a3.25 3.25 0 0 0 .6-6.44A4.75 4.75 0 0 0 8 10.5a3.5 3.5 0 0 0 .5 6.94Z"></path></svg></span>
+            <span class="nav-label">Cloud</span>
+          </a>
+          <div class="nav-more bottom-nav-more">
+            <button class="nav-more-toggle" type="button" aria-expanded="false" aria-controls="bottom-nav-more-panel" aria-label="Afficher les destinations secondaires">
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
+              <span class="nav-label">Plus</span>
+            </button>
+            <div class="nav-more-panel" id="bottom-nav-more-panel" aria-hidden="true">
+          <a id="bottomMediaLink" href="/media-panel/" data-shell-nav="media" data-bottom-nav="media">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"></rect><path d="M8 9h8M8 12h5M8 15h8"></path></svg></span>
+            <span class="nav-label">Médias</span>
+          </a>
+          <a id="bottomStorageLink" href="/storage-panel/" data-shell-nav="storage" data-bottom-nav="storage">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="5" rx="1.5"></rect><rect x="4" y="14" width="16" height="5" rx="1.5"></rect><path d="M8 7.5h.01M8 16.5h.01"></path></svg></span>
+            <span class="nav-label">Système</span>
+          </a>
+          <a id="bottomHealthLink" href="/health/" data-shell-nav="health" data-bottom-nav="health">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4.75 18.5 7v5.25c0 4.2-2.6 6.8-6.5 7.99-3.9-1.19-6.5-3.79-6.5-7.99V7z"></path><path d="M9 12h6M12 9v6"></path></svg></span>
+            <span class="nav-label">Santé</span>
+          </a>
+          <a id="bottomActivityLink" href="/activity/" data-shell-nav="activity" data-bottom-nav="activity">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 13.5h3l2.25-6 4.5 10 2.25-4H20"></path></svg></span>
+            <span class="nav-label">Activité</span>
+          </a>
+          <a id="bottomStatsLink" href="/stats-panel/" data-shell-nav="stats" data-bottom-nav="stats">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 19V9M12 19V5M19 19v-7"></path></svg></span>
+            <span class="nav-label">Statistiques</span>
+          </a>
+            </div>
+          </div>
+        </nav>
       <!-- dashboard-shell:end -->
+<!-- dashboard-shell:end -->
       <section class="page-header" aria-labelledby="pageTitle">
         <div class="page-header-copy">
           <p class="eyebrow">Recherche et distribution</p>
@@ -175,37 +222,48 @@
             <div id="grabNotice" class="grab-notice" hidden></div>
           </div>
           <form id="searchForm" class="search-form">
-            <label>Requête <input id="releaseQuery" name="query" type="search" autocomplete="off"></label>
-            <fieldset class="category-picker">
-              <legend>Catégories</legend>
-              <div id="releaseCategoryChoices" class="category-choices"></div>
-              <details class="advanced-inline">
-                <summary>Catégories avancées</summary>
-                <label>Identifiants bruts <input id="releaseCategories" inputmode="numeric" placeholder="2000, 5000"></label>
-              </details>
-            </fieldset>
-            <fieldset class="indexer-picker">
-              <legend>Indexers</legend>
-              <label>Filtrer la liste <input id="releaseIndexerSearch" type="search" autocomplete="off" placeholder="Nom d’indexer"></label>
-              <div class="picker-actions">
-                <button id="selectAllIndexers" type="button" class="button secondary">Tout sélectionner</button>
-                <button id="clearIndexers" type="button" class="button secondary">Tout désélectionner</button>
-              </div>
-              <select id="releaseIndexers" multiple size="6"></select>
-            </fieldset>
-            <button id="searchButton" type="submit" class="button primary" data-busy-key="search" data-label="Rechercher">Rechercher</button>
+            <div class="search-main">
+              <label>Requête <input id="releaseQuery" name="query" type="search" autocomplete="off"></label>
+              <button id="searchButton" type="submit" class="button primary" data-busy-key="search" data-label="Rechercher">Rechercher</button>
+            </div>
+            <details class="search-options" id="searchOptions" open>
+              <summary>Catégories et indexeurs</summary>
+              <fieldset class="category-picker">
+                <legend>Catégories</legend>
+                <div id="releaseCategoryChoices" class="category-choices"></div>
+                <details class="advanced-inline">
+                  <summary>Catégories avancées</summary>
+                  <label>Identifiants bruts <input id="releaseCategories" inputmode="numeric" placeholder="2000, 5000"></label>
+                </details>
+              </fieldset>
+              <fieldset class="indexer-picker">
+                <legend>Indexers</legend>
+                <label>Filtrer la liste <input id="releaseIndexerSearch" type="search" autocomplete="off" placeholder="Nom d’indexer"></label>
+                <div class="picker-actions">
+                  <button id="selectAllIndexers" type="button" class="button secondary">Tout sélectionner</button>
+                  <button id="clearIndexers" type="button" class="button secondary">Tout désélectionner</button>
+                </div>
+                <select id="releaseIndexers" multiple size="6"></select>
+              </fieldset>
+            </details>
           </form>
-          <div class="filters" aria-label="Filtres résultats">
-            <label>Dans les résultats <input id="resultSearch" type="search" autocomplete="off"></label>
-            <label>Indexer <select id="resultIndexer"></select></label>
-            <label>Protocole <select id="resultProtocol"></select></label>
-            <label>Catégorie <input id="resultCategory" autocomplete="off"></label>
-            <label>Taille max (Go) <input id="resultMaxSize" type="number" min="0" step="1"></label>
-            <label>Tri <select id="resultSort"></select></label>
-          </div>
+          <details class="filters-panel" id="resultFilters" open>
+            <summary>
+              <span>Filtres</span>
+              <span id="resultFilterCount" class="filter-count" hidden>0</span>
+            </summary>
+            <div class="filters" aria-label="Filtres résultats">
+              <label>Dans les résultats <input id="resultSearch" type="search" autocomplete="off"></label>
+              <label>Indexer <select id="resultIndexer"></select></label>
+              <label>Protocole <select id="resultProtocol"></select></label>
+              <label>Catégorie <input id="resultCategory" autocomplete="off"></label>
+              <label>Taille max (Go) <input id="resultMaxSize" type="number" min="0" step="1"></label>
+              <label>Tri <select id="resultSort"></select></label>
+            </div>
+          </details>
           <div id="resultsEmpty" class="empty">Aucun résultat à afficher.</div>
           <div class="table-scroll">
-            <table class="data-table" aria-describedby="searchSummary">
+            <table class="data-table result-table" aria-describedby="searchSummary">
               <thead>
                 <tr>
                   <th>Titre</th>
@@ -282,8 +340,20 @@
       </form>
     </dialog>
 
+    <dialog id="releaseDetailDialog" class="dialog release-detail-dialog">
+      <form method="dialog">
+        <h2 id="releaseDetailTitle">Détails de la release</h2>
+        <p id="releaseDetailSubtitle" class="dialog-name"></p>
+        <dl id="releaseDetailList" class="props-list"></dl>
+        <div class="dialog-actions">
+          <button type="submit" value="close" class="button secondary">Fermer</button>
+          <button id="releaseDetailDownload" type="button" class="button primary" data-action="grab">Télécharger</button>
+        </div>
+      </form>
+    </dialog>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="./config.js?v=213b2237f174"></script>
-    <script src="./static/dist/app.min.js?v=213b2237f174" defer></script>
+    <script src="./config.js?v=f5ea3300a50c"></script>
+    <script src="./static/dist/app.min.js?v=f5ea3300a50c" defer></script>
   </body>
 </html>

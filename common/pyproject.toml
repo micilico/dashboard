@@ -7,6 +7,11 @@ name = "dashboard-common"
 version = "0.1.0"
 description = "Shared utilities for Dashboard panels"
 requires-python = ">=3.12"
+license = { text = "Proprietary" }
 
 [tool.setuptools.packages.find]
 where = ["."]
+include = ["common*"]
+
+[tool.setuptools.package-data]
+common = ["css/*", "css/**/*", "js/*", "fonts/*"]

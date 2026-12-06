@@ -3,13 +3,12 @@
 import hashlib
 import re
 import shutil
-import sys
 from pathlib import Path
 
+from common import resolve_css_imports
+from common.shell import render_shell_files
+
 ROOT = Path(__file__).parent
-sys.path.insert(0, str(ROOT.parent))
-from common import resolve_css_imports  # noqa: E402
-from common.shell import render_shell_files  # noqa: E402
 
 STATIC = ROOT / "prowlarr_panel" / "static"
 COMMON = ROOT / "common" if (ROOT / "common").exists() else ROOT.parent / "common"

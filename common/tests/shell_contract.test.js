@@ -30,6 +30,12 @@ function navBlock(html, file) {
   return match[1];
 }
 
+function bottomNavBlock(html, file) {
+  const match = html.match(/<nav class="bottom-nav" aria-label="Navigation mobile">([\s\S]*?)<\/nav>/);
+  assert.ok(match, `${file}: missing mobile bottom nav`);
+  return match[1];
+}
+
 for (const file of htmlFiles) {
   const html = read(file);
   const nav = navBlock(html, file);
@@ -46,8 +52,26 @@ for (const file of htmlFiles) {
   assert.equal((nav.match(/<button class="nav-more-toggle"[^>]*aria-controls="nav-more-panel"[^>]*>/g) || []).length, 1, `${file}: Plus toggle must control the secondary panel`);
   assert.equal((nav.match(/<div class="nav-more-panel" id="nav-more-panel" aria-hidden="true">/g) || []).length, 1, `${file}: secondary panel must expose aria-hidden`);
   assert.equal((nav.match(/<svg viewBox="0 0 24 24"/g) || []).length, navOrder.length + 1, `${file}: every nav item plus the Plus control needs an icon`);
-  assert.equal((html.match(/aria-current="page"/g) || []).length, 1, `${file}: expected exactly one current page`);
+  assert.equal((nav.match(/aria-current="page"/g) || []).length, 1, `${file}: expected exactly one current page in desktop nav`);
   assert.equal((html.match(/<h1\b/g) || []).length, 1, `${file}: expected exactly one destination h1`);
+
+  const bottom = bottomNavBlock(html, file);
+  const bottomKeys = [...bottom.matchAll(/data-shell-nav="([^"]+)"/g)].map((match) => match[1]);
+  const bottomIds = [...bottom.matchAll(/<a id="([^"]+)"/g)].map((match) => match[1]);
+  const bottomLabels = [...bottom.matchAll(/<a id="[^"]+"[\s\S]*?<span class="nav-label">([^<]+)<\/span>/g)].map((match) => match[1]);
+  assert.deepEqual(bottomKeys, navOrder, `${file}: bottom nav order changed`);
+  assert.deepEqual(bottomIds, [
+    "bottomHomeLink", "bottomTorrentLink", "bottomProwlarrLink", "bottomCloudLink",
+    "bottomMediaLink", "bottomStorageLink", "bottomHealthLink", "bottomActivityLink", "bottomStatsLink",
+  ], `${file}: bottom nav ids must be unique and prefixed`);
+  assert.deepEqual(bottomLabels, ["Accueil", "Torrents", "Recherche", "Cloud", "Médias", "Système", "Santé", "Activité", "Statistiques"], `${file}: bottom nav labels changed`);
+  assert.equal((bottom.match(/aria-current="page"/g) || []).length, 1, `${file}: expected exactly one current page in bottom nav`);
+  assert.equal((bottom.match(/aria-controls="bottom-nav-more-panel"/g) || []).length, 1, `${file}: bottom Plus must control its own panel`);
+  assert.equal((bottom.match(/id="bottom-nav-more-panel"/g) || []).length, 1, `${file}: bottom secondary panel id must be unique`);
+
+  const allIds = [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+  assert.equal(new Set(allIds).size, allIds.length, `${file}: duplicate element ids in shell`);
+
   const brandCopy = html.match(/<div class="brand-copy">([\s\S]*?)<\/div>/);
   assert.ok(brandCopy, `${file}: expected brand copy`);
   assert.equal(/<h1\b/.test(brandCopy[1]), false, `${file}: brand must not own document hierarchy`);

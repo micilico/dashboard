@@ -35,6 +35,7 @@ const state = {
   sectionSignatures: {},
   initialized: false,
   resultPage: 0,
+  detailReleaseId: null,
   indexerRowNodes: new Map(),
   resultRowNodes: new Map(),
   releaseIndexerSelection: new Set(),
@@ -137,6 +138,14 @@ const els = {
   resultCategory: document.querySelector("#resultCategory"),
   resultMaxSize: document.querySelector("#resultMaxSize"),
   resultSort: document.querySelector("#resultSort"),
+  resultFilters: document.querySelector("#resultFilters"),
+  resultFilterCount: document.querySelector("#resultFilterCount"),
+  searchOptions: document.querySelector("#searchOptions"),
+  releaseDetailDialog: document.querySelector("#releaseDetailDialog"),
+  releaseDetailTitle: document.querySelector("#releaseDetailTitle"),
+  releaseDetailSubtitle: document.querySelector("#releaseDetailSubtitle"),
+  releaseDetailList: document.querySelector("#releaseDetailList"),
+  releaseDetailDownload: document.querySelector("#releaseDetailDownload"),
   resultPagination: document.querySelector("#resultPagination"),
   resultRange: document.querySelector("#resultRange"),
   resultPrevious: document.querySelector("#resultPrevious"),
@@ -613,6 +622,7 @@ function renderResultFilters() {
 
 function renderResults() {
   renderResultFilters();
+  renderResultFilterCount();
   const rows = filteredResults();
   const pageCount = Math.max(1, Math.ceil(rows.length / RESULT_PAGE_SIZE));
   state.resultPage = Math.min(Math.max(0, state.resultPage), pageCount - 1);
@@ -654,19 +664,46 @@ function renderResults() {
   }
 }
 
+const RESULT_FIELDS = ["title", "indexer", "category", "size", "age", "seeders", "leechers", "protocol", "status", "action"];
+
+function resultCell(field, label) {
+  return element("td", {
+    dataset: { field },
+    attrs: { "data-label": label },
+  });
+}
+
 function createResultRow(item, key) {
-  const row = element("tr");
-  ["Titre", "Indexer", "Categorie", "Taille", "Age", "Seeders", "Leechers", "Protocole", "Statut", "Action"].forEach((label) => {
-    row.append(element("td", { attrs: { "data-label": label } }));
+  const row = element("tr", { className: "result-row" });
+  RESULT_FIELDS.forEach((field) => {
+    row.append(resultCell(field, {
+      title: "Titre",
+      indexer: "Indexer",
+      category: "Categorie",
+      size: "Taille",
+      age: "Age",
+      seeders: "Seeders",
+      leechers: "Leechers",
+      protocol: "Protocole",
+      status: "Statut",
+      action: "Action",
+    }[field]));
   });
   const actionCell = row.children[9];
-  const grabButton = button("Envoyer vers qBittorrent", "button primary", {
+  const grabButton = button("Télécharger", "button primary", {
     action: "grab",
     busyKey: `grab:${item.id}`,
-    label: "Envoyer vers qBittorrent",
+    label: "Télécharger",
   });
-  actionCell.append(grabButton);
+  grabButton.setAttribute("aria-label", "Envoyer vers qBittorrent");
+  grabButton.title = "Envoyer vers qBittorrent";
+  const detailButton = button("Détails", "button secondary", {
+    action: "release-details",
+  });
+  detailButton.setAttribute("aria-label", "Afficher les détails de la release");
+  actionCell.append(grabButton, detailButton);
   row.grabButton = grabButton;
+  row.detailButton = detailButton;
   row.dataset.rowKey = key;
   return row;
 }
@@ -701,8 +738,53 @@ function updateResultRow(row, item) {
   grabButton.dataset.releaseId = String(item.id ?? "");
   grabButton.dataset.title = text(item.title);
   grabButton.dataset.indexer = text(item.indexer);
-  grabButton.dataset.label = "Envoyer vers qBittorrent";
-  applyBusyState(grabButton, `grab:${item.id}`, "Envoyer vers qBittorrent");
+  grabButton.dataset.label = "Télécharger";
+  applyBusyState(grabButton, `grab:${item.id}`, "Télécharger");
+  const detailButton = row.detailButton;
+  detailButton.dataset.releaseId = String(item.id ?? "");
+}
+
+function openReleaseDetail(item, trigger) {
+  if (!els.releaseDetailDialog || !item) return;
+  state.detailReleaseId = item.id;
+  els.releaseDetailTitle.textContent = text(item.title);
+  els.releaseDetailSubtitle.textContent = `${text(item.indexer)} · ${text(item.category)}`;
+  const rows = [
+    ["Catégorie", text(item.category)],
+    ["Taille", formatBytes(item.size)],
+    ["Âge", text(item.age)],
+    ["Seeders", text(item.seeders, "0")],
+    ["Leechers", text(item.leechers, "0")],
+    ["Protocole", text(item.protocol)],
+    ["Statut", item.freeleech ? "Freeleech" : `DL ${text(item.downloadFactor)} / UL ${text(item.uploadFactor)}`],
+  ];
+  els.releaseDetailList.replaceChildren(...rows.map(([label, value]) => {
+    const dt = element("dt", { text: label });
+    const dd = element("dd", { text: value });
+    return [dt, dd];
+  }).flat());
+  els.releaseDetailDownload.dataset.releaseId = String(item.id ?? "");
+  els.releaseDetailDownload.dataset.title = text(item.title);
+  els.releaseDetailDownload.dataset.indexer = text(item.indexer);
+  els.releaseDetailDownload.dataset.label = "Télécharger";
+  els.releaseDetailDownload.dataset.busyKey = `grab:${item.id}`;
+  applyBusyState(els.releaseDetailDownload, `grab:${item.id}`, "Télécharger");
+  els.releaseDetailDialog.showModal();
+  els.releaseDetailDownload.focus?.();
+}
+
+function renderResultFilterCount() {
+  if (!els.resultFilterCount) return;
+  const count = [
+    Boolean(els.resultSearch?.value.trim()),
+    (els.resultIndexer?.value || "all") !== "all",
+    (els.resultProtocol?.value || "all") !== "all",
+    Boolean(els.resultCategory?.value.trim()),
+    Boolean(els.resultMaxSize?.value),
+    (els.resultSort?.value || "seeders") !== "seeders",
+  ].filter(Boolean).length;
+  els.resultFilterCount.hidden = count === 0;
+  els.resultFilterCount.textContent = String(count);
 }
 
 function scrollResultsToStart() {
@@ -1149,6 +1231,7 @@ async function grabRelease(buttonNode) {
     };
     renderGrabNotice();
     showToast(`Envoye vers qBittorrent : ${buttonNode.dataset.title}`);
+    if (buttonNode.closest("#releaseDetailDialog")) els.releaseDetailDialog.close();
   } catch (error) {
     showError(error);
   } finally {
@@ -1324,6 +1407,10 @@ function bindEvents() {
     if (buttonNode.dataset.action === "test-indexer") testIndexer(buttonNode.dataset.id);
     if (buttonNode.dataset.action === "toggle-indexer") toggleIndexer(buttonNode);
     if (buttonNode.dataset.action === "grab") grabRelease(buttonNode);
+    if (buttonNode.dataset.action === "release-details") {
+      const item = state.results.find((release) => String(release.id) === buttonNode.dataset.releaseId);
+      openReleaseDetail(item, buttonNode);
+    }
     if (buttonNode.dataset.action === "dismiss-grab-notice") {
       state.lastGrab = null;
       renderGrabNotice();
@@ -1391,6 +1478,9 @@ async function init() {
   renderReleaseCategories();
   bindEvents();
   applyUrlState();
+  const mobileLayout = window.matchMedia?.("(max-width: 767px)").matches;
+  if (els.searchOptions) els.searchOptions.open = !mobileLayout;
+  if (els.resultFilters) els.resultFilters.open = !mobileLayout;
   setView(state.activeView, { replace: false });
   await refreshSession();
   state.initialized = true;

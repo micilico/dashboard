@@ -111,7 +111,7 @@ body.has-job-status .toast {
 
 @media (max-width: 767px) {
   .job-status-bar {
-    bottom: 0;
+    bottom: calc(66px + env(safe-area-inset-bottom, 0px));
     inline-size: 100%;
     border-right: 0;
     border-bottom: 0;
@@ -122,11 +122,11 @@ body.has-job-status .toast {
   }
 
   body.has-job-status .shell {
-    padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(186px + env(safe-area-inset-bottom, 0px));
   }
 
   body.has-job-status .toast {
-    bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(186px + env(safe-area-inset-bottom, 0px));
   }
 }
 

@@ -7,13 +7,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-_sys_path_root = next(
-    (parent for parent in Path(__file__).resolve().parents if (parent / "common" / "__init__.py").exists()),
-    Path(__file__).resolve().parent,
-)
-if str(_sys_path_root) not in sys.path:
-    sys.path.insert(0, str(_sys_path_root))
-
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles

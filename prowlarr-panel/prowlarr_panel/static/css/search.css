@@ -21,3 +21,224 @@
   color: var(--success-text);
 }
 .grab-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+
+/* ── Recherche mobile : requête et action d'abord ── */
+.search-form {
+  grid-template-columns: 1fr;
+}
+
+.search-form .search-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.search-options {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  overflow: visible;
+}
+
+.search-options > summary,
+.filters-panel > summary {
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  cursor: pointer;
+  font-weight: 700;
+  list-style: none;
+}
+
+.search-options > summary::-webkit-details-marker,
+.filters-panel > summary::-webkit-details-marker {
+  display: none;
+}
+
+.search-options > summary::after,
+.filters-panel > summary::after {
+  content: "▾";
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.search-options[open] > summary::after,
+.filters-panel[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.search-options > .category-picker,
+.search-options > .indexer-picker {
+  margin: 0 12px 12px;
+}
+
+.filters-panel {
+  margin: 0 20px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+  overflow: visible;
+}
+
+.filters-panel .filters {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.filter-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: .76rem;
+}
+
+.release-detail-dialog .props-list {
+  display: grid;
+  grid-template-columns: minmax(100px, .6fr) minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.release-detail-dialog dt {
+  color: var(--text-subtle);
+  font-weight: 700;
+}
+
+.release-detail-dialog dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* ── Résultats mobiles compacts ── */
+@media (max-width: 767px) {
+  .search-form .search-main {
+    grid-template-columns: 1fr;
+  }
+
+  .search-form .search-main .button {
+    width: 100%;
+  }
+
+  .search-options {
+    margin-inline: 0;
+  }
+
+  .filters-panel {
+    margin-inline: 0;
+  }
+
+  .filters-panel .filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 12px;
+  }
+
+  .result-table.data-table,
+  .result-table.data-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .result-table.data-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+  }
+
+  .result-table.data-table tr.result-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "title title"
+      "indexer size"
+      "seeders seeders"
+      "action action";
+    gap: 8px 12px;
+    margin: 0 12px 10px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-panel);
+    background: var(--surface-2);
+  }
+
+  .result-table.data-table td {
+    display: block;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .result-table.data-table td::before {
+    display: none;
+  }
+
+  .result-table.data-table td[data-field="title"] {
+    grid-area: title;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+
+  .result-table.data-table td[data-field="indexer"] {
+    grid-area: indexer;
+    color: var(--muted);
+  }
+
+  .result-table.data-table td[data-field="size"] {
+    grid-area: size;
+    justify-self: end;
+    text-align: right;
+  }
+
+  .result-table.data-table td[data-field="seeders"] {
+    grid-area: seeders;
+    color: var(--success-text);
+  }
+
+  .result-table.data-table td[data-field="seeders"]::before {
+    display: inline;
+    content: "Seeders : ";
+    color: var(--text-subtle);
+    font-weight: 600;
+  }
+
+  .result-table.data-table td[data-field="action"] {
+    grid-area: action;
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .result-table.data-table td[data-field="action"] .button {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .result-table.data-table td[data-field="category"],
+  .result-table.data-table td[data-field="age"],
+  .result-table.data-table td[data-field="leechers"],
+  .result-table.data-table td[data-field="protocol"],
+  .result-table.data-table td[data-field="status"] {
+    display: none;
+  }
+}
+
+@media (max-width: 375px) {
+  .filters-panel .filters {
+    grid-template-columns: 1fr;
+  }
+}

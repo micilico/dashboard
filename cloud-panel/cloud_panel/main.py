@@ -17,15 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-_sys_path_root = Path(__file__).resolve().parents[2]
-if str(_sys_path_root) not in sys.path:
-    sys.path.insert(0, str(_sys_path_root))
+from common import build_csp, RateLimiter
+from common.monitoring import init_sentry
+from common.performance import JobManager, SharedSectionHub, safe_error
 
-from common import build_csp, RateLimiter  # noqa: E402
-from common.monitoring import init_sentry  # noqa: E402
-from common.performance import JobManager, SharedSectionHub, safe_error  # noqa: E402
-
-from .config import (  # noqa: E402
+from .config import (
     PUBLIC_PREFIX,
     MAX_RATE_KEYS,
     MOUNT_PATH,
@@ -51,13 +47,13 @@ from .config import (  # noqa: E402
     THUMBNAIL_RATE_LIMIT_CALLS,
     THUMBNAIL_RATE_LIMIT_SECONDS,
 )
-from .routes.events import router as events_router  # noqa: E402
-from .routes.files import router as files_router  # noqa: E402
-from .routes.favorites import router as favorites_router  # noqa: E402
-from .routes.jobs import router as jobs_router  # noqa: E402
-from .routes.share import download_share, router as share_router  # noqa: E402
+from .routes.events import router as events_router
+from .routes.files import router as files_router
+from .routes.favorites import router as favorites_router
+from .routes.jobs import router as jobs_router
+from .routes.share import download_share, router as share_router
+from logging import basicConfig, getLogger
 
-from logging import basicConfig, getLogger  # noqa: E402
 
 basicConfig(level=os.getenv("CLOUD_PANEL_LOG_LEVEL", "INFO"))
 logger = getLogger("cloud_panel")

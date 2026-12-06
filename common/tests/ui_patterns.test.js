@@ -39,7 +39,7 @@ assert.equal(/\.filters,\s*\.search-form\s*\{[\s\S]*border-radius: var\(--radius
 assert.equal(/\.data-table, \.data-table thead/.test(prowlarrResponsiveCss), false);
 assert.equal(/\.data-table td::before/.test(prowlarrResponsiveCss), false);
 assert.equal(/\.panel-head, \.filters, \.search-form/.test(prowlarrResponsiveCss), false);
-assert.equal(/\.filters\s*\{[\s\S]*border-radius: var\(--radius-panel\)/.test(torrentTorrentsCss), false);
+assert.equal(/\.filters\s*\{[^}]*border-radius: var\(--radius-panel\)/.test(torrentTorrentsCss), false);
 assert.equal(/\.form-grid,\s*\.filters/.test(torrentHomeCss), false);
 assert.equal(/\.form-grid,\s*[\r\n\s]*\.filters/.test(torrentResponsiveCss), false);
 assert.equal(/\.filters\s*\{\s*margin:/.test(torrentResponsiveCss), false);

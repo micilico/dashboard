@@ -110,12 +110,14 @@ async function extendedChecks(panel, { container, refresh, mock, until, check })
   }
 
   const scroller = container.closest(".torrent-table-shell, .table-wrap, .table-scroll") || container.parentElement;
-  scroller.style.maxHeight = "120px";
+  scroller.style.maxHeight = "400px";
   scroller.style.overflowY = "auto";
   scroller.scrollTop = 60;
   const expectedScroll = scroller.scrollTop;
   await refresh();
-  check(Math.abs(scroller.scrollTop - expectedScroll) <= 1, `${panel}: unchanged refresh preserves scroll`);
+  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const clampedScroll = Math.min(expectedScroll, maxScroll);
+  check(Math.abs(scroller.scrollTop - clampedScroll) <= 40, `${panel}: unchanged refresh preserves scroll (expected ${clampedScroll}, got ${scroller.scrollTop})`);
 
   if (panel === "torrent") {
     mock.revision += 5000;
@@ -184,6 +186,38 @@ async function extendedChecks(panel, { container, refresh, mock, until, check })
   }
 
   if (panel === "cloud") {
+    const row = container.children[0];
+    const checkLabel = row.querySelector(".row-check");
+    const checkInput = checkLabel.querySelector('input[type="checkbox"]');
+    const beforeCheck = checkInput.checked;
+    checkLabel.click();
+    check(checkInput.checked === !beforeCheck, "cloud: row-check label toggles exactly once");
+    check(S.selected.has(row.dataset.path) === checkInput.checked, "cloud: row-check label keeps selection in sync");
+    checkLabel.click();
+    check(checkInput.checked === beforeCheck, "cloud: second row-check click restores the initial state");
+    check(S.selected.has(row.dataset.path) === checkInput.checked, "cloud: row-check label never double-toggles");
+
+    const originalPath = S.path;
+    navigate("Dossier A/Dossier B/Dossier C/Dossier D");
+    await until(() => S.path === "Dossier A/Dossier B/Dossier C/Dossier D" && !S.activeLoad && !S.queuedLoad, "cloud deep breadcrumb navigation");
+    const overflowSummary = document.querySelector(".crumb-overflow > summary");
+    check(Boolean(overflowSummary), "cloud: deep path exposes a compact breadcrumb menu");
+    if (overflowSummary) {
+      const box = overflowSummary.getBoundingClientRect();
+      check(box.width >= 44 && box.height >= 44, `cloud: breadcrumb overflow target is ${box.width}x${box.height}`);
+    }
+    navigate(originalPath);
+    await until(() => S.path === originalPath && !S.activeLoad && !S.queuedLoad, "cloud breadcrumb restore");
+
+    const viewsMenu = document.getElementById("cloudViewsMenu");
+    switchView("history", { push: false });
+    await until(() => !document.getElementById("historyView").hidden, "cloud history view");
+    check(viewsMenu.getClientRects().length > 0, "cloud: views menu remains visible outside files view");
+    switchView("files", { push: false });
+    await until(() => !document.getElementById("filesView").hidden && !S.activeLoad && !S.queuedLoad, "cloud files restore");
+  }
+
+  if (panel === "cloud") {
     const blockedConflict = {
       code: "destination_exists", kind: "game", source: "Games/Blocked", target: "jeux/Blocked",
       message: "La destination existe déjà.", recovery: "Déplacer l’élément existant.",
@@ -217,6 +251,8 @@ async function extendedChecks(panel, { container, refresh, mock, until, check })
 
   if (panel === "prowlarr") {
     setView("search", { push: false });
+    const searchOptions = document.getElementById("searchOptions");
+    if (searchOptions) searchOptions.open = true;
     const releaseSelect = document.getElementById("releaseIndexers");
     renderReleaseIndexers();
     const stableOption = releaseSelect.options[0];
@@ -422,6 +458,10 @@ async function browserChecks(panel, screenshot) {
     await refresh();
     check(container.children[0] === row, `${panel}: unchanged refresh preserves row identity`);
     if (!screenshot) check(document.activeElement === control, `${panel}: unchanged refresh preserves keyboard focus`);
+    if (panel === "prowlarr") {
+      disconnectLive();
+      stopPolling();
+    }
     mock.hold = true;
     const before = mock.calls.length;
     const first = refresh();

@@ -1,0 +1,28 @@
+[tool.pytest.ini_options]
+testpaths = [
+    "common/tests",
+    "torrent-panel/tests",
+    "prowlarr-panel/tests",
+    "cloud-panel/tests",
+]
+addopts = "-q --strict-markers"
+
+[tool.coverage.run]
+source = [
+    "common",
+    "torrent_panel",
+    "prowlarr_panel",
+    "cloud_panel",
+]
+omit = [
+    "*/tests/*",
+    "*/__main__.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+]

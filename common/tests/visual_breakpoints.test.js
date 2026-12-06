@@ -83,6 +83,9 @@ function metricScript(name) {
             }))
             .filter((target) => target.height < 44 || target.width < 44),
           primaryNavVisible: Array.from(document.querySelectorAll(".nav > a")).filter(visible).length,
+          bottomNavVisible: visible(document.querySelector(".bottom-nav")),
+          bottomNavLinks: Array.from(document.querySelectorAll(".bottom-nav > a")).filter(visible).length,
+          bottomMoreToggleVisible: visible(document.querySelector(".bottom-nav .nav-more-toggle")),
           secondaryNavVisible: Array.from(document.querySelectorAll(".nav-more-panel a")).filter(visible).length,
           moreSummaryVisible: visible(document.querySelector(".nav-more summary")),
           morePanelVisible: visible(document.querySelector(".nav-more-panel")),
@@ -149,6 +152,24 @@ function shellFixture() {
               </details>
             </nav>
           </header>
+          <nav class="bottom-nav" aria-label="Navigation mobile">
+            ${navItem("bottomHomeLink", "Accueil", true)}
+            ${navItem("bottomTorrentLink", "Torrents")}
+            ${navItem("bottomProwlarrLink", "Recherche")}
+            ${navItem("bottomCloudLink", "Cloud")}
+            <div class="nav-more bottom-nav-more">
+              <button class="nav-more-toggle" type="button" aria-expanded="false" aria-controls="bottom-nav-more-panel" aria-label="Afficher les destinations secondaires">
+                <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
+                <span class="nav-label">Plus</span>
+              </button>
+              <div class="nav-more-panel" id="bottom-nav-more-panel" aria-hidden="true">
+                ${navItem("bottomMediaLink", "Médias")}
+                ${navItem("bottomStorageLink", "Système")}
+                ${navItem("bottomHealthLink", "Santé")}
+                ${navItem("bottomActivityLink", "Activité")}
+              </div>
+            </div>
+          </nav>
           <section class="page-header"><div class="page-header-copy"><p class="eyebrow">Vue</p><h1>Vue d'ensemble</h1><p class="page-subtitle">Contrôle visuel.</p></div></section>
           <section class="content-panel"><div class="system-state empty" role="status"><p class="system-state-title">État vide</p></div></section>
         </main>
@@ -278,11 +299,15 @@ for (const fixture of Object.keys(fixtures)) {
 }
 
 const shellMobile = results.find((item) => item.fixture === "shell" && item.viewportWidth === 375);
-assert.equal(shellMobile.primaryNavVisible, 4);
-assert.equal(shellMobile.moreSummaryVisible, true);
+assert.equal(shellMobile.primaryNavVisible, 0);
+assert.equal(shellMobile.bottomNavVisible, true);
+assert.equal(shellMobile.bottomNavLinks, 4);
+assert.equal(shellMobile.bottomMoreToggleVisible, true);
+assert.equal(shellMobile.moreSummaryVisible, false);
 assert.equal(shellMobile.morePanelVisible, false);
 
 const shellTablet = results.find((item) => item.fixture === "shell" && item.viewportWidth === 1024);
+assert.equal(shellTablet.bottomNavVisible, false);
 assert.equal(shellTablet.moreSummaryVisible, false);
 assert.equal(shellTablet.secondaryNavVisible, 4);
 
