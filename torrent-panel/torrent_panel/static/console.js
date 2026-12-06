@@ -17,6 +17,7 @@ const state = {
   loadQueued: false,
   payloadSignatures: {},
   lastFlows: null,
+  uploadRanking: null,
 };
 
 const els = {
@@ -1297,6 +1298,95 @@ function isNewerFlowPayload(candidate, current) {
   return candidateAt >= currentAt;
 }
 
+function uploadRankingRange(period, today, start, end) {
+  if (period === "custom") return { start, end };
+  const date = new Date(`${today}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - (Number(period) - 1));
+  return { start: date.toISOString().slice(0, 10), end: today };
+}
+
+function rankTorrentUploads(daily, start, end) {
+  const totals = new Map();
+  for (const day of daily || []) {
+    if (day.date < start || day.date > end) continue;
+    for (const item of day.torrents || []) {
+      const uploaded = Math.max(0, Number(item.uploaded) || 0);
+      if (!item.hash || !Number.isFinite(uploaded) || !uploaded) continue;
+      const row = totals.get(item.hash) || { hash: item.hash, name: item.name, uploaded: 0 };
+      row.name = item.name;
+      row.uploaded += uploaded;
+      totals.set(item.hash, row);
+    }
+  }
+  return [...totals.values()].sort((a, b) => b.uploaded - a.uploaded || String(a.name).localeCompare(String(b.name), "fr"));
+}
+
+function renderTorrentUploadRanking(data = {}) {
+  const host = document.querySelector("#uploadRankingGrid");
+  if (!host) return;
+  if (!state.uploadRanking) {
+    const period = element("select", { attrs: { id: "uploadRankingPeriod" } });
+    for (const [value, label] of [["1", "Aujourd’hui"], ["7", "7 derniers jours"], ["30", "30 derniers jours"], ["custom", "Période personnalisée"]]) {
+      period.append(element("option", { text: label, attrs: { value } }));
+    }
+    period.value = "7";
+    const start = element("input", { attrs: { id: "uploadRankingStart", type: "date" } });
+    const end = element("input", { attrs: { id: "uploadRankingEnd", type: "date" } });
+    const custom = element("div", { className: "upload-ranking-dates", children: [
+      element("label", { text: "Du", attrs: { for: start.id }, children: [start] }),
+      element("label", { text: "Au", attrs: { for: end.id }, children: [end] }),
+    ] });
+    custom.hidden = true;
+    const summary = element("p", { className: "upload-ranking-summary", attrs: { role: "status", "aria-live": "polite" } });
+    const list = element("ol", { className: "upload-ranking-list" });
+    const notice = element("p", { className: "muted upload-ranking-notice" });
+    host.replaceChildren(panel("Torrents les plus partagés", "Top 10 par volume envoyé aux autres utilisateurs sur la période.", [
+      element("div", { className: "upload-ranking-controls", children: [
+        element("label", { text: "Période", attrs: { for: period.id }, children: [period] }), custom,
+      ] }), summary, list, notice,
+    ]));
+    state.uploadRanking = { period, start, end, custom, summary, list, notice, data };
+    for (const control of [period, start, end]) {
+      control.addEventListener("change", () => renderTorrentUploadRanking(state.uploadRanking.data));
+    }
+  }
+  const view = state.uploadRanking;
+  view.data = data;
+  const today = data.today || new Date().toISOString().slice(0, 10);
+  if (!view.start.value) view.start.value = uploadRankingRange("7", today).start;
+  if (!view.end.value) view.end.value = today;
+  view.start.max = today;
+  view.end.max = today;
+  view.custom.hidden = view.period.value !== "custom";
+  const range = uploadRankingRange(view.period.value, today, view.start.value, view.end.value);
+  view.list.replaceChildren();
+  const started = data.startedAt ? String(data.startedAt).slice(0, 10) : "";
+  view.notice.textContent = started
+    ? `Mesures depuis le ${started} · historique de ${data.historyDays || 60} jours observés · journées en ${data.timeZone || "heure serveur"}. Les volumes antérieurs ne sont pas reconstitués. Les écarts entre deux mesures sont attribués au jour de la dernière mesure.`
+    : "Le classement se remplira dès que de nouveaux volumes envoyés seront mesurés.";
+  if (!range.start || !range.end || range.start > range.end || range.end > today) {
+    view.summary.textContent = "Choisis une date de début antérieure ou égale à la fin, sans dépasser aujourd’hui.";
+    return;
+  }
+  const rows = rankTorrentUploads(data.daily, range.start, range.end);
+  const total = rows.reduce((sum, item) => sum + item.uploaded, 0);
+  view.summary.textContent = rows.length
+    ? `${formatBytes(total)} envoyés par ${rows.length} torrent${rows.length > 1 ? "s" : ""} · du ${range.start} au ${range.end}.`
+    : "Aucun volume envoyé mesuré sur cette période.";
+  const max = rows[0]?.uploaded || 1;
+  for (const item of rows.slice(0, 10)) {
+    const meter = element("meter", { className: "upload-ranking-bar", attrs: {
+      min: 0, max, value: item.uploaded, "aria-label": `${item.name} : ${formatBytes(item.uploaded)} envoyés`,
+    } });
+    view.list.append(element("li", { className: "upload-ranking-row", children: [
+      element("div", { className: "upload-ranking-heading", children: [
+        element("strong", { className: "upload-ranking-name", text: item.name }),
+        element("span", { className: "upload-ranking-value", text: formatBytes(item.uploaded) }),
+      ] }), meter,
+    ] }));
+  }
+}
+
 async function renderStats(payloadOverride) {
   configureContentGrid("8-4");
   configureSummaryGrid("summary-grid-trio");
@@ -1322,6 +1412,7 @@ async function renderStats(payloadOverride) {
   const stats = payload.stats || {};
   const totals = stats.totals || {};
   const daily = stats.daily || [];
+  renderTorrentUploadRanking(stats.torrentUploads);
   const ratioThreshold = payload.ratioThreshold || {};
   const ratioAlerts = payload.ratioAlerts || [];
   const threshold = ratioThreshold.threshold ?? 10;

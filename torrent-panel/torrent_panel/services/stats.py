@@ -6,6 +6,7 @@ qBittorrent counters), disk usage, torrent activity and derived counters.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -14,7 +15,24 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from fastapi import FastAPI
+
+from ..qbittorrent import QbitError
+
 logger = logging.getLogger("torrent_panel.stats")
+
+
+async def sample_transfer_stats(app: FastAPI, interval_seconds: float) -> None:
+    """Keep daily transfer measurements running even with no browser connected."""
+    while True:
+        try:
+            torrents = await app.state.qbit.torrents()
+            await asyncio.to_thread(app.state.stats.observe, torrents)
+        except QbitError:
+            logger.info("Statistics collection temporarily unavailable")
+        except Exception as exc:
+            logger.warning("Statistics collection failed: %s", type(exc).__name__)
+        await asyncio.sleep(interval_seconds)
 
 
 class StatsStore:
@@ -60,6 +78,8 @@ class StatsStore:
         day = days.setdefault(today, {})
         day.setdefault("downloaded", 0)
         day.setdefault("uploaded", 0)
+        upload_days = state.get("torrentUploadDays") if isinstance(state.get("torrentUploadDays"), dict) else {}
+        upload_day = upload_days.setdefault(today, {})
 
         current: dict[str, dict[str, Any]] = {}
         downloaded_delta = 0
@@ -78,7 +98,13 @@ class StatsStore:
             old = previous.get(torrent_hash) if isinstance(previous.get(torrent_hash), dict) else None
             if old:
                 downloaded_delta += max(0, downloaded - self._positive_int(old.get("downloaded")))
-                uploaded_delta += max(0, uploaded - self._positive_int(old.get("uploaded")))
+                delta = max(0, uploaded - self._positive_int(old.get("uploaded")))
+                uploaded_delta += delta
+                if delta and state.get("torrentUploadStartedAt"):
+                    entry = upload_day.setdefault(torrent_hash, {"name": "", "uploaded": 0})
+                    entry["uploaded"] = self._positive_int(entry.get("uploaded")) + delta
+            if torrent_hash in upload_day:
+                upload_day[torrent_hash]["name"] = str(torrent.get("name") or "Torrent sans nom")
             speed_sum += self._positive_float(torrent.get("downloadSpeed")) + self._positive_float(torrent.get("uploadSpeed"))
 
         day["downloaded"] = self._positive_int(day.get("downloaded")) + downloaded_delta
@@ -119,16 +145,22 @@ class StatsStore:
             day["diskFreeBytes"] = self._positive_int(disk.get("freeBytes"))
             day["diskTotalBytes"] = self._positive_int(disk.get("totalBytes"))
 
-        day["mediaCompleted"] = len(
-            [
-                entry
-                for entry in (media_history or [])
-                if str(entry.get("completedAt") or entry.get("updatedAt") or "").startswith(today)
-            ]
-        )
-        day["alerts"] = len(alerts or [])
+        if media_history is not None:
+            day["mediaCompleted"] = len(
+                [
+                    entry
+                    for entry in media_history
+                    if str(entry.get("completedAt") or entry.get("updatedAt") or "").startswith(today)
+                ]
+            )
+        if alerts is not None:
+            day["alerts"] = len(alerts)
 
-        state = {"updatedAt": state.get("updatedAt", ""), "torrents": current, "days": self._trim_days(days)}
+        state = {
+            "updatedAt": state.get("updatedAt", ""), "torrents": current, "days": self._trim_days(days),
+            "torrentUploadStartedAt": state.get("torrentUploadStartedAt") or now,
+            "torrentUploadDays": self._trim_days(upload_days),
+        }
         if json.dumps(state, sort_keys=True) != previous_serialized:
             state["updatedAt"] = now
             self._state = state
@@ -179,6 +211,21 @@ class StatsStore:
                 "observedDays": len(days),
             },
             "daily": daily[-self._history_days:],
+            "torrentUploads": {
+                "startedAt": state.get("torrentUploadStartedAt"),
+                "today": datetime.now().astimezone().date().isoformat(),
+                "timeZone": datetime.now().astimezone().strftime("%Z"),
+                "historyDays": self._history_days,
+                "daily": [
+                    {"date": date_key, "torrents": [
+                        {"hash": key, "name": str(item.get("name") or "Torrent sans nom"),
+                         "uploaded": self._positive_int(item.get("uploaded"))}
+                        for key, item in entries.items() if isinstance(item, dict)
+                    ]}
+                    for date_key, entries in sorted((state.get("torrentUploadDays") or {}).items())[-self._history_days:]
+                    if isinstance(entries, dict)
+                ],
+            },
         }
 
     def _load(self) -> dict[str, Any]:

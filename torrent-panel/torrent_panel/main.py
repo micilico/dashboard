@@ -8,7 +8,7 @@ import os
 import sys
 import asyncio
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -52,6 +52,7 @@ from .config import (
     STATS_PUBLIC_PREFIX,
     STATS_STATE_PATH,
     STATS_PERSIST_DEBOUNCE_SECONDS,
+    STATS_SAMPLE_INTERVAL_SECONDS,
     STORAGE_PUBLIC_PREFIX,
     TRACKER_STATS_STATE_PATH,
     TRACKER_STATS_PERSIST_DEBOUNCE_SECONDS,
@@ -94,7 +95,7 @@ from .services.organization_runs import OrganizationRunStore
 from .services.organizer import LibraryInventoryCache, VerifiedResumeManager
 from .services.metadata import MediaMetadataResolver
 from .services.ratio_monitor import RatioMonitor
-from .services.stats import StatsStore
+from .services.stats import StatsStore, sample_transfer_stats
 from .services.tracker_stats import TrackerStatsStore
 from .services.monitoring import close_http_clients, initialize_http_clients
 from .services.live import VALID_TOPICS, build_live_hub
@@ -122,7 +123,11 @@ async def lifespan(app: FastAPI):
     await app.state.section_hub.start()
     await app.state.media_automation.start()
     await app.state.auto_relink.start()
+    stats_task = asyncio.create_task(sample_transfer_stats(app, STATS_SAMPLE_INTERVAL_SECONDS), name="transfer-statistics")
     yield
+    stats_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await stats_task
     await app.state.section_hub.stop()
     await app.state.auto_relink.stop()
     await app.state.media_automation.stop()

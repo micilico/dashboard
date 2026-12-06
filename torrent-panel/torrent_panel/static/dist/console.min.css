@@ -1578,6 +1578,39 @@ body.has-job-status .toast {
   grid-column: 2;
 }
 
+.upload-ranking-controls {
+  display: grid;
+  grid-template-columns: minmax(180px, 300px) minmax(0, 1fr);
+  align-items: end;
+  gap: var(--space-16);
+  margin-bottom: var(--space-16);
+}
+.upload-ranking-controls label,
+.upload-ranking-controls input,
+.upload-ranking-controls select { min-width: 0; }
+.upload-ranking-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-12); }
+.upload-ranking-summary { color: var(--muted); margin-bottom: var(--space-16); }
+.upload-ranking-list { list-style: decimal; margin: 0; padding-left: 28px; }
+.upload-ranking-row { padding: var(--space-12) 0; }
+.upload-ranking-row::marker { color: var(--text-subtle); font-variant-numeric: tabular-nums; }
+.upload-ranking-heading { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-16); }
+.upload-ranking-name { min-width: 0; overflow-wrap: anywhere; font-size: .95rem; }
+.upload-ranking-value { flex: 0 0 auto; color: var(--success-text); font-variant-numeric: tabular-nums; }
+.upload-ranking-bar { display: block; width: 100%; height: 12px; margin-top: var(--space-8); border: 0; background: var(--surface-3); border-radius: 12px; }
+.upload-ranking-bar::-webkit-meter-bar { background: var(--surface-3); border: 0; border-radius: 12px; }
+.upload-ranking-bar::-webkit-meter-optimum-value { background: var(--accent); border-radius: 12px; }
+.upload-ranking-bar::-moz-meter-bar { background: var(--accent); border-radius: 12px; }
+.upload-ranking-notice { margin-top: var(--space-16); font-size: .8rem; line-height: 1.5; }
+@media (max-width: 767px) {
+  .upload-ranking-controls { grid-template-columns: minmax(0, 1fr); }
+  .upload-ranking-heading { align-items: flex-start; gap: var(--space-8); }
+  .upload-ranking-controls input,
+  .upload-ranking-controls select { font-size: 1rem; }
+}
+@media (max-width: 375px) {
+  .upload-ranking-dates { grid-template-columns: minmax(0, 1fr); }
+}
+
 .summary-grid-console {
   grid-template-columns: repeat(12, minmax(0, 1fr));
   padding-left: 40px;

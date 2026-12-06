@@ -33,6 +33,18 @@ Internet
 
 ## Démarrage
 
+La page Statistiques propose un classement des dix torrents ayant envoyé le plus
+de données sur une période (aujourd’hui, 7 jours, 30 jours ou dates personnalisées).
+Le suivi par torrent commence à la mise à jour : les anciens totaux ne permettent
+pas de reconstituer ce classement. Les mesures sont conservées dans le fichier
+de statistiques, y compris pour les torrents supprimés, pendant la fenêtre
+`TORRENT_PANEL_STATS_HISTORY_DAYS` (60 jours observés par défaut).
+La collecte continue sans navigateur connecté, toutes les
+`TORRENT_PANEL_STATS_SAMPLE_INTERVAL_SECONDS` (60 s par défaut, minimum 15 s).
+Les périodes correspondent aux journées du fuseau horaire du serveur ; les écarts
+entre deux relevés sont attribués au jour du dernier relevé. Le classement porte
+sur chaque torrent complet, sans ventilation par fichier dans un torrent.
+
 Prérequis : Docker Compose, Python 3.12 et Node.js 24 pour le développement.
 
 ```bash

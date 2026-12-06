@@ -486,10 +486,22 @@ vm.runInNewContext(
 ${fs.readFileSync("common/js/dom.js", "utf8")}
 window.__DASHBOARD_CONSOLE_CONFIG__ = { section: "stats", apiPrefix: "/api", publicPrefix: "/stats-panel" };
 ${consoleSource}
-globalThis.__chartTest = { seriesLineChart, chartEmptyState, renderLiveSection, renderFlows, state, els };`,
+globalThis.__chartTest = { seriesLineChart, chartEmptyState, renderLiveSection, renderFlows, rankTorrentUploads, uploadRankingRange, state, els };`,
   chartContext,
 );
 const chartApi = chartContext.__chartTest;
+const uploadRows = chartApi.rankTorrentUploads([
+  { date: "2026-12-01", torrents: [{ hash: "a", name: "Same", uploaded: 100 }, { hash: "b", name: "Same", uploaded: 300 }] },
+  { date: "2026-12-02", torrents: [{ hash: "a", name: "Renamed", uploaded: 250 }, { hash: "b", uploaded: -5 }] },
+  { date: "2026-11-30", torrents: [{ hash: "c", name: "Outside", uploaded: 10000 }] },
+], "2026-12-01", "2026-12-02");
+assert.equal(uploadRows.length, 2);
+assert.equal(uploadRows[0].name, "Renamed");
+assert.equal(uploadRows[0].uploaded, 350);
+assert.equal(uploadRows[1].uploaded, 300);
+assert.equal(chartApi.rankTorrentUploads([], "2026-12-01", "2026-12-02").length, 0);
+assert.equal(JSON.stringify(chartApi.uploadRankingRange("7", "2026-01-03")), JSON.stringify({ start: "2025-12-28", end: "2026-01-03" }));
+assert.equal(JSON.stringify(chartApi.uploadRankingRange("custom", "2026-01-03", "2025-12-01", "2025-12-10")), JSON.stringify({ start: "2025-12-01", end: "2025-12-10" }));
 chartApi.els.lastCheck.textContent = "Dernière donnée valide";
 chartApi.renderLiveSection({ type: "section", topic: "stats", stale: true, collectedAt: "2026-10-26T10:00:05Z", data: { error: { code: "offline" }, stats: { daily: [] } } });
 assert.equal(chartApi.els.lastCheck.textContent, "Dernière donnée valide", "stale console frames must not advance freshness timestamps");

@@ -782,10 +782,11 @@ async def _activity_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
 async def _stats_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
     qbit = app.state.qbit
     torrents: list[dict[str, Any]] = []
+    torrents_available = True
     try:
         torrents = await qbit.torrents()
     except QbitError:
-        torrents = []
+        torrents_available = False
     dashboard = await dashboard_snapshot(app)
     stats_store = getattr(app.state, "stats", None)
     ratio_monitor = getattr(app.state, "ratio_monitor", None)
@@ -798,7 +799,8 @@ async def _stats_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
             media_history=media_history,
             alerts=dashboard.get("alerts", []),
         )
-        if stats_store is not None
+        if stats_store is not None and torrents_available
+        else stats_store.snapshot() if stats_store is not None
         else {}
     )
     return {
