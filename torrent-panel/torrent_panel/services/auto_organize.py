@@ -233,6 +233,98 @@ async def _source_refresh_target(
     return fallback
 
 
+def _ancestor_dirs(target_dir: str) -> list[str]:
+    """Mount-relative ancestors of a dir, from the root down to its parent.
+
+    E.g. ``qbittorrent/Series/Show/Saison 1`` ->
+    ``[qbittorrent, qbittorrent/Series, qbittorrent/Series/Show]``.
+    The rclone VFS cache can hide a newly created folder behind a stale
+    parent listing: refreshing the child alone then discovers nothing,
+    while refreshing each ancestor non-recursively, root first, does.
+    """
+    parts = [part for part in str(target_dir or "").split("/") if part]
+    return ["/".join(parts[:index]) for index in range(1, len(parts))]
+
+
+async def _refresh_one_dir(
+    refresh_rclone: Callable[..., Awaitable[Any]],
+    directory: str,
+    recursive: bool,
+    torrent_hash: str,
+    phase: str,
+) -> Exception | None:
+    """Refresh one dir with the bounded retry policy; log every attempt."""
+    last_error: Exception | None = None
+    for attempt in range(1, _REFRESH_ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            await refresh_rclone(
+                dirs=[directory],
+                recursive=recursive,
+                async_run=False,
+                timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
+            )
+            if attempt > 1:
+                logger.info(
+                    "auto-organize[%s]: %s refresh succeeded on attempt %d "
+                    "kind=ok duration_seconds=%.3f dir=%s recursive=%s",
+                    torrent_hash[:8],
+                    phase,
+                    attempt,
+                    time.monotonic() - started,
+                    directory,
+                    recursive,
+                )
+            return None
+        except Exception as exc:
+            last_error = exc
+            logger.warning(
+                "auto-organize[%s]: %s refresh attempt %d/%d failed "
+                "kind=%s duration_seconds=%.3f dir=%s recursive=%s error=%s",
+                torrent_hash[:8],
+                phase,
+                attempt,
+                _REFRESH_ATTEMPTS,
+                _refresh_error_kind(exc),
+                time.monotonic() - started,
+                directory,
+                recursive,
+                _sanitize_reason(
+                    exc.public_message if isinstance(exc, QbitError) else str(exc)
+                ),
+            )
+            if attempt < _REFRESH_ATTEMPTS:
+                await asyncio.sleep(0.5 * attempt)
+    return last_error
+
+
+async def _refresh_with_ancestors(
+    refresh_rclone: Callable[..., Awaitable[Any]],
+    target_dir: str,
+    target_recursive: bool,
+    torrent_hash: str,
+    phase: str,
+    *,
+    include_target: bool = True,
+) -> Exception | None:
+    """Refresh ancestors root-first (confirmed each), then the target dir.
+
+    Stops at the first dir that keeps failing after its retries: deeper
+    refreshes are pointless (and misleading) until ancestors are confirmed
+    fresh. Never falls back to a recursive refresh of the whole library.
+    """
+    steps = [(ancestor, False) for ancestor in _ancestor_dirs(target_dir)]
+    if include_target:
+        steps.append((target_dir, target_recursive))
+    for directory, recursive in steps:
+        error = await _refresh_one_dir(
+            refresh_rclone, directory, recursive, torrent_hash, phase
+        )
+        if error is not None:
+            return error
+    return None
+
+
 async def _wait_until_settled(
     qbit: Any,
     torrent_hash: str,
@@ -378,8 +470,10 @@ async def _resume_and_confirm_forced(
     """
     reason = ""
     try:
+        # qBittorrent starts the torrent itself when force start is enabled
+        # (it transitions to forcedUP); a separate resume call is not needed
+        # and would be redundant.
         await qbit.set_force_start_many([torrent_hash], True)
-        await qbit.resume_many([torrent_hash])
     except Exception as exc:
         detail = (
             exc.public_message
@@ -456,6 +550,7 @@ async def _organize_locked(
     verify_timeout_seconds: float,
     verify_poll_seconds: float,
     resume_timeout_seconds: float,
+    inventory_retry_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
     if not qbit_root or not mount_root:
         return _result(
@@ -534,51 +629,13 @@ async def _organize_locked(
     source_dir, source_recursive = await _source_refresh_target(
         qbit, fresh, torrent_hash, qbit_root, mount_root
     )
-    # Slow or transiently failing rc refreshes are retried (the media
-    # workflow's own rclone step uses the same policy); only a persistent
-    # failure skips the automatic organization. Every attempt is logged
-    # with its duration and failure kind (timeout vs connection vs http)
-    # so a slow recursive refresh is distinguishable from a dead endpoint.
-    refresh_error: Exception | None = None
-    for attempt in range(1, _REFRESH_ATTEMPTS + 1):
-        attempt_started = time.monotonic()
-        try:
-            await refresh_rclone(
-                dirs=[source_dir],
-                recursive=source_recursive,
-                async_run=False,
-                timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
-            )
-            refresh_error = None
-            if attempt > 1:
-                logger.info(
-                    "auto-organize[%s]: source refresh succeeded on attempt %d "
-                    "kind=ok duration_seconds=%.3f dir=%s recursive=%s",
-                    torrent_hash[:8],
-                    attempt,
-                    time.monotonic() - attempt_started,
-                    source_dir,
-                    source_recursive,
-                )
-            break
-        except Exception as exc:
-            refresh_error = exc
-            logger.warning(
-                "auto-organize[%s]: source refresh attempt %d/%d failed "
-                "kind=%s duration_seconds=%.3f dir=%s recursive=%s error=%s",
-                torrent_hash[:8],
-                attempt,
-                _REFRESH_ATTEMPTS,
-                _refresh_error_kind(exc),
-                time.monotonic() - attempt_started,
-                source_dir,
-                source_recursive,
-                _sanitize_reason(
-                    exc.public_message if isinstance(exc, QbitError) else str(exc)
-                ),
-            )
-            if attempt < _REFRESH_ATTEMPTS:
-                await asyncio.sleep(0.5 * attempt)
+    # Ancestors are refreshed (and confirmed) root-first before the target:
+    # a stale parent listing hides newly created folders from a targeted
+    # refresh of the child alone. Slow or transiently failing rc refreshes
+    # are retried per dir; only a persistent failure skips the organization.
+    refresh_error = await _refresh_with_ancestors(
+        refresh_rclone, source_dir, source_recursive, torrent_hash, "source"
+    )
     if refresh_error is not None:
         detail = (
             refresh_error.public_message
@@ -626,25 +683,37 @@ async def _organize_locked(
         )
     save_path_before_plan = _save_path(fresh)
 
-    try:
-        if inventory_cache is not None:
-            inventory = await inventory_cache.get(mount_root, qbit_root, force=True)
-        else:
-            inventory = await asyncio.to_thread(
-                build_library_inventory, mount_root, qbit_root
+    async def load_inventory() -> Any | None:
+        try:
+            if inventory_cache is not None:
+                loaded = await inventory_cache.get(mount_root, qbit_root, force=True)
+            else:
+                loaded = await asyncio.to_thread(
+                    build_library_inventory, mount_root, qbit_root
+                )
+        except Exception as exc:
+            logger.warning(
+                "auto-organize[%s]: inventory failed: %s",
+                torrent_hash[:8],
+                _sanitize_reason(str(exc)),
             )
-    except Exception as exc:
-        logger.warning(
-            "auto-organize[%s]: inventory failed: %s",
-            torrent_hash[:8],
-            _sanitize_reason(str(exc)),
+            return None
+        if loaded is None or not getattr(loaded, "available", False):
+            return None
+        return loaded
+
+    async def build_plan(inventory_obj: Any) -> dict[str, Any]:
+        return await build_organization_plan(
+            qbit,
+            qbit_root,
+            hashes=[torrent_hash],
+            mount_root=mount_root,
+            metadata_resolver=metadata_resolver,
+            inventory=inventory_obj,
         )
-        return skipped(
-            "Inventaire du montage indisponible — rangement automatique refusé.",
-            "inventory_unavailable",
-            source_dirs=[source_dir],
-        )
-    if inventory is None or not getattr(inventory, "available", False):
+
+    inventory = await load_inventory()
+    if inventory is None:
         return skipped(
             "Inventaire du montage indisponible — rangement automatique refusé.",
             "inventory_unavailable",
@@ -652,14 +721,7 @@ async def _organize_locked(
         )
 
     try:
-        plan = await build_organization_plan(
-            qbit,
-            qbit_root,
-            hashes=[torrent_hash],
-            mount_root=mount_root,
-            metadata_resolver=metadata_resolver,
-            inventory=inventory,
-        )
+        plan = await build_plan(inventory)
     except QbitError as exc:
         return _result(
             "failed",
@@ -669,6 +731,37 @@ async def _organize_locked(
             code="plan_failed",
             source_dirs=[source_dir],
         )
+
+    # Bounded retry: files may still be invisible in the mount inventory
+    # right after the refresh (stale VFS cache). Wait a few seconds, refresh
+    # the ancestor chain again and force-rebuild the inventory once; if the
+    # files are still missing the plan classification below skips as before.
+    if any(
+        str(item.get("hash") or "").lower() == torrent_hash
+        for item in plan.get("missingTorrents", [])
+    ):
+        logger.warning(
+            "auto-organize[%s]: files still missing from inventory after refresh; "
+            "bounded retry in %.1fs with forced inventory rebuild",
+            torrent_hash[:8],
+            inventory_retry_delay_seconds,
+        )
+        await asyncio.sleep(max(0.0, inventory_retry_delay_seconds))
+        retry_error = await _refresh_with_ancestors(
+            refresh_rclone, source_dir, source_recursive, torrent_hash, "source-retry"
+        )
+        if retry_error is None:
+            refreshed_inventory = await load_inventory()
+            if refreshed_inventory is not None:
+                try:
+                    plan = await build_plan(refreshed_inventory)
+                    inventory = refreshed_inventory
+                except QbitError as exc:
+                    logger.warning(
+                        "auto-organize[%s]: inventory retry plan failed, keeping first plan: %s",
+                        torrent_hash[:8],
+                        exc.public_message,
+                    )
 
     warnings_for_hash = [
         warning
@@ -726,6 +819,12 @@ async def _organize_locked(
         "destination_dirs": [destination_dir],
         "target_path": target_path,
         "kind": str(entry.get("kind") or ""),
+        # Set explicitly at each stage below: the media workflow must only
+        # skip its own rclone refresh when a refresh was actually confirmed
+        # (postRefreshOk), and must never recursively refresh the old
+        # source folder once the move is confirmed (moveConfirmed).
+        "moveConfirmed": False,
+        "postRefreshOk": False,
     }
 
     def unconfirmed_reason(phase: str) -> str:
@@ -830,6 +929,49 @@ async def _organize_locked(
             **base_result,
         )
 
+    if moved:
+        # Discover the new destination and observe the source disappearance
+        # through the same parent-first refresh: the destination's ancestors
+        # are refreshed before it, and the source's ancestors are refreshed
+        # so the stale source folder entry is evicted from its parent
+        # listing. Failures are logged (per attempt) and propagated via
+        # postRefreshOk=False so the media workflow performs its own
+        # targeted refresh instead of assuming success from the move.
+        base_result["moveConfirmed"] = True
+        dest_error = await _refresh_with_ancestors(
+            refresh_rclone, destination_dir, True, torrent_hash, "post-move-destination"
+        )
+        if dest_error is not None:
+            logger.warning(
+                "auto-organize[%s]: post-move destination refresh failed; media workflow will retry",
+                torrent_hash[:8],
+            )
+        source_error = await _refresh_with_ancestors(
+            refresh_rclone,
+            source_dir,
+            source_recursive,
+            torrent_hash,
+            "post-move-source",
+            include_target=False,
+        )
+        if source_error is not None:
+            logger.warning(
+                "auto-organize[%s]: post-move source-ancestors refresh failed; media workflow will retry",
+                torrent_hash[:8],
+            )
+        base_result["postRefreshOk"] = dest_error is None and source_error is None
+        first_post_error = dest_error or source_error
+        if first_post_error is not None:
+            base_result["postRefreshError"] = _sanitize_reason(
+                first_post_error.public_message
+                if isinstance(first_post_error, QbitError)
+                else str(first_post_error)
+            )
+    else:
+        # Already organized: the confirmed pre-plan refresh (ancestors +
+        # target) is the refresh covering this torrent's current location.
+        base_result["postRefreshOk"] = True
+
     if recheck:
         try:
             await qbit.recheck_many([torrent_hash])
@@ -916,6 +1058,7 @@ async def organize_completed_torrent(
     verify_timeout_seconds: float = 180.0,
     verify_poll_seconds: float = 2.0,
     resume_timeout_seconds: float = 30.0,
+    inventory_retry_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
     """Organize one just-completed torrent, then force its sharing.
 
@@ -941,6 +1084,7 @@ async def organize_completed_torrent(
                 verify_timeout_seconds=max(0.0, verify_timeout_seconds),
                 verify_poll_seconds=max(0.01, verify_poll_seconds),
                 resume_timeout_seconds=max(0.0, resume_timeout_seconds),
+                inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
             )
     except asyncio.CancelledError:
         raise

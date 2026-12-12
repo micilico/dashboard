@@ -50,7 +50,7 @@ from ..config import (
 )
 from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
-from .auto_organize import organize_completed_torrent
+from .auto_organize import _REFRESH_ATTEMPTS, _mount_relative_dir, _refresh_with_ancestors, organize_completed_torrent
 
 logger = logging.getLogger("torrent_panel.media_automation")
 
@@ -63,6 +63,39 @@ def sanitize_error_message(message: str) -> str:
     cleaned = re.sub(r"https?://\S+", "[url masquée]", str(message or ""))
     cleaned = re.sub(r"[A-Fa-f0-9]{32,}", "[identifiant masqué]", cleaned)
     return cleaned[:240] or "Erreur non détaillée."
+
+
+def _rc_refresh_error(payload: Any) -> str | None:
+    """Return the error reported in an rclone RC JSON payload, if any.
+
+    HTTP 200 alone does not prove a refresh happened: rclone can signal
+    failures inside the JSON body (``error`` key, possibly nested under
+    ``result``). An empty/`{}` body and async `jobid` submissions are
+    accepted; anything else unexpected is treated as an error so callers
+    retry instead of believing a refresh that did not occur.
+    """
+    if payload is None:
+        return None
+    if not isinstance(payload, dict):
+        return "Réponse RC inattendue"
+    error = payload.get("error")
+    if error:
+        return str(error)[:200]
+    result = payload.get("result")
+    if isinstance(result, dict):
+        if result.get("error"):
+            return str(result["error"])[:200]
+        # rclone reports per-directory vfs/refresh outcomes inside the
+        # result map: "OK" (or empty) on success, or the failure text
+        # (e.g. "directory not found") when that dir could not be refreshed.
+        # Any other non-empty value is an error, even on HTTP 200.
+        for directory, value in result.items():
+            if value is None or value == "" or value == "OK":
+                continue
+            if isinstance(value, dict) and value.get("error"):
+                return f"{directory}: {value['error']}"[:200]
+            return f"{directory}: {value}"[:200]
+    return None
 
 
 def parse_category_library_map(raw: str) -> dict[str, str]:
@@ -375,6 +408,7 @@ class MediaAutomationManager:
             "torrentHash": str(torrent.get("hash") or "").lower(),
             "torrentName": str(torrent.get("name") or "Torrent"),
             "category": str(torrent.get("category") or ""),
+            "savePath": str(torrent.get("savePath") or torrent.get("save_path") or ""),
             "completedAt": datetime.fromtimestamp(completed_at, tz=UTC).isoformat() if completed_at > 0 else now_iso(),
             "state": "pending",
             "stateLabel": "En attente",
@@ -443,15 +477,17 @@ class MediaAutomationManager:
         snapshots_by_hash: dict[str, dict[str, Any]] | None = None,
         *,
         allow_auto_organize: bool = True,
-    ) -> list[str]:
+    ) -> dict[str, dict[str, Any]]:
         """Run the automatic organization once per entry, isolated per torrent.
 
         Never called from a manual retry: ``allow_auto_organize=False`` keeps
         any terminal organize outcome untouched and only marks still-pending
-        steps as skipped. Returns mount-relative dirs (source + destination)
-        to merge into the workflow rclone refresh.
+        steps as skipped. Returns the per-entry organize results keyed by
+        history entry id, so the workflow can tell entries whose content was
+        already refreshed (source parent + destination, inside the wrapper)
+        from entries still needing a targeted rclone refresh.
         """
-        refresh_dirs: list[str] = []
+        results_by_entry: dict[str, dict[str, Any]] = {}
         if not allow_auto_organize:
             for entry in entries:
                 step = entry.get("organize")
@@ -463,11 +499,11 @@ class MediaAutomationManager:
                     "skipped",
                     "Rangement automatique non relancé lors d'un retry manuel.",
                 )
-            return refresh_dirs
+            return results_by_entry
         if not self._config.auto_organize_enabled:
             for entry in entries:
                 self._mark_step(entry, "organize", "skipped", "Rangement automatique désactivé.")
-            return refresh_dirs
+            return results_by_entry
 
         organize_failed = False
         for entry in entries:
@@ -504,6 +540,8 @@ class MediaAutomationManager:
                 "organizeStatus": status,
                 "code": str(result.get("code") or ""),
                 "targetPath": str(result.get("targetPath") or ""),
+                "moveConfirmed": result.get("moveConfirmed") is True,
+                "postRefreshOk": result.get("postRefreshOk") is True,
             }
             message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
             self._mark_step(entry, "organize", step_status, message, **extra)
@@ -518,9 +556,7 @@ class MediaAutomationManager:
                     jellyfin_step = {}
                     entry["jellyfin"] = jellyfin_step
                 jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
-            for directory in list(result.get("sourceDirs") or []) + list(result.get("destinationDirs") or []):
-                if directory and directory not in refresh_dirs:
-                    refresh_dirs.append(str(directory))
+            results_by_entry[str(entry.get("id") or "")] = result
             if status in {"failed", "partial_failure"}:
                 organize_failed = True
                 entry["errorMessage"] = message
@@ -530,7 +566,27 @@ class MediaAutomationManager:
                 "warning",
                 entry_id=entries[0]["id"],
             )
-        return refresh_dirs
+        return results_by_entry
+
+    def _parent_refresh_dirs(
+        self,
+        entries: list[dict[str, Any]],
+        snapshots_by_hash: dict[str, dict[str, Any]] | None,
+    ) -> list[str]:
+        """Non-recursive parent dirs for entries with no targeted refresh dir."""
+        dirs: set[str] = set()
+        for entry in entries:
+            snapshot = (snapshots_by_hash or {}).get(str(entry.get("torrentHash") or "").lower()) or {}
+            save_path = str(snapshot.get("savePath") or entry.get("savePath") or "")
+            if not save_path:
+                continue
+            target = _mount_relative_dir(
+                save_path, self._config.auto_organize_qbit_root, self._config.mount_path
+            )
+            parent = target.rsplit("/", 1)[0] if "/" in target else target
+            if parent:
+                dirs.add(parent)
+        return sorted(dirs)
 
     async def _run_full_workflow(
         self,
@@ -546,15 +602,123 @@ class MediaAutomationManager:
             self._update_entry_state(entry, "rclone_refresh", "Actualisation rclone")
             entry["retry"] = {"full": False, "jellyfin": False}
         self._set_notification("Téléchargement terminé — actualisation des médias…", entry_id=entries[0]["id"])
-        organize_dirs = await self._attempt_organize(
+        organize_results = await self._attempt_organize(
             entries, snapshots_by_hash, allow_auto_organize=allow_auto_organize
         )
-        merged_dirs = refresh_dirs
-        if organize_dirs:
-            merged_dirs = sorted(set(refresh_dirs or []) | set(organize_dirs))
-        rclone_ok = await self._attempt_rclone(entries, merged_dirs)
-        if not rclone_ok:
-            return
+        # An entry's rclone step is only skipped when its refresh was
+        # actually confirmed inside the wrapper (postRefreshOk) — never
+        # merely because the organization succeeded. Remaining entries get
+        # targeted refreshes only:
+        # - moved/confirmed entries: destination recursively + source
+        #   parent non-recursively (the old source folder is gone; never
+        #   recurse into it, even when the forced resume later failed);
+        # - entries never moved: their still-existing source dirs;
+        # - entries with no known dir: their parents, non-recursively.
+        dest_retry_entries: list[dict[str, Any]] = []
+        recursive_entries: list[dict[str, Any]] = []
+        recursive_dirs: set[str] = set()
+        parent_entries: list[dict[str, Any]] = []
+        parent_dirs: set[str] = set()
+        for entry in entries:
+            result = organize_results.get(str(entry.get("id") or "")) or {}
+            status = str(result.get("status") or "")
+            moved_confirmed = result.get("moveConfirmed") is True
+            if result.get("postRefreshOk") is True and (
+                status in {"organized", "already_organized"} or moved_confirmed
+            ):
+                self._mark_step(
+                    entry,
+                    "rclone",
+                    "success",
+                    "Actualisation rclone effectuée (dossiers rafraîchis lors du rangement).",
+                    attempts=1,
+                )
+                self._update_entry_state(entry, "mount_wait", "Attente du montage")
+                continue
+            if moved_confirmed or status in {"organized", "already_organized"}:
+                # Destination refresh is retried below through the same
+                # parent-first chain as the wrapper (ancestors non-recursive
+                # and confirmed, then destination recursive), not through
+                # the batch recursive call.
+                if entry not in dest_retry_entries:
+                    dest_retry_entries.append(entry)
+                if entry not in parent_entries:
+                    parent_entries.append(entry)
+                for directory in result.get("sourceDirs") or []:
+                    parent = str(directory).rsplit("/", 1)[0] if "/" in str(directory) else str(directory)
+                    if parent:
+                        parent_dirs.add(parent)
+            else:
+                contributed = False
+                for directory in result.get("sourceDirs") or []:
+                    if directory:
+                        recursive_dirs.add(str(directory))
+                        contributed = True
+                if not contributed and refresh_dirs:
+                    recursive_dirs.update(str(directory) for directory in refresh_dirs)
+                    contributed = True
+                if contributed:
+                    if entry not in recursive_entries:
+                        recursive_entries.append(entry)
+                elif entry not in parent_entries:
+                    parent_entries.append(entry)
+                    parent_dirs.update(
+                        self._parent_refresh_dirs([entry], snapshots_by_hash)
+                    )
+        for dest_index, entry in enumerate(dest_retry_entries):
+            dest_result = organize_results.get(str(entry.get("id") or "")) or {}
+            dest_dirs = [
+                str(directory)
+                for directory in dest_result.get("destinationDirs") or []
+                if directory
+            ]
+            if not dest_dirs:
+                # No known destination: fall back to the generic targeted
+                # recursive refresh for this entry.
+                if entry not in recursive_entries:
+                    recursive_entries.append(entry)
+                recursive_dirs.update(str(directory) for directory in (refresh_dirs or []))
+                continue
+            dest_error: Exception | None = None
+            for dest_dir in dest_dirs:
+                dest_error = await _refresh_with_ancestors(
+                    self.refresh_rclone,
+                    dest_dir,
+                    True,
+                    str(entry.get("torrentHash") or ""),
+                    "post-move-destination-retry",
+                )
+                if dest_error is not None:
+                    break
+            if dest_error is not None:
+                detail = sanitize_error_message(
+                    str(getattr(dest_error, "public_message", "") or dest_error)
+                )
+                self._mark_rclone_failed(
+                    dest_retry_entries[dest_index:], detail, _REFRESH_ATTEMPTS
+                )
+                return
+            self._mark_step(entry, "rclone", "success", "Actualisation rclone effectuée.", attempts=1)
+            self._update_entry_state(entry, "mount_wait", "Attente du montage")
+        if recursive_entries:
+            if recursive_dirs:
+                if not await self._attempt_rclone(recursive_entries, sorted(recursive_dirs)):
+                    return
+            else:
+                # No targeted dir known for these entries: parents only.
+                for pending_entry in recursive_entries:
+                    if pending_entry not in parent_entries:
+                        parent_entries.append(pending_entry)
+        if parent_entries:
+            if parent_dirs:
+                if not await self._attempt_rclone(
+                    parent_entries, sorted(parent_dirs), recursive=False
+                ):
+                    return
+            elif not recursive_entries:
+                # Last resort (no path information at all): legacy behavior.
+                if not await self._attempt_rclone(parent_entries, None):
+                    return
         mount_ok = await self._attempt_mount(entries)
         if not mount_ok:
             return
@@ -562,11 +726,34 @@ class MediaAutomationManager:
             await asyncio.sleep(self._config.jellyfin_delay_seconds)
         await self._attempt_jellyfin(entries)
 
-    async def _attempt_rclone(self, entries: list[dict[str, Any]], refresh_dirs: list[str] | None = None) -> bool:
+    def _mark_rclone_failed(
+        self, entries: list[dict[str, Any]], last_error: str, attempts: int
+    ) -> None:
+        for entry in entries:
+            self._mark_step(entry, "rclone", "failed", last_error, attempts=attempts)
+            self._mark_step(entry, "mount", "skipped", "Montage non vérifié.")
+            self._mark_step(entry, "jellyfin", "skipped", "Scan Jellyfin non lancé.")
+            entry["errorMessage"] = last_error
+            entry["retry"] = {"full": True, "jellyfin": False}
+            self._update_entry_state(entry, "failed", "Échec définitif")
+        if entries:
+            self._set_notification(
+                "Actualisation impossible — intervention requise",
+                "critical",
+                entry_id=entries[0]["id"],
+            )
+
+    async def _attempt_rclone(
+        self,
+        entries: list[dict[str, Any]],
+        refresh_dirs: list[str] | None = None,
+        *,
+        recursive: bool = True,
+    ) -> bool:
         last_error = "Actualisation rclone impossible."
         for attempt in range(1, self._config.max_rclone_retries + 1):
             try:
-                await self.refresh_rclone(dirs=refresh_dirs)
+                await self.refresh_rclone(dirs=refresh_dirs, recursive=recursive)
                 logger.info("Media automation: refresh rclone réussi (essai %d).", attempt)
                 for entry in entries:
                     self._mark_step(entry, "rclone", "success", "Actualisation rclone effectuée.", attempts=attempt)
@@ -577,14 +764,7 @@ class MediaAutomationManager:
                 logger.warning("Media automation: refresh rclone refusé (essai %d): %s", attempt, last_error)
                 await asyncio.sleep(min(20, attempt * 2))
         logger.warning("Media automation: refresh rclone échoué après %d essai(s).", self._config.max_rclone_retries)
-        for entry in entries:
-            self._mark_step(entry, "rclone", "failed", last_error, attempts=self._config.max_rclone_retries)
-            self._mark_step(entry, "mount", "skipped", "Montage non vérifié.")
-            self._mark_step(entry, "jellyfin", "skipped", "Scan Jellyfin non lancé.")
-            entry["errorMessage"] = last_error
-            entry["retry"] = {"full": True, "jellyfin": False}
-            self._update_entry_state(entry, "failed", "Échec définitif")
-        self._set_notification("Actualisation impossible — intervention requise", "critical", entry_id=entries[0]["id"])
+        self._mark_rclone_failed(entries, last_error, self._config.max_rclone_retries)
         return False
 
     async def _attempt_mount(self, entries: list[dict[str, Any]]) -> bool:
@@ -713,6 +893,17 @@ class MediaAutomationManager:
             raise MediaAutomationError("Endpoint RC rclone inaccessible — montage non modifié.") from exc
         if response.status_code >= 400:
             raise MediaAutomationError(f"Rclone RC a refusé l'actualisation ({response.status_code}) — montage non modifié.")
+        try:
+            payload = response.json()
+        except ValueError:
+            if response.text.strip():
+                raise MediaAutomationError("Réponse RC illisible — actualisation non confirmée.") from None
+            payload = {}
+        rc_error = _rc_refresh_error(payload)
+        if rc_error:
+            raise MediaAutomationError(
+                f"Rclone RC a signalé une erreur: {sanitize_error_message(rc_error)} — actualisation non confirmée."
+            )
 
     async def _refresh_rclone_systemd(self, *, timeout_seconds: float | None = None) -> None:
         raw_cmd = self._config.rclone_systemd_restart_cmd.strip()
