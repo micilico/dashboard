@@ -2921,6 +2921,13 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   font-size: 0.72rem;
   line-height: 1;
 }
+.processing-step-duration {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  opacity: .75;
+  font-size: .82em;
+}
 .processing-steps li[data-state="done"] { color: var(--success-text); }
 .processing-steps li[data-state="active"] { color: var(--accent-strong); font-weight: 600; }
 .processing-steps li[data-state="active"] .processing-step-mark {

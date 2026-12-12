@@ -35,15 +35,26 @@ from ..config import RCLONE_RC_TIMEOUT_SECONDS
 from ..qbittorrent import QbitError
 from .organizer import (
     _CHECKING_STATES,
+    _adaptive_poll_delay,
     _common_root,
     _is_complete,
     _normalized_paths,
     _normalize_qbit_root,
     _path_key,
+    _relative_to_qbit_root,
+    _torrent_manifest_items,
+    _torrent_plan,
     _torrents_fresh,
     apply_organization_plan,
     build_library_inventory,
     build_organization_plan,
+)
+from .organizer import LibraryInventoryCache
+from .targeted_inventory import (
+    audit_physical_paths,
+    build_targeted_inventory,
+    list_directory_entries,
+    resolve_anchor,
 )
 
 logger = logging.getLogger("torrent_panel.auto_organize")
@@ -254,6 +265,8 @@ async def _source_refresh_target(
     torrent_hash: str,
     qbit_root: str,
     mount_root: str,
+    *,
+    files_payload: Any | None = None,
 ) -> tuple[str, bool]:
     """Mount-relative (dir, recursive) to refresh before planning a torrent.
 
@@ -271,10 +284,10 @@ async def _source_refresh_target(
     """
     save_path = _save_path(torrent)
     fallback = (_mount_relative_dir(save_path, qbit_root, mount_root), True)
-    if not callable(getattr(qbit, "files", None)):
+    if files_payload is None and not callable(getattr(qbit, "files", None)):
         return fallback
     try:
-        payload = await qbit.files(torrent_hash)
+        payload = files_payload if files_payload is not None else await qbit.files(torrent_hash)
     except Exception:
         return fallback
     paths = sorted(_normalized_paths(payload))
@@ -313,6 +326,7 @@ async def _refresh_one_dir(
     *,
     progress_callback: Callable[..., Any] | None = None,
     progress_stage: str | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> Exception | None:
     """Refresh one dir with the bounded retry policy; log every attempt."""
     last_error: Exception | None = None
@@ -323,12 +337,21 @@ async def _refresh_one_dir(
         )
         started = time.monotonic()
         try:
-            await refresh_rclone(
-                dirs=[directory],
-                recursive=recursive,
-                async_run=False,
-                timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
-            )
+            if semaphore is not None:
+                async with semaphore:
+                    await refresh_rclone(
+                        dirs=[directory],
+                        recursive=recursive,
+                        async_run=False,
+                        timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
+                    )
+            else:
+                await refresh_rclone(
+                    dirs=[directory],
+                    recursive=recursive,
+                    async_run=False,
+                    timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
+                )
             if attempt > 1:
                 logger.info(
                     "auto-organize[%s]: %s refresh succeeded on attempt %d "
@@ -373,6 +396,7 @@ async def _refresh_with_ancestors(
     include_target: bool = True,
     progress_callback: Callable[..., Any] | None = None,
     progress_stage: str | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> Exception | None:
     """Refresh ancestors root-first (confirmed each), then the target dir.
 
@@ -392,10 +416,126 @@ async def _refresh_with_ancestors(
             phase,
             progress_callback=progress_callback,
             progress_stage=progress_stage,
+            semaphore=semaphore,
         )
         if error is not None:
             return error
     return None
+
+
+async def _refresh_destination_progressive(
+    refresh_rclone: Callable[..., Awaitable[Any]],
+    parent_relative: str,
+    torrent_hash: str,
+    *,
+    mount_root: str,
+    qbit_root: str,
+    semaphore: asyncio.Semaphore | None = None,
+    confirmed_dirs: set[str] | None = None,
+) -> Exception | None:
+    """Refresh a not-yet-existing destination chain top-down.
+
+    Walks the anchor-relative destination parent one segment at a time:
+    refresh the current parent (confirming each rclone call), then inspect
+    its freshly refreshed listing. Descent stops with success when the
+    next segment is absent from that listing — a folder still to be
+    created is the normal case (new film, new series, new season). A
+    rclone "directory not found" is never trusted blindly: absent dirs
+    are simply never refreshed, and any refresh failure, inspection
+    uncertainty, or non-directory component returns an error so the
+    caller refuses the mutation.
+    """
+    resolved = await asyncio.to_thread(resolve_anchor, mount_root, qbit_root)
+    if resolved is None:
+        return RuntimeError("destination anchor unavailable")
+    _mount, anchor, anchor_prefix = resolved
+    confirmed = confirmed_dirs if confirmed_dirs is not None else set()
+
+    def mount_dir_for(relative_actual: str) -> str:
+        bits = [bit for bit in anchor_prefix.split("/") if bit]
+        if relative_actual:
+            bits.extend(part for part in relative_actual.split("/") if part)
+        if not bits:
+            bits = [posixpath.basename(_normalize_qbit_root(qbit_root)) or "qbittorrent"]
+        return "/".join(bits)
+
+    async def refresh_confirmed(relative_actual: str) -> Exception | None:
+        directory = mount_dir_for(relative_actual)
+        if directory in confirmed:
+            return None
+        error = await _refresh_one_dir(
+            refresh_rclone,
+            directory,
+            False,
+            torrent_hash,
+            "destination-revalidation",
+            semaphore=semaphore,
+        )
+        if error is None:
+            confirmed.add(directory)
+        return error
+
+    segments = [part for part in str(parent_relative or "").split("/") if part]
+    current_relative = ""
+    for segment in segments:
+        error = await refresh_confirmed(current_relative)
+        if error is not None:
+            return error
+        entries, status = await asyncio.to_thread(
+            list_directory_entries, anchor, current_relative
+        )
+        if status != "ok" or entries is None:
+            logger.warning(
+                "auto-organize[%s]: destination inspection uncertain "
+                "status=%s dir=%s",
+                torrent_hash[:8],
+                status,
+                mount_dir_for(current_relative),
+            )
+            return RuntimeError(f"destination inspection uncertain: {status}")
+        match = next(
+            (
+                (name, is_dir)
+                for name, is_dir in entries.items()
+                if name.casefold() == segment.casefold()
+            ),
+            None,
+        )
+        if match is None:
+            # Confirmed absent from a freshly refreshed parent listing:
+            # deeper folders cannot exist under it yet. Normal case.
+            return None
+        actual_name, is_directory = match
+        if not is_directory:
+            logger.warning(
+                "auto-organize[%s]: destination component is not a directory dir=%s",
+                torrent_hash[:8],
+                mount_dir_for(current_relative),
+            )
+            return RuntimeError("destination component is not a directory")
+        current_relative = (
+            f"{current_relative}/{actual_name}" if current_relative else actual_name
+        )
+    return await refresh_confirmed(current_relative)
+
+
+def _poll_delay(
+    attempt: int,
+    poll_seconds: float,
+    remaining: float,
+    *,
+    adaptive: bool = True,
+    cap: float | None = None,
+) -> float:
+    """Sleep duration before the next poll, never past the deadline.
+
+    Adaptive mode ramps 0.1s -> poll_seconds (the configured ceiling, so a
+    wait is never slower than the fixed cadence it replaces) and detects
+    fast completions early. Fixed mode keeps the historical cadence.
+    """
+    ceiling = poll_seconds if cap is None else min(poll_seconds, cap)
+    delay = _adaptive_poll_delay(attempt, ceiling) if adaptive else ceiling
+    return min(max(0.0, delay), max(0.0, remaining))
 
 
 async def _wait_until_settled(
@@ -404,10 +544,12 @@ async def _wait_until_settled(
     *,
     timeout_seconds: float,
     poll_seconds: float,
+    adaptive: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     """Wait for any in-flight recheck to finish. Returns (torrent, reason)."""
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     last: dict[str, Any] | None = None
+    attempt = 0
     while True:
         last = await _fetch_torrent(qbit, torrent_hash)
         if last is None:
@@ -417,7 +559,8 @@ async def _wait_until_settled(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return last, "checking_timeout"
-        await asyncio.sleep(min(poll_seconds, remaining))
+        await asyncio.sleep(_poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive))
+        attempt += 1
 
 
 async def _verify_moved(
@@ -431,6 +574,7 @@ async def _verify_moved(
     require_recheck_cycle: bool = False,
     snapshot_torrent: dict[str, Any] | None = None,
     manual_stop_applies: bool = False,
+    adaptive: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     """Confirm qBittorrent actually moved the torrent before any resume.
 
@@ -448,6 +592,7 @@ async def _verify_moved(
     last: dict[str, Any] | None = None
     reason = "move_not_confirmed"
     saw_checking = False
+    attempt = 0
     while True:
         try:
             last = await _fetch_torrent(qbit, torrent_hash)
@@ -456,7 +601,11 @@ async def _verify_moved(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return last, reason
-            await asyncio.sleep(min(poll_seconds, remaining))
+            cap = 0.5 if require_recheck_cycle and not saw_checking else None
+            await asyncio.sleep(
+                _poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive, cap=cap)
+            )
+            attempt += 1
             continue
         if last is None:
             return None, "not_found"
@@ -490,10 +639,13 @@ async def _verify_moved(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return last, reason
-        effective_poll = poll_seconds
-        if require_recheck_cycle and not saw_checking:
-            effective_poll = min(poll_seconds, 0.5)
-        await asyncio.sleep(min(effective_poll, remaining))
+        # While the recheck cycle has not been observed yet, keep polling
+        # tight (0.5s cap) so a short cycle cannot slip between two polls.
+        cap = 0.5 if require_recheck_cycle and not saw_checking else None
+        await asyncio.sleep(
+            _poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive, cap=cap)
+        )
+        attempt += 1
 
 
 async def _pause_and_verify(
@@ -502,6 +654,7 @@ async def _pause_and_verify(
     *,
     timeout_seconds: float,
     poll_seconds: float,
+    adaptive: bool = True,
 ) -> bool:
     """Pause the torrent, then verify the paused state is really effective.
 
@@ -512,6 +665,7 @@ async def _pause_and_verify(
     with contextlib.suppress(Exception):
         await qbit.pause_many([torrent_hash])
     deadline = time.monotonic() + max(0.0, timeout_seconds)
+    attempt = 0
     while True:
         try:
             torrent = await _fetch_torrent(qbit, torrent_hash)
@@ -522,7 +676,8 @@ async def _pause_and_verify(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        await asyncio.sleep(min(poll_seconds, remaining))
+        await asyncio.sleep(_poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive))
+        attempt += 1
 
 
 async def _resume_and_confirm_forced(
@@ -532,6 +687,7 @@ async def _resume_and_confirm_forced(
     expected_save_path: str,
     timeout_seconds: float,
     poll_seconds: float,
+    adaptive: bool = True,
 ) -> tuple[bool, str]:
     """Resume with forced sharing and confirm it really became active.
 
@@ -557,6 +713,7 @@ async def _resume_and_confirm_forced(
     else:
         deadline = time.monotonic() + max(0.0, timeout_seconds)
         reason = "forced_sharing_not_confirmed"
+        attempt = 0
         while True:
             try:
                 torrent = await _fetch_torrent(qbit, torrent_hash)
@@ -565,7 +722,10 @@ async def _resume_and_confirm_forced(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                await asyncio.sleep(min(poll_seconds, remaining))
+                await asyncio.sleep(
+                    _poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive)
+                )
+                attempt += 1
                 continue
             if torrent is None:
                 reason = "not_found"
@@ -584,9 +744,14 @@ async def _resume_and_confirm_forced(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            await asyncio.sleep(min(poll_seconds, remaining))
+            await asyncio.sleep(_poll_delay(attempt, poll_seconds, remaining, adaptive=adaptive))
+            attempt += 1
     paused = await _pause_and_verify(
-        qbit, torrent_hash, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+        qbit,
+        torrent_hash,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        adaptive=adaptive,
     )
     return False, f"{reason};{'pause_verified' if paused else 'pause_unconfirmed'}"
 
@@ -609,7 +774,382 @@ def _skip_reason_code(warning: dict[str, Any]) -> tuple[str, str]:
     return "unclassified", reason or "Film, série, jeu ou livre non identifié"
 
 
-async def _organize_locked(
+async def _load_manifest(qbit: Any, torrent_hash: str) -> list[dict[str, Any]] | None:
+    """Fetch one torrent manifest, or None when unavailable (never raises)."""
+    if not callable(getattr(qbit, "files", None)):
+        return None
+    try:
+        payload = await qbit.files(torrent_hash)
+    except Exception:
+        return None
+    return payload if isinstance(payload, list) else None
+
+
+async def _load_manifest_with_retry(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    attempts: int = 2,
+    delay_seconds: float = 0.25,
+) -> list[dict[str, Any]] | None:
+    """Bounded manifest fetch for definitive (locked) revalidation.
+
+    A stale manifest from preparation must never be substituted when the
+    fresh read fails: callers abort without mutation instead.
+    """
+    for attempt in range(max(1, attempts)):
+        payload = await _load_manifest(qbit, torrent_hash)
+        if payload is not None:
+            return payload
+        if attempt + 1 < attempts:
+            await asyncio.sleep(max(0.0, delay_seconds))
+    return None
+
+
+def _manifest_fingerprint(manifest: Any) -> tuple[tuple[str, int, int], ...]:
+    """Stable (name, size, priority) fingerprint of a files payload."""
+    items: list[tuple[str, int, int]] = []
+    for item in manifest if isinstance(manifest, list) else []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        try:
+            size = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        try:
+            priority = int(item.get("priority") or 0)
+        except (TypeError, ValueError):
+            priority = 0
+        items.append((str(item["name"]), size, priority))
+    return tuple(sorted(items))
+
+
+def _targeted_coverage_error(inventory: Any, required_dirs: set[str]) -> str | None:
+    """Why a targeted inventory cannot prove presence/absence, or None.
+
+    Verified coverage requires every required directory to be cleanly
+    inspected or reliably absent, no uncertainty on any required dir, and
+    no truncation. Anything else must never be read as "no collision".
+    """
+    if inventory is None or not getattr(inventory, "available", False):
+        return "inventory_unavailable"
+    if getattr(inventory, "truncated", False):
+        return "inventory_truncated"
+    uncertain = set(getattr(inventory, "uncertain_dirs", ()) or ())
+    if uncertain & set(required_dirs):
+        return "inventory_uncertain"
+    inspected = set(getattr(inventory, "inspected_dirs", ()) or ())
+    absent = set(getattr(inventory, "absent_dirs", ()) or ())
+    if set(required_dirs) - inspected - absent:
+        return "inventory_incomplete"
+    return None
+
+
+def _audit_entry_paths(
+    entry: dict[str, Any],
+    torrent: dict[str, Any],
+    manifest: list[dict[str, Any]],
+    mount_root: str,
+    qbit_root: str,
+) -> str | None:
+    """Definitive per-path audit (sync; run via ``asyncio.to_thread``).
+
+    Returns an error code or None. Source manifest paths and destination
+    target paths are ``lstat``-ed under the anchor: any uncertain result
+    blocks mutation, and an existing destination file outside the
+    torrent's own manifest is a collision — regardless of what any
+    inventory listing claimed.
+    """
+    resolved = resolve_anchor(mount_root, qbit_root)
+    if resolved is None:
+        return "inventory_unavailable"
+    _mount, anchor, _prefix = resolved
+    own_keys: set[str] = set()
+    source_paths: list[str] = []
+    for _item, physical in _torrent_manifest_items(torrent, manifest, qbit_root):
+        if physical is None:
+            return "inventory_unresolved"
+        source_paths.append(physical)
+        own_keys.add(_path_key(physical))
+    target_path = str(entry.get("targetPath") or "")
+    destination_paths: list[str] = []
+    for target_file in entry.get("targetFiles") or []:
+        physical = _relative_to_qbit_root(target_path, str(target_file), qbit_root)
+        if physical is None:
+            return "inventory_unresolved"
+        destination_paths.append(physical)
+    results = audit_physical_paths(anchor, [*source_paths, *destination_paths])
+    if any(state is None for state in results.values()):
+        return "inventory_uncertain"
+    for physical in destination_paths:
+        if results.get(_path_key(physical)) and _path_key(physical) not in own_keys:
+            return "collision"
+    return None
+
+
+def _targeted_scopes(
+    torrent: dict[str, Any],
+    manifest: list[dict[str, Any]],
+    qbit_root: str,
+) -> tuple[set[str], bool]:
+    """Anchor-relative parent dirs to inspect for one torrent.
+
+    Returns (dirs, resolvable): dirs covers every manifest file's parent
+    (source) — destination parents are added by the caller from the
+    preliminary plan. ``resolvable`` is False when any manifest path cannot
+    be resolved inside the qBittorrent root; the caller then falls back to
+    the global inventory instead of guessing.
+    """
+    dirs: set[str] = set()
+    items = _torrent_manifest_items(torrent, manifest, qbit_root)
+    if not items:
+        return dirs, False
+    for _item, physical in items:
+        if physical is None:
+            return dirs, False
+        dirs.add(posixpath.dirname(physical))
+    return dirs, True
+
+
+def _precise_destination_dir(entry: dict[str, Any], qbit_root: str, mount_root: str) -> str:
+    """Mount-relative refresh dir covering only this torrent's new files.
+
+    ``targetPath`` is the whole category (e.g. ``.../Series``); recursively
+    refreshing it re-scans every other series. The final files live under
+    ``<Category>/<Label>/[Saison N]/`` — refresh their common parent (inside
+    the parent-first ancestor chain) instead.
+    """
+    target_path = str(entry.get("targetPath") or "")
+    fallback = _mount_relative_dir(target_path, qbit_root, mount_root)
+    parents: list[str] = []
+    for target_file in entry.get("targetFiles") or []:
+        physical = _relative_to_qbit_root(target_path, str(target_file), qbit_root)
+        if physical:
+            parents.append(posixpath.dirname(physical))
+    parents = [parent for parent in parents if parent]
+    if not parents:
+        return fallback
+    split_parents = [parent.split("/") for parent in parents]
+    common: list[str] = []
+    for components in zip(*split_parents):
+        if len(set(components)) == 1:
+            common.append(components[0])
+        else:
+            break
+    if not common:
+        return fallback
+    anchor = _mount_relative_dir(qbit_root, qbit_root, mount_root)
+    common_dir = "/".join(common)
+    return f"{anchor}/{common_dir}" if anchor and common_dir != anchor else (anchor or fallback)
+
+
+def _select_entry(
+    plan: dict[str, Any], torrent_hash: str
+) -> tuple[dict[str, Any] | None, bool, tuple[str, str] | None]:
+    """Pick the plan outcome for one torrent: (entry, moved, skip).
+
+    ``skip`` carries (code, reason) for the hard no-deletion cleanup rule
+    and for warning-driven skips (missing files, collisions, ambiguity…).
+    """
+    warnings_for_hash = [
+        warning
+        for warning in plan.get("warnings", [])
+        if str(warning.get("hash") or "").lower() == torrent_hash
+    ]
+    entries = [
+        entry
+        for entry in plan.get("entries", [])
+        if str(entry.get("hash") or "").lower() == torrent_hash
+    ]
+    already = [
+        entry
+        for entry in plan.get("alreadyOrganized", [])
+        if str(entry.get("hash") or "").lower() == torrent_hash
+    ]
+    # Hard rule for the automatic path: never delete/trash anything. A plan
+    # entry that needs a cleanup (sidecar collision) is a skip, and the
+    # cleanup operations are stripped before anything is applied.
+    if any(entry.get("cleanup") for entry in entries) or any(
+        "corbeille" in str(warning.get("reason") or "").casefold()
+        for warning in warnings_for_hash
+    ):
+        return None, False, (
+            "cleanup_required",
+            "Collision nécessitant un nettoyage — rangement automatique ignoré, aucune suppression effectuée.",
+        )
+    if already and not entries:
+        entry = dict(already[0])
+        entry.pop("cleanup", None)
+        return entry, False, None
+    if entries:
+        entry = dict(entries[0])
+        entry.pop("cleanup", None)
+        return entry, True, None
+    code, reason = (
+        _skip_reason_code(warnings_for_hash[0])
+        if warnings_for_hash
+        else ("unclassified", "Film, série, jeu ou livre non identifié")
+    )
+    return None, False, (code, reason)
+
+
+async def _load_global_inventory(
+    mount_root: str,
+    qbit_root: str,
+    inventory_cache: Any | None,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+) -> Any | None:
+    """Load the complete (global) mount inventory; None when unavailable."""
+    try:
+        if inventory_semaphore is not None:
+            async with inventory_semaphore:
+                loaded = await _load_global_inventory_inner(mount_root, qbit_root, inventory_cache)
+        else:
+            loaded = await _load_global_inventory_inner(mount_root, qbit_root, inventory_cache)
+    except Exception:
+        return None
+    if loaded is None or not getattr(loaded, "available", False):
+        return None
+    return loaded
+
+
+async def _load_global_inventory_inner(
+    mount_root: str, qbit_root: str, inventory_cache: Any | None
+) -> Any | None:
+    if inventory_cache is not None:
+        return await inventory_cache.get(mount_root, qbit_root, force=True)
+    return await asyncio.to_thread(build_library_inventory, mount_root, qbit_root)
+
+
+async def _build_targeted_plan(
+    qbit: Any,
+    torrent: dict[str, Any],
+    torrent_hash: str,
+    manifest: list[dict[str, Any]] | None,
+    qbit_root: str,
+    mount_root: str,
+    metadata_resolver: Any | None,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    *,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
+    refresh_destination: bool = False,
+) -> tuple[dict[str, Any] | None, Any | None, str | None]:
+    """Build a plan from a targeted inventory.
+
+    Returns ``(plan, inventory, coverage_error)``:
+
+    - ``plan`` built: coverage verified (``coverage_error is None``);
+    - ``plan is None, coverage_error is None``: generic fallback signal
+      (unresolvable/unavailable preliminary data) — caller may use the
+      global inventory;
+    - ``plan is None, coverage_error`` set: the targeted coverage is
+      uncertain/truncated/incomplete or the locked destination refresh
+      failed. Preparation may cross-check globally, but the locked phase
+      must audit per-path or refuse — never mutate on this inventory.
+
+    The destination parents come from a preliminary ``_torrent_plan`` (a
+    pure function of torrent + manifest), so one targeted scan covers both
+    the source files and the predicted destination files. The snapshot
+    passed to ``build_organization_plan`` limits manifest fetches to this
+    torrent, with ``owners_complete=False`` so the limited snapshot never
+    proves a destination file unowned. With ``refresh_destination`` the
+    destination ancestor chain is refreshed (parent-first, non-recursive)
+    before scanning, making the destination listing definitive.
+
+    The storage scan and the metadata pre-warm (from the preliminary plan)
+    run concurrently; the plan build then resolves from the warmed cache.
+    """
+    if manifest is None:
+        manifest = await _load_manifest(qbit, torrent_hash)
+    if not manifest:
+        return None, None, None
+    dirs, resolvable = _targeted_scopes(torrent, manifest, qbit_root)
+    if not resolvable:
+        return None, None, None
+    try:
+        preliminary = _torrent_plan(torrent, manifest, _normalize_qbit_root(qbit_root))
+    except Exception:
+        preliminary = None
+    destination_parents: set[str] = set()
+    if preliminary:
+        for target_file in preliminary.get("targetFiles") or []:
+            physical = _relative_to_qbit_root(
+                str(preliminary.get("targetPath") or ""), str(target_file), qbit_root
+            )
+            if physical is None:
+                return None, None, None
+            parent = posixpath.dirname(physical)
+            destination_parents.add(parent)
+            dirs.add(parent)
+    if refresh_destination and preliminary:
+        if refresh_rclone is None:
+            return None, None, "destination_refresh_failed"
+        # Progressive descent: a destination folder that does not exist yet
+        # (new film/series/season) is confirmed absent from its freshly
+        # refreshed parent listing instead of failing the whole refresh.
+        confirmed_refresh_dirs: set[str] = set()
+        for parent in sorted(destination_parents):
+            refresh_error = await _refresh_destination_progressive(
+                refresh_rclone,
+                parent,
+                torrent_hash,
+                mount_root=mount_root,
+                qbit_root=qbit_root,
+                semaphore=rclone_semaphore,
+                confirmed_dirs=confirmed_refresh_dirs,
+            )
+            if refresh_error is not None:
+                return None, None, "destination_refresh_failed"
+    async def scan_inventory() -> Any:
+        if inventory_semaphore is not None:
+            async with inventory_semaphore:
+                return await asyncio.to_thread(
+                    build_targeted_inventory, mount_root, qbit_root, dirs
+                )
+        return await asyncio.to_thread(
+            build_targeted_inventory, mount_root, qbit_root, dirs
+        )
+
+    async def prewarm_metadata() -> None:
+        # Branch B of the preparation runs concurrently with the storage
+        # scan (branch A): warm the resolver cache for the preliminary
+        # entry so build_organization_plan hits it instead of waiting on
+        # the network. Failures are not swallowed globally — the plan
+        # build resolves again and surfaces them as before.
+        if metadata_resolver is None or not preliminary:
+            return
+        kind = str(preliminary.get("kind") or "")
+        if kind not in {"film", "series"}:
+            return
+        folder = str(preliminary.get("folder") or "")
+        title = folder or str(preliminary.get("name") or "")
+        year = folder.rsplit("(", 1)[-1].rstrip(")") if kind == "film" else None
+        with contextlib.suppress(Exception):
+            await metadata_resolver.resolve(
+                title, "film" if kind == "film" else "series", year
+            )
+
+    scanned, _prewarmed = await asyncio.gather(scan_inventory(), prewarm_metadata())
+    inventory = scanned
+    coverage_error = _targeted_coverage_error(inventory, dirs)
+    if coverage_error is not None:
+        return None, inventory, coverage_error
+    plan = await build_organization_plan(
+        qbit,
+        qbit_root,
+        hashes=[torrent_hash],
+        mount_root=mount_root,
+        metadata_resolver=metadata_resolver,
+        inventory=inventory,
+        snapshot=([torrent], [manifest]),
+        owners_complete=False,
+        require_all_videos=True,
+    )
+    return plan, inventory, None
+
+
+async def _prepare_organization(
     qbit: Any,
     torrent_hash: str,
     *,
@@ -618,28 +1158,39 @@ async def _organize_locked(
     mount_root: str,
     inventory_cache: Any | None,
     metadata_resolver: Any | None,
-    recheck: bool,
     refresh_rclone: Callable[..., Awaitable[Any]] | None,
     verify_timeout_seconds: float,
     verify_poll_seconds: float,
-    resume_timeout_seconds: float,
     inventory_retry_delay_seconds: float = 2.0,
     progress_callback: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
+    targeted_inventory_enabled: bool = True,
+    adaptive_poll_enabled: bool = True,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
+    started_mono: float | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Pre-lock preparation: refresh, targeted inventory, provisional plan.
+
+    Runs WITHOUT the shared organize lock so network refreshes, inventory
+    scans and metadata lookups never block a manual organization. Returns
+    (terminal_result, None) for skips/failures decided during preparation,
+    or (None, context) when a plan is ready for the locked apply phase —
+    which re-reads and revalidates everything before mutating.
+    """
     if not qbit_root or not mount_root:
         return _result(
             "skipped",
             "Racine qBittorrent ou montage média non configuré — rangement automatique refusé.",
             torrent_hash=torrent_hash,
             code="config_missing",
-        )
+        ), None
     if refresh_rclone is None:
         return _result(
             "skipped",
             "Actualisation rclone indisponible — rangement automatique refusé.",
             torrent_hash=torrent_hash,
             code="rclone_refresh_unavailable",
-        )
+        ), None
 
     fresh = await _fetch_torrent(qbit, torrent_hash)
     if fresh is None:
@@ -648,7 +1199,7 @@ async def _organize_locked(
             "Torrent introuvable — rangement automatique ignoré.",
             torrent_hash=torrent_hash,
             code="not_found",
-        )
+        ), None
     name = str(fresh.get("name") or "Torrent")
 
     def skipped(reason: str, code: str, **extra: Any) -> dict[str, Any]:
@@ -660,49 +1211,56 @@ async def _organize_locked(
         return skipped(
             "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
             "manual_stop",
-        )
+        ), None
     if _state(fresh) in _ABNORMAL_STATES:
         return skipped(
             f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
             "abnormal_state",
-        )
+        ), None
     if _state(fresh) in _CHECKING_STATES:
         settled, reason = await _wait_until_settled(
             qbit,
             torrent_hash,
             timeout_seconds=verify_timeout_seconds,
             poll_seconds=verify_poll_seconds,
+            adaptive=adaptive_poll_enabled,
         )
         if settled is None:
             return skipped(
                 "Torrent introuvable — rangement automatique ignoré.", "not_found"
-            )
+            ), None
         if reason:
             return skipped(
                 "Vérification qBittorrent toujours en cours — rangement automatique ignoré.",
                 reason,
-            )
+            ), None
         fresh = settled
         name = str(fresh.get("name") or name)
         if _manual_stop(snapshot_torrent, fresh):
             return skipped(
                 "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
                 "manual_stop",
-            )
+            ), None
         if _state(fresh) in _ABNORMAL_STATES:
             return skipped(
                 f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
                 "abnormal_state",
-            )
+            ), None
     if not _is_complete(fresh):
         return skipped(
             f"Torrent incomplet ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
             "incomplete",
-        )
+        ), None
 
     await _emit_progress(progress_callback, torrent_hash, "refreshing_source")
+    manifest = await _load_manifest(qbit, torrent_hash)
     source_dir, source_recursive = await _source_refresh_target(
-        qbit, fresh, torrent_hash, qbit_root, mount_root
+        qbit,
+        fresh,
+        torrent_hash,
+        qbit_root,
+        mount_root,
+        files_payload=manifest,
     )
     # Ancestors are refreshed (and confirmed) root-first before the target:
     # a stale parent listing hides newly created folders from a targeted
@@ -716,6 +1274,7 @@ async def _organize_locked(
         "source",
         progress_callback=progress_callback,
         progress_stage="refreshing_source",
+        semaphore=rclone_semaphore,
     )
     if refresh_error is not None:
         detail = (
@@ -733,7 +1292,7 @@ async def _organize_locked(
             "Actualisation rclone du dossier source impossible — rangement automatique ignoré.",
             "rclone_refresh_failed",
             source_dirs=[source_dir],
-        )
+        ), None
 
     # The refresh above took time: re-validate before building the plan.
     fresh = await _fetch_torrent(qbit, torrent_hash)
@@ -742,69 +1301,93 @@ async def _organize_locked(
             "Torrent introuvable — rangement automatique ignoré.",
             "not_found",
             source_dirs=[source_dir],
-        )
+        ), None
     name = str(fresh.get("name") or name)
     if _manual_stop(snapshot_torrent, fresh):
         return skipped(
             "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
             "manual_stop",
             source_dirs=[source_dir],
-        )
+        ), None
     if _state(fresh) in _ABNORMAL_STATES:
         return skipped(
             f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
             "abnormal_state",
             source_dirs=[source_dir],
-        )
+        ), None
     if _state(fresh) in _CHECKING_STATES or not _is_complete(fresh):
         return skipped(
             f"Torrent incomplet ou en vérification ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
             "incomplete",
             source_dirs=[source_dir],
-        )
+        ), None
     save_path_before_plan = _save_path(fresh)
 
-    async def load_inventory() -> Any | None:
-        try:
-            if inventory_cache is not None:
-                loaded = await inventory_cache.get(mount_root, qbit_root, force=True)
-            else:
-                loaded = await asyncio.to_thread(
-                    build_library_inventory, mount_root, qbit_root
-                )
-        except Exception as exc:
-            logger.warning(
-                "auto-organize[%s]: inventory failed: %s",
-                torrent_hash[:8],
-                _sanitize_reason(str(exc)),
-            )
-            return None
-        if loaded is None or not getattr(loaded, "available", False):
-            return None
-        return loaded
+    # Targeted inventory is the normal path for the real shared cache (and
+    # when no cache is injected). An explicitly injected non-standard cache
+    # keeps precedence as an inventory provider (legacy behaviour); the
+    # targeted result is never published into the global cache.
+    use_targeted = targeted_inventory_enabled and (
+        inventory_cache is None or isinstance(inventory_cache, LibraryInventoryCache)
+    )
 
-    async def build_plan(inventory_obj: Any) -> dict[str, Any]:
-        return await build_organization_plan(
+    async def build_global_plan() -> tuple[dict[str, Any] | None, Any | None]:
+        loaded = await _load_global_inventory(
+            mount_root, qbit_root, inventory_cache, inventory_semaphore
+        )
+        if loaded is None:
+            return None, None
+        built = await build_organization_plan(
             qbit,
             qbit_root,
             hashes=[torrent_hash],
             mount_root=mount_root,
             metadata_resolver=metadata_resolver,
-            inventory=inventory_obj,
+            inventory=loaded,
+            require_all_videos=True,
+        )
+        return built, loaded
+
+    def plan_missing(built: dict[str, Any] | None) -> bool:
+        return bool(built) and any(
+            str(item.get("hash") or "").lower() == torrent_hash
+            for item in built.get("missingTorrents", [])
         )
 
     await _emit_progress(progress_callback, torrent_hash, "inventory")
-    inventory = await load_inventory()
-    if inventory is None:
-        return skipped(
-            "Inventaire du montage indisponible — rangement automatique refusé.",
-            "inventory_unavailable",
-            source_dirs=[source_dir],
-        )
-
-    await _emit_progress(progress_callback, torrent_hash, "analyzing")
+    inventory_started = time.monotonic()
+    plan: dict[str, Any] | None = None
+    inventory: Any | None = None
+    targeted_used = False
     try:
-        plan = await build_plan(inventory)
+        if use_targeted:
+            plan, inventory, _coverage_error = await _build_targeted_plan(
+                qbit,
+                fresh,
+                torrent_hash,
+                manifest,
+                qbit_root,
+                mount_root,
+                metadata_resolver,
+                inventory_semaphore,
+            )
+            targeted_used = plan is not None
+            if plan is None:
+                logger.info(
+                    "auto-organize[%s]: phase=inventory mode=targeted_fallback "
+                    "reason=%s duration_seconds=%.3f",
+                    torrent_hash[:8],
+                    _coverage_error or "targeted_unavailable",
+                    time.monotonic() - inventory_started,
+                )
+        if plan is None:
+            plan, inventory = await build_global_plan()
+            if inventory is None:
+                return skipped(
+                    "Inventaire du montage indisponible — rangement automatique refusé.",
+                    "inventory_unavailable",
+                    source_dirs=[source_dir],
+                ), None
     except QbitError as exc:
         return _result(
             "failed",
@@ -813,18 +1396,27 @@ async def _organize_locked(
             name=name,
             code="plan_failed",
             source_dirs=[source_dir],
-        )
+        ), None
+    logger.info(
+        "auto-organize[%s]: phase=inventory mode=%s duration_seconds=%.3f "
+        "directories_scanned=%s files_inspected=%s global_fallback=%s",
+        torrent_hash[:8],
+        "targeted" if targeted_used else "global",
+        time.monotonic() - inventory_started,
+        getattr(inventory, "directories_scanned", "-"),
+        getattr(inventory, "files_inspected", len(getattr(inventory, "files", []) or [])),
+        not targeted_used,
+    )
 
-    # Bounded retry: files may still be invisible in the mount inventory
-    # right after the refresh (stale VFS cache). Wait a few seconds, refresh
-    # the ancestor chain again and force-rebuild the inventory once; if the
-    # files are still missing the plan classification below skips as before.
-    if any(
-        str(item.get("hash") or "").lower() == torrent_hash
-        for item in plan.get("missingTorrents", [])
-    ):
+    await _emit_progress(progress_callback, torrent_hash, "analyzing")
+
+    # Bounded retry: files may still be invisible right after the refresh
+    # (stale VFS cache). Wait, refresh the ancestor chain again and rebuild
+    # the inventory once; a targeted result that still reports missing
+    # files gets one global-inventory cross-check before skipping.
+    if plan_missing(plan):
         logger.warning(
-            "auto-organize[%s]: files still missing from inventory after refresh; "
+            "auto-organize[%s]: files still missing after refresh; "
             "bounded retry in %.1fs with forced inventory rebuild",
             torrent_hash[:8],
             inventory_retry_delay_seconds,
@@ -838,71 +1430,58 @@ async def _organize_locked(
             "source-retry",
             progress_callback=progress_callback,
             progress_stage="refreshing_source",
+            semaphore=rclone_semaphore,
         )
         if retry_error is None:
             await _emit_progress(progress_callback, torrent_hash, "inventory")
-            refreshed_inventory = await load_inventory()
-            if refreshed_inventory is not None:
-                await _emit_progress(progress_callback, torrent_hash, "analyzing")
-                try:
-                    plan = await build_plan(refreshed_inventory)
-                    inventory = refreshed_inventory
-                except QbitError as exc:
-                    logger.warning(
-                        "auto-organize[%s]: inventory retry plan failed, keeping first plan: %s",
-                        torrent_hash[:8],
-                        exc.public_message,
+            retry_plan: dict[str, Any] | None = None
+            retry_inventory: Any | None = None
+            try:
+                if targeted_used:
+                    retry_plan, retry_inventory, _retry_coverage = await _build_targeted_plan(
+                        qbit,
+                        fresh,
+                        torrent_hash,
+                        manifest,
+                        qbit_root,
+                        mount_root,
+                        metadata_resolver,
+                        inventory_semaphore,
                     )
+                if retry_plan is None:
+                    retry_plan, retry_inventory = await build_global_plan()
+            except QbitError as exc:
+                logger.warning(
+                    "auto-organize[%s]: inventory retry plan failed, keeping first plan: %s",
+                    torrent_hash[:8],
+                    exc.public_message,
+                )
+                retry_plan = None
+            if retry_plan is not None:
+                await _emit_progress(progress_callback, torrent_hash, "analyzing")
+                if targeted_used and plan_missing(retry_plan):
+                    try:
+                        global_plan, global_inventory = await build_global_plan()
+                    except QbitError:
+                        global_plan = None
+                    if global_plan is not None and not plan_missing(global_plan):
+                        logger.info(
+                            "auto-organize[%s]: phase=inventory mode=global_fallback "
+                            "reason=targeted_missing_after_retry",
+                            torrent_hash[:8],
+                        )
+                        retry_plan, retry_inventory = global_plan, global_inventory
+                        targeted_used = False
+                plan = retry_plan
+                inventory = retry_inventory
 
-    warnings_for_hash = [
-        warning
-        for warning in plan.get("warnings", [])
-        if str(warning.get("hash") or "").lower() == torrent_hash
-    ]
-    entries = [
-        entry
-        for entry in plan.get("entries", [])
-        if str(entry.get("hash") or "").lower() == torrent_hash
-    ]
-    already = [
-        entry
-        for entry in plan.get("alreadyOrganized", [])
-        if str(entry.get("hash") or "").lower() == torrent_hash
-    ]
-
-    # Hard rule for the automatic path: never delete/trash anything. A plan
-    # entry that needs a cleanup (sidecar collision) is a skip, and the
-    # cleanup operations are stripped before anything is applied.
-    if any(entry.get("cleanup") for entry in entries) or any(
-        "corbeille" in str(warning.get("reason") or "").casefold()
-        for warning in warnings_for_hash
-    ):
-        return skipped(
-            "Collision nécessitant un nettoyage — rangement automatique ignoré, aucune suppression effectuée.",
-            "cleanup_required",
-            source_dirs=[source_dir],
-        )
-
-    if already and not entries:
-        entry = dict(already[0])
-        moved = False
-    elif entries:
-        entry = dict(entries[0])
-        moved = True
-    else:
-        code, reason = (
-            _skip_reason_code(warnings_for_hash[0])
-            if warnings_for_hash
-            else (
-                "unclassified",
-                "Film, série, jeu ou livre non identifié",
-            )
-        )
-        return skipped(reason, code, source_dirs=[source_dir])
-
-    entry.pop("cleanup", None)
+    entry, moved, skip = _select_entry(plan or {}, torrent_hash)
+    if skip is not None:
+        code, reason = skip
+        return skipped(reason, code, source_dirs=[source_dir]), None
+    assert entry is not None
     target_path = str(entry.get("targetPath") or "")
-    destination_dir = _mount_relative_dir(target_path, qbit_root, mount_root)
+    destination_dir = _precise_destination_dir(entry, qbit_root, mount_root)
     base_result: dict[str, Any] = {
         "torrent_hash": torrent_hash,
         "name": name,
@@ -924,24 +1503,65 @@ async def _organize_locked(
         "analyzing",
         destination_label=destination_label or None,
     )
+    context = {
+        "name": name,
+        "save_path_before_plan": save_path_before_plan,
+        "source_dir": source_dir,
+        "source_recursive": source_recursive,
+        "destination_dir": destination_dir,
+        "destination_label": destination_label,
+        "target_path": target_path,
+        "base_result": base_result,
+        "manifest": manifest,
+        "use_targeted": use_targeted,
+        "targeted_used": targeted_used,
+        "started_mono": started_mono if started_mono is not None else time.monotonic(),
+    }
+    return None, context
 
-    def unconfirmed_reason(phase: str) -> str:
-        # Only a torrent we actually moved was paused (apply confirms the
-        # pause before mutating). For an already-organized torrent nothing
-        # paused it on our behalf, so never claim a pause we did not verify.
-        if moved:
-            return f"{phase} — torrent laissé en pause, aucune reprise."
-        return f"{phase} — aucune reprise forcée effectuée, état du torrent inchangé."
 
-    # Inventory scan, manifest fetches and metadata resolution above can take
-    # a while: re-read the torrent state right before applying anything. A
-    # manual stop (or a location change) during plan construction must abort
-    # the automatic path instead of mutating files under the user's pause.
+async def _apply_prepared_organization_inner(
+    context: dict[str, Any],
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    snapshot_torrent: dict[str, Any] | None,
+    qbit_root: str,
+    mount_root: str,
+    inventory_cache: Any | None,
+    metadata_resolver: Any | None,
+    recheck: bool,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None,
+    verify_timeout_seconds: float,
+    verify_poll_seconds: float,
+    resume_timeout_seconds: float = 30.0,
+    progress_callback: Callable[..., Any] | None = None,
+    adaptive_poll_enabled: bool = True,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
+    on_resume_confirmed: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Locked phase: revalidate everything, then mutate and force sharing.
+
+    The plan prepared outside the lock is never applied blindly: the
+    torrent is re-read, manual interventions and location changes abort,
+    and the targeted plan (manifest, source + destination inventories,
+    collisions) is rebuilt from fresh data before the first mutation.
+    """
+    name = str(context.get("name") or "Torrent")
+    source_dir = str(context.get("source_dir") or "")
+    destination_label = str(context.get("destination_label") or "") or None
+
+    def skipped(reason: str, code: str, **extra: Any) -> dict[str, Any]:
+        return _result(
+            "skipped", reason, torrent_hash=torrent_hash, name=name, code=code, **extra
+        )
+
     await _emit_progress(
         progress_callback,
         torrent_hash,
         "analyzing",
-        destination_label=destination_label or None,
+        destination_label=destination_label,
     )
     latest = await _fetch_torrent(qbit, torrent_hash)
     if latest is None:
@@ -969,12 +1589,269 @@ async def _organize_locked(
             "incomplete",
             source_dirs=[source_dir],
         )
-    if _save_path(latest) != save_path_before_plan:
+    if _save_path(latest) != str(context.get("save_path_before_plan") or ""):
         return skipped(
             "Emplacement du torrent modifié pendant l'analyse — rangement automatique ignoré.",
             "location_changed",
             source_dirs=[source_dir],
         )
+
+    # Rebuild the definitive plan under the lock from fresh reads: a manual
+    # rename, a new destination collision or a manifest change during
+    # preparation must be seen before any mutation. The fresh manifest is
+    # fetched with a bounded retry — the preparation manifest is never
+    # substituted when the fresh read fails.
+    manifest_latest: list[dict[str, Any]] | None = None
+    definitive_manifest: list[dict[str, Any]] | None = None
+    coverage_error: str | None = None
+    need_audit = not bool(context.get("use_targeted"))
+    manifest_retry_delay = min(0.25, max(0.01, verify_poll_seconds))
+    try:
+        plan: dict[str, Any] | None = None
+        if context.get("use_targeted"):
+            manifest_latest = await _load_manifest_with_retry(
+                qbit,
+                torrent_hash,
+                attempts=2,
+                delay_seconds=manifest_retry_delay,
+            )
+            if manifest_latest is None:
+                base = dict(context.get("base_result") or {})
+                base["name"] = name
+                return _result(
+                    "failed",
+                    "Manifeste qBittorrent indisponible lors de la revalidation — "
+                    "rangement automatique abandonné sans mutation.",
+                    code="manifest_unavailable",
+                    **base,
+                )
+            definitive_manifest = manifest_latest
+            plan, _inventory_latest, coverage_error = await _build_targeted_plan(
+                qbit,
+                latest,
+                torrent_hash,
+                manifest_latest,
+                qbit_root,
+                mount_root,
+                metadata_resolver,
+                inventory_semaphore,
+                refresh_rclone=refresh_rclone,
+                rclone_semaphore=rclone_semaphore,
+                refresh_destination=True,
+            )
+            if coverage_error == "destination_refresh_failed":
+                return skipped(
+                    "Actualisation rclone de la destination impossible lors de la "
+                    "revalidation — rangement automatique ignoré sans mutation.",
+                    "destination_refresh_failed",
+                    source_dirs=[source_dir],
+                    destination_dirs=[str(context.get("destination_dir") or "")],
+                )
+            if coverage_error is not None:
+                need_audit = True
+        if plan is None:
+            loaded = await _load_global_inventory(
+                mount_root, qbit_root, inventory_cache, inventory_semaphore
+            )
+            if loaded is None:
+                return skipped(
+                    "Inventaire du montage indisponible — rangement automatique refusé.",
+                    "inventory_unavailable",
+                    source_dirs=[source_dir],
+                    destination_dirs=[str(context.get("destination_dir") or "")],
+                )
+            plan = await build_organization_plan(
+                qbit,
+                qbit_root,
+                hashes=[torrent_hash],
+                mount_root=mount_root,
+                metadata_resolver=metadata_resolver,
+                inventory=loaded,
+                require_all_videos=True,
+            )
+            if definitive_manifest is None:
+                definitive_manifest = await _load_manifest_with_retry(
+                    qbit,
+                    torrent_hash,
+                    attempts=2,
+                    delay_seconds=manifest_retry_delay,
+                )
+                if definitive_manifest is None:
+                    base = dict(context.get("base_result") or {})
+                    base["name"] = name
+                    return _result(
+                        "failed",
+                        "Manifeste qBittorrent indisponible lors de la revalidation — "
+                        "rangement automatique abandonné sans mutation.",
+                        code="manifest_unavailable",
+                        **base,
+                    )
+    except QbitError as exc:
+        base = dict(context.get("base_result") or {})
+        base["name"] = name
+        return _result(
+            "failed",
+            exc.public_message,
+            code="plan_failed",
+            **base,
+        )
+
+    entry, moved, skip = _select_entry(plan or {}, torrent_hash)
+    if skip is not None:
+        code, reason = skip
+        return skipped(
+            reason,
+            code,
+            source_dirs=[source_dir],
+            destination_dirs=[str(context.get("destination_dir") or "")],
+        )
+    assert entry is not None
+    target_path = str(entry.get("targetPath") or "")
+    destination_dir = _precise_destination_dir(entry, qbit_root, mount_root)
+    destination_label = _destination_label(target_path, qbit_root) or destination_label
+    base_result: dict[str, Any] = dict(context.get("base_result") or {})
+    base_result.update(
+        {
+            "torrent_hash": torrent_hash,
+            "name": name,
+            "source_dirs": [source_dir],
+            "destination_dirs": [destination_dir],
+            "target_path": target_path,
+            "kind": str(entry.get("kind") or ""),
+            "moveConfirmed": False,
+            "postRefreshOk": False,
+        }
+    )
+    base_result.pop("postRefreshError", None)
+
+    if need_audit:
+        # The inventory used for this plan cannot prove presence/absence
+        # (uncertain/truncated/incomplete targeted coverage, or the global
+        # walk which silently skips unreadable dirs): audit the exact
+        # source and destination paths before trusting the plan.
+        if definitive_manifest is None:
+            return _result(
+                "failed",
+                "Manifeste qBittorrent indisponible lors de la revalidation — "
+                "rangement automatique abandonné sans mutation.",
+                code="manifest_unavailable",
+                **base_result,
+            )
+        audit_code = await asyncio.to_thread(
+            _audit_entry_paths, entry, latest, definitive_manifest, mount_root, qbit_root
+        )
+        if audit_code == "collision":
+            return skipped(
+                "Collision de destination vérifiée sur le montage — rangement automatique ignoré.",
+                "collision",
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+        if audit_code is not None:
+            return skipped(
+                "Inventaire du montage incertain lors de la revalidation — rangement automatique refusé sans mutation.",
+                audit_code,
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+
+    def _final_state_skip(candidate: dict[str, Any]) -> dict[str, Any] | None:
+        """Abort result when a fresh torrent read vetoes the mutation."""
+        if _manual_stop(snapshot_torrent, candidate):
+            return skipped(
+                "Arrêt manuel pendant la revalidation — rangement automatique ignoré.",
+                "manual_stop",
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+        if _state(candidate) in _ABNORMAL_STATES:
+            return skipped(
+                f"État anormal ({_state(candidate)}) — rangement automatique ignoré.",
+                "abnormal_state",
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+        if _state(candidate) in _CHECKING_STATES or not _is_complete(candidate):
+            return skipped(
+                f"Torrent incomplet ou en vérification ({_state(candidate) or 'état inconnu'}) — rangement automatique ignoré.",
+                "incomplete",
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+        if _save_path(candidate) != str(context.get("save_path_before_plan") or "") or _save_path(
+            candidate
+        ) != _save_path(latest):
+            return skipped(
+                "Emplacement du torrent modifié pendant la revalidation — rangement automatique ignoré.",
+                "location_changed",
+                source_dirs=[source_dir],
+                destination_dirs=[destination_dir],
+            )
+        return None
+
+    # Fresh read after the definitive plan rebuild, then the final manifest
+    # fetch + fingerprint comparison, then — critically — the torrent state
+    # is read and validated one last time *after* that manifest fetch: a
+    # manual pause landing during the manifest retrieval itself must still
+    # abort before the first mutation.
+    final = await _fetch_torrent(qbit, torrent_hash)
+    if final is None:
+        return skipped(
+            "Torrent introuvable — rangement automatique ignoré.",
+            "not_found",
+            source_dirs=[source_dir],
+            destination_dirs=[destination_dir],
+        )
+    name = str(final.get("name") or name)
+    base_result["name"] = name
+    state_skip = _final_state_skip(final)
+    if state_skip is not None:
+        return state_skip
+    manifest_final = await _load_manifest_with_retry(
+        qbit,
+        torrent_hash,
+        attempts=2,
+        delay_seconds=manifest_retry_delay,
+    )
+    if manifest_final is None:
+        return _result(
+            "failed",
+            "Manifeste qBittorrent indisponible lors de la revalidation finale — "
+            "rangement automatique abandonné sans mutation.",
+            code="manifest_unavailable",
+            **base_result,
+        )
+    if definitive_manifest is not None and _manifest_fingerprint(
+        manifest_final
+    ) != _manifest_fingerprint(definitive_manifest):
+        return skipped(
+            "Manifeste du torrent modifié pendant la revalidation — rangement automatique ignoré.",
+            "manifest_changed",
+            source_dirs=[source_dir],
+            destination_dirs=[destination_dir],
+        )
+    final = await _fetch_torrent(qbit, torrent_hash)
+    if final is None:
+        return skipped(
+            "Torrent introuvable — rangement automatique ignoré.",
+            "not_found",
+            source_dirs=[source_dir],
+            destination_dirs=[destination_dir],
+        )
+    name = str(final.get("name") or name)
+    base_result["name"] = name
+    state_skip = _final_state_skip(final)
+    if state_skip is not None:
+        return state_skip
+    latest = final
+
+    def unconfirmed_reason(phase: str) -> str:
+        # Only a torrent we actually moved was paused (apply confirms the
+        # pause before mutating). For an already-organized torrent nothing
+        # paused it on our behalf, so never claim a pause we did not verify.
+        if moved:
+            return f"{phase} — torrent laissé en pause, aucune reprise."
+        return f"{phase} — aucune reprise forcée effectuée, état du torrent inchangé."
 
     if moved:
         # The recheck (when enabled) is triggered and explicitly awaited by
@@ -1055,11 +1932,6 @@ async def _organize_locked(
                 destination_label=destination_label or None,
             )
 
-    # No post-move rclone refresh here: the caller (media workflow) refreshes
-    # the returned source + destination dirs right after this step, with its
-    # own retries. Refreshing twice from here was a redundant third rc call.
-    # For an already-organized torrent nothing paused it on our behalf, so a
-    # manual stop observed during verification must still abort everything.
     await _emit_progress(
         progress_callback,
         torrent_hash,
@@ -1075,6 +1947,7 @@ async def _organize_locked(
         poll_seconds=verify_poll_seconds,
         snapshot_torrent=snapshot_torrent,
         manual_stop_applies=not moved,
+        adaptive=adaptive_poll_enabled,
     )
     if verify_reason == "manual_stop":
         return skipped(
@@ -1090,63 +1963,8 @@ async def _organize_locked(
             code=f"move_not_confirmed:{verify_reason or 'unknown'}",
             **base_result,
         )
-
     if moved:
-        # Discover the new destination and observe the source disappearance
-        # through the same parent-first refresh: the destination's ancestors
-        # are refreshed before it, and the source's ancestors are refreshed
-        # so the stale source folder entry is evicted from its parent
-        # listing. Failures are logged (per attempt) and propagated via
-        # postRefreshOk=False so the media workflow performs its own
-        # targeted refresh instead of assuming success from the move.
         base_result["moveConfirmed"] = True
-        await _emit_progress(
-            progress_callback,
-            torrent_hash,
-            "refreshing_destination",
-            destination_label=destination_label or None,
-        )
-        dest_error = await _refresh_with_ancestors(
-            refresh_rclone,
-            destination_dir,
-            True,
-            torrent_hash,
-            "post-move-destination",
-            progress_callback=progress_callback,
-            progress_stage="refreshing_destination",
-        )
-        if dest_error is not None:
-            logger.warning(
-                "auto-organize[%s]: post-move destination refresh failed; media workflow will retry",
-                torrent_hash[:8],
-            )
-        source_error = await _refresh_with_ancestors(
-            refresh_rclone,
-            source_dir,
-            source_recursive,
-            torrent_hash,
-            "post-move-source",
-            include_target=False,
-            progress_callback=progress_callback,
-            progress_stage="refreshing_destination",
-        )
-        if source_error is not None:
-            logger.warning(
-                "auto-organize[%s]: post-move source-ancestors refresh failed; media workflow will retry",
-                torrent_hash[:8],
-            )
-        base_result["postRefreshOk"] = dest_error is None and source_error is None
-        first_post_error = dest_error or source_error
-        if first_post_error is not None:
-            base_result["postRefreshError"] = _sanitize_reason(
-                first_post_error.public_message
-                if isinstance(first_post_error, QbitError)
-                else str(first_post_error)
-            )
-    else:
-        # Already organized: the confirmed pre-plan refresh (ancestors +
-        # target) is the refresh covering this torrent's current location.
-        base_result["postRefreshOk"] = True
 
     if recheck:
         await _emit_progress(
@@ -1182,6 +2000,7 @@ async def _organize_locked(
             timeout_seconds=verify_timeout_seconds,
             poll_seconds=verify_poll_seconds,
             require_recheck_cycle=True,
+            adaptive=adaptive_poll_enabled,
         )
         if verified is None or verify_reason:
             return _result(
@@ -1191,18 +2010,132 @@ async def _organize_locked(
                 **base_result,
             )
 
-    await _emit_progress(
-        progress_callback,
-        torrent_hash,
-        "resuming",
-        destination_label=destination_label or None,
-    )
-    forced, resume_reason = await _resume_and_confirm_forced(
-        qbit,
-        torrent_hash,
-        expected_save_path=target_path,
-        timeout_seconds=resume_timeout_seconds,
-        poll_seconds=verify_poll_seconds,
+    async def _post_move_refresh() -> tuple[Any, Any]:
+        """Destination + source-ancestor refresh; errors are values, not raises."""
+        try:
+            dest_error = await _refresh_with_ancestors(
+                refresh_rclone,  # type: ignore[arg-type]
+                destination_dir,
+                True,
+                torrent_hash,
+                "post-move-destination",
+                progress_callback=progress_callback,
+                progress_stage="refreshing_destination",
+                semaphore=rclone_semaphore,
+            )
+        except Exception as exc:  # defensive: refresh must never mask the resume outcome
+            dest_error = exc
+        try:
+            source_error = await _refresh_with_ancestors(
+                refresh_rclone,  # type: ignore[arg-type]
+                source_dir,
+                bool(context.get("source_recursive")),
+                torrent_hash,
+                "post-move-source",
+                include_target=False,
+                progress_callback=progress_callback,
+                progress_stage="refreshing_destination",
+                semaphore=rclone_semaphore,
+            )
+        except Exception as exc:
+            source_error = exc
+        return dest_error, source_error
+
+    resume_started = time.monotonic()
+    if moved:
+        # Forced sharing must not wait for the rclone refresh: after the
+        # move (and any recheck) is confirmed, resume and the destination
+        # refresh run in parallel and their outcomes are aggregated. A
+        # refresh failure never cancels a confirmed resume; it is reported
+        # via postRefreshOk so the media workflow retries it there.
+        await _emit_progress(
+            progress_callback,
+            torrent_hash,
+            "resuming",
+            destination_label=destination_label or None,
+            active_stages=["resuming", "refreshing_destination"],
+        )
+        refresh_started = time.monotonic()
+        refresh_task = asyncio.create_task(_post_move_refresh())
+        try:
+            forced, resume_reason = await _resume_and_confirm_forced(
+                qbit,
+                torrent_hash,
+                expected_save_path=target_path,
+                timeout_seconds=resume_timeout_seconds,
+                poll_seconds=verify_poll_seconds,
+                adaptive=adaptive_poll_enabled,
+            )
+            # Measure the confirmed resume immediately, before waiting for
+            # the parallel rclone refresh to finish.
+            base_result["resumeDurationSeconds"] = round(
+                time.monotonic() - resume_started, 3
+            )
+            if forced:
+                seeded_base = context.get("started_mono")
+                _seed_ref = float(seeded_base) if isinstance(seeded_base, (int, float)) else resume_started
+                base_result["timeToSeedSeconds"] = round(time.monotonic() - _seed_ref, 3)
+                if on_resume_confirmed is not None:
+                    with contextlib.suppress(Exception):
+                        on_resume_confirmed()
+            dest_error, source_error = await refresh_task
+            base_result["refreshDurationSeconds"] = round(
+                time.monotonic() - refresh_started, 3
+            )
+        except asyncio.CancelledError:
+            refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await refresh_task
+            raise
+        base_result["postRefreshOk"] = dest_error is None and source_error is None
+        first_post_error = dest_error or source_error
+        if first_post_error is not None:
+            base_result["postRefreshError"] = _sanitize_reason(
+                first_post_error.public_message
+                if isinstance(first_post_error, QbitError)
+                else str(first_post_error)
+            )
+            logger.warning(
+                "auto-organize[%s]: post-move refresh failed; media workflow will retry",
+                torrent_hash[:8],
+            )
+    else:
+        # Already organized: the confirmed pre-plan refresh (ancestors +
+        # target) is the refresh covering this torrent's current location.
+        base_result["postRefreshOk"] = True
+        await _emit_progress(
+            progress_callback,
+            torrent_hash,
+            "resuming",
+            destination_label=destination_label or None,
+        )
+        forced, resume_reason = await _resume_and_confirm_forced(
+            qbit,
+            torrent_hash,
+            expected_save_path=target_path,
+            timeout_seconds=resume_timeout_seconds,
+            poll_seconds=verify_poll_seconds,
+            adaptive=adaptive_poll_enabled,
+        )
+        base_result["resumeDurationSeconds"] = round(
+            time.monotonic() - resume_started, 3
+        )
+        base_result["refreshDurationSeconds"] = 0.0
+        if forced:
+            seeded_base = context.get("started_mono")
+            _seed_ref = float(seeded_base) if isinstance(seeded_base, (int, float)) else resume_started
+            base_result["timeToSeedSeconds"] = round(time.monotonic() - _seed_ref, 3)
+            if on_resume_confirmed is not None:
+                with contextlib.suppress(Exception):
+                    on_resume_confirmed()
+    logger.info(
+        "auto-organize[%s]: phase=resume duration_seconds=%.3f "
+        "time_to_seed_seconds=%s refresh_seconds=%s forced=%s",
+        torrent_hash[:8],
+        base_result.get("resumeDurationSeconds", round(time.monotonic() - resume_started, 3)),
+        base_result.get("timeToSeedSeconds"),
+        base_result.get("refreshDurationSeconds"),
+        forced,
     )
     if not forced:
         if "pause_unconfirmed" in resume_reason:
@@ -1231,6 +2164,162 @@ async def _organize_locked(
     )
 
 
+async def _apply_prepared_organization(
+    context: dict[str, Any],
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    snapshot_torrent: dict[str, Any] | None,
+    qbit_root: str,
+    mount_root: str,
+    inventory_cache: Any | None,
+    metadata_resolver: Any | None,
+    recheck: bool,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None,
+    verify_timeout_seconds: float,
+    verify_poll_seconds: float,
+    resume_timeout_seconds: float = 30.0,
+    progress_callback: Callable[..., Any] | None = None,
+    adaptive_poll_enabled: bool = True,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
+    organize_lock: asyncio.Lock | None = None,
+) -> dict[str, Any]:
+    """Acquire the mutation lock for the locked phase, then release it.
+
+    The lock is released as soon as the move coherence and the forced
+    sharing are confirmed (via ``on_resume_confirmed``), without waiting
+    for the parallel post-move rclone refresh tail: that refresh is a
+    read-only listing, and the next locked revalidation refreshes its own
+    destination ancestors before trusting any listing — so no concurrent
+    mutation can hide behind the still-running refresh. On every other
+    exit (including cancellation) the finally clause releases the lock.
+    With ``organize_lock=None`` the caller already holds the lock (compat
+    path) and nothing is acquired or released here.
+    """
+    if organize_lock is None:
+        return await _apply_prepared_organization_inner(
+            context,
+            qbit,
+            torrent_hash,
+            snapshot_torrent=snapshot_torrent,
+            qbit_root=qbit_root,
+            mount_root=mount_root,
+            inventory_cache=inventory_cache,
+            metadata_resolver=metadata_resolver,
+            recheck=recheck,
+            refresh_rclone=refresh_rclone,
+            verify_timeout_seconds=verify_timeout_seconds,
+            verify_poll_seconds=verify_poll_seconds,
+            resume_timeout_seconds=resume_timeout_seconds,
+            progress_callback=progress_callback,
+            adaptive_poll_enabled=adaptive_poll_enabled,
+            inventory_semaphore=inventory_semaphore,
+            rclone_semaphore=rclone_semaphore,
+        )
+    await _emit_progress(progress_callback, torrent_hash, "waiting_lock")
+    await organize_lock.acquire()
+    released = False
+
+    def _release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            organize_lock.release()
+
+    try:
+        return await _apply_prepared_organization_inner(
+            context,
+            qbit,
+            torrent_hash,
+            snapshot_torrent=snapshot_torrent,
+            qbit_root=qbit_root,
+            mount_root=mount_root,
+            inventory_cache=inventory_cache,
+            metadata_resolver=metadata_resolver,
+            recheck=recheck,
+            refresh_rclone=refresh_rclone,
+            verify_timeout_seconds=verify_timeout_seconds,
+            verify_poll_seconds=verify_poll_seconds,
+            resume_timeout_seconds=resume_timeout_seconds,
+            progress_callback=progress_callback,
+            adaptive_poll_enabled=adaptive_poll_enabled,
+            inventory_semaphore=inventory_semaphore,
+            rclone_semaphore=rclone_semaphore,
+            on_resume_confirmed=_release,
+        )
+    finally:
+        _release()
+
+
+async def _organize_locked(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    snapshot_torrent: dict[str, Any] | None,
+    qbit_root: str,
+    mount_root: str,
+    inventory_cache: Any | None,
+    metadata_resolver: Any | None,
+    recheck: bool,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None,
+    verify_timeout_seconds: float,
+    verify_poll_seconds: float,
+    resume_timeout_seconds: float,
+    inventory_retry_delay_seconds: float = 2.0,
+    progress_callback: Callable[..., Any] | None = None,
+    targeted_inventory_enabled: bool = True,
+    adaptive_poll_enabled: bool = True,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible entry: prepare (pre-lock) then apply (locked).
+
+    Callers that already hold the organize lock keep the historical
+    behaviour; ``organize_completed_torrent`` is the preferred entry point
+    and now prepares before acquiring the lock.
+    """
+    terminal, context = await _prepare_organization(
+        qbit,
+        torrent_hash,
+        snapshot_torrent=snapshot_torrent,
+        qbit_root=qbit_root,
+        mount_root=mount_root,
+        inventory_cache=inventory_cache,
+        metadata_resolver=metadata_resolver,
+        refresh_rclone=refresh_rclone,
+        verify_timeout_seconds=verify_timeout_seconds,
+        verify_poll_seconds=verify_poll_seconds,
+        inventory_retry_delay_seconds=inventory_retry_delay_seconds,
+        progress_callback=progress_callback,
+        targeted_inventory_enabled=targeted_inventory_enabled,
+        adaptive_poll_enabled=adaptive_poll_enabled,
+        inventory_semaphore=inventory_semaphore,
+        rclone_semaphore=rclone_semaphore,
+    )
+    if terminal is not None:
+        return terminal
+    assert context is not None
+    return await _apply_prepared_organization(
+        context,
+        qbit,
+        torrent_hash,
+        snapshot_torrent=snapshot_torrent,
+        qbit_root=qbit_root,
+        mount_root=mount_root,
+        inventory_cache=inventory_cache,
+        metadata_resolver=metadata_resolver,
+        recheck=recheck,
+        refresh_rclone=refresh_rclone,
+        verify_timeout_seconds=verify_timeout_seconds,
+        verify_poll_seconds=verify_poll_seconds,
+        resume_timeout_seconds=resume_timeout_seconds,
+        progress_callback=progress_callback,
+        adaptive_poll_enabled=adaptive_poll_enabled,
+        inventory_semaphore=inventory_semaphore,
+        rclone_semaphore=rclone_semaphore,
+    )
+
 async def organize_completed_torrent(
     qbit: Any,
     torrent_hash: str,
@@ -1248,16 +2337,22 @@ async def organize_completed_torrent(
     resume_timeout_seconds: float = 30.0,
     inventory_retry_delay_seconds: float = 2.0,
     progress_callback: Callable[..., Any] | None = None,
+    targeted_inventory_enabled: bool = True,
+    adaptive_poll_enabled: bool = True,
+    inventory_semaphore: asyncio.Semaphore | None = None,
+    rclone_semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """Organize one just-completed torrent, then force its sharing.
 
-    Always returns a result dict (errors are isolated per torrent and never
-    propagate, except cancellation).
+    Preparation (fresh reads, source refresh, targeted inventory, metadata,
+    provisional plan) runs outside the shared organize lock; only the
+    revalidation + mutation phase holds it, so a manual organization is
+    never blocked by network-bound preparation. Always returns a result
+    dict (errors are isolated per torrent and never propagate, except
+    cancellation).
     """
     normalized_hash = str(torrent_hash or "").lower()
-    lock_context = (
-        organize_lock if organize_lock is not None else contextlib.nullcontext()
-    )
+    started_mono = time.monotonic()
     await _emit_progress(
         progress_callback,
         normalized_hash,
@@ -1265,8 +2360,34 @@ async def organize_completed_torrent(
         name=str((snapshot_torrent or {}).get("name") or "") or None,
     )
     try:
-        async with lock_context:
-            result = await _organize_locked(
+        terminal, context = await _prepare_organization(
+            qbit,
+            normalized_hash,
+            snapshot_torrent=snapshot_torrent,
+            qbit_root=qbit_root,
+            mount_root=mount_root,
+            inventory_cache=inventory_cache,
+            metadata_resolver=metadata_resolver,
+            refresh_rclone=refresh_rclone,
+            verify_timeout_seconds=max(0.0, verify_timeout_seconds),
+            verify_poll_seconds=max(0.01, verify_poll_seconds),
+            inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
+            progress_callback=progress_callback,
+            targeted_inventory_enabled=targeted_inventory_enabled,
+            adaptive_poll_enabled=adaptive_poll_enabled,
+            inventory_semaphore=inventory_semaphore,
+            rclone_semaphore=rclone_semaphore,
+            started_mono=started_mono,
+        )
+        if terminal is not None:
+            result = terminal
+        else:
+            assert context is not None
+            # The apply wrapper acquires the lock itself and releases it as
+            # soon as the move + forced sharing are confirmed, without
+            # waiting for the parallel rclone refresh tail.
+            result = await _apply_prepared_organization(
+                context,
                 qbit,
                 normalized_hash,
                 snapshot_torrent=snapshot_torrent,
@@ -1279,8 +2400,11 @@ async def organize_completed_torrent(
                 verify_timeout_seconds=max(0.0, verify_timeout_seconds),
                 verify_poll_seconds=max(0.01, verify_poll_seconds),
                 resume_timeout_seconds=max(0.0, resume_timeout_seconds),
-                inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
                 progress_callback=progress_callback,
+                adaptive_poll_enabled=adaptive_poll_enabled,
+                inventory_semaphore=inventory_semaphore,
+                rclone_semaphore=rclone_semaphore,
+                organize_lock=organize_lock,
             )
     except asyncio.CancelledError:
         # Best effort: never leave a stuck "active" indicator behind. The
@@ -1320,6 +2444,17 @@ async def organize_completed_torrent(
             name=str((snapshot_torrent or {}).get("name") or "Torrent"),
             code="unexpected_error",
         )
+    result["totalDurationSeconds"] = round(time.monotonic() - started_mono, 3)
+    logger.info(
+        "auto-organize[%s]: phase=completed status=%s duration_seconds=%.3f "
+        "time_to_seed_seconds=%s resume_seconds=%s refresh_seconds=%s",
+        normalized_hash[:8],
+        result.get("status") or "",
+        result["totalDurationSeconds"],
+        result.get("timeToSeedSeconds"),
+        result.get("resumeDurationSeconds"),
+        result.get("refreshDurationSeconds"),
+    )
     # Close the record with the outcome stage. A successful organization is
     # a sub-step of the wider media workflow: the manager reopens the record
     # with the destination-refresh / Jellyfin stages that follow.

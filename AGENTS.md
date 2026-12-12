@@ -388,8 +388,13 @@ La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
 | `TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS` | Délai max de confirmation du déplacement qBittorrent / fin de recheck avant reprise (défaut 180) |
 | `TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_POLL_SECONDS` | Cadence de vérification du déplacement et de la reprise forcée (défaut 0.5, min 0.1) |
 | `TORRENT_PANEL_AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS` | Délai max de confirmation du partage forcé après reprise (défaut 30) |
-| `TORRENT_PANEL_AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS` | Attente avant l'unique retry borné (refresh + inventaire forcé) quand les fichiers restent invisibles dans le plan (défaut 2) |
-| `TORRENT_PANEL_MEDIA_AUTOMATION_POLL_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_DEBOUNCE_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS` | Détection des fins de téléchargement (défauts 2 / 3 / 0) : le suivi de traitement est publié dès la détection dans le topic SSE `torrents` (`processing`, par hash) et dans `GET /api/torrents` |
+| `TORRENT_PANEL_AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS` | Attente avant l'unique retry borné (refresh + inventaire forcé) quand les fichiers restent invisibles dans le plan (défaut 1) |
+| `TORRENT_PANEL_AUTO_ORGANIZE_TARGETED_INVENTORY_ENABLED` | Inventaire ciblé sur les dossiers du torrent plutôt que complet (défaut `true`) |
+| `TORRENT_PANEL_AUTO_ORGANIZE_ADAPTIVE_POLL_ENABLED` | Sondage adaptatif des vérifications du rangement automatique (défaut `true`) |
+| `TORRENT_PANEL_AUTO_ORGANIZE_PREPARE_CONCURRENCY` / `TORRENT_PANEL_AUTO_ORGANIZE_RCLONE_CONCURRENCY` / `TORRENT_PANEL_AUTO_ORGANIZE_INVENTORY_CONCURRENCY` | Concurrences bornées du rangement automatique (défauts 3 / 2 / 2, bornes 1..8) : préparation des entrées, appels rclone, inventaires |
+| `TORRENT_PANEL_AUTO_ORGANIZE_PREANALYSIS_ENABLED` / `TORRENT_PANEL_AUTO_ORGANIZE_PREANALYSIS_THRESHOLD` | **Non opérationnel** : pré-analyse pendant le téléchargement non implémentée (défaut `false`, seuil 0.95 borné 0.5..1.0) — ces variables n'ont aucun effet tant que la fonctionnalité n'est pas développée |
+| `TORRENT_PANEL_AUTO_ORGANIZE_MANIFEST_INDEX_ENABLED` | **Non opérationnel** : index incrémental des manifestes non implémenté (défaut `false`) — aucun effet ; le snapshot ciblé par torrent (sans index) est le comportement actuel |
+| `TORRENT_PANEL_MEDIA_AUTOMATION_POLL_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_DEBOUNCE_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS` | Détection des fins de téléchargement (défauts 2 / 0.5 / 0) : le suivi de traitement est publié dès la détection dans le topic SSE `torrents` (`processing`, par hash) et dans `GET /api/torrents` |
 
 ### Relink des torrents (réparation sans re-téléchargement)
 

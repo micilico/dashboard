@@ -536,7 +536,11 @@ function processingLineLabel(record, now = Date.now()) {
 }
 
 function processingBlocksTransfers(record) {
-  return Boolean(record && PROCESSING_CRITICAL_STAGES.has(String(record.stage || "")));
+  if (!record) return false;
+  const stages = Array.isArray(record.activeStages) && record.activeStages.length
+    ? record.activeStages
+    : [record.stage];
+  return stages.some((stage) => PROCESSING_CRITICAL_STAGES.has(String(stage || "")));
 }
 
 function processingBlocksAction(hash, action) {
@@ -1391,6 +1395,8 @@ function torrentRowSignature(torrent) {
           processing.startedAt || "",
           processing.finishedAt || "",
           processing.reason || "",
+          JSON.stringify(processing.activeStages || []),
+          JSON.stringify(processing.stageDurations || {}),
         ]
       : "",
   ]);
@@ -2662,6 +2668,12 @@ function renderProcessingDetail(record) {
 
   const visited = new Set(Array.isArray(record.stages) ? record.stages : []);
   if (record.status === "active" && record.stage) visited.add(record.stage);
+  const activeStages = new Set(Array.isArray(record.activeStages) && record.activeStages.length
+    ? record.activeStages
+    : (record.stage ? [record.stage] : []));
+  const stageDurations = record.stageDurations && typeof record.stageDurations === "object"
+    ? record.stageDurations
+    : null;
   const isTerminalFailure = ["failed", "partial_failure"].includes(record.stage);
   const isSkipped = record.stage === "skipped";
   const steps = document.createElement("ol");
@@ -2671,7 +2683,7 @@ function renderProcessingDetail(record) {
     if ((isTerminalFailure || isSkipped) && record.failedStage
       && step.stages.includes(record.failedStage)) {
       stepState = isSkipped ? "warning" : "error";
-    } else if (record.status === "active" && step.stages.includes(record.stage)) {
+    } else if (record.status === "active" && step.stages.some((stage) => activeStages.has(stage))) {
       stepState = "active";
     } else if (step.stages.some((stage) => visited.has(stage))) {
       stepState = "done";
@@ -2691,6 +2703,19 @@ function renderProcessingDetail(record) {
       ? `Déplacement vers ${record.destinationLabel}`
       : step.label;
     item.append(mark, text);
+    if (stageDurations) {
+      let stepDuration = 0;
+      for (const stage of step.stages) {
+        const value = Number(stageDurations[stage]);
+        if (Number.isFinite(value) && value > 0) stepDuration += value;
+      }
+      if (stepDuration > 0) {
+        const duration = document.createElement("span");
+        duration.className = "processing-step-duration";
+        duration.textContent = formatProcessingDuration(stepDuration);
+        item.append(duration);
+      }
+    }
     steps.append(item);
   }
   section.append(head, steps);

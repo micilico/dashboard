@@ -20,9 +20,17 @@ import httpx
 from fastapi import HTTPException
 
 from ..config import (
+    AUTO_ORGANIZE_ADAPTIVE_POLL_ENABLED,
     AUTO_ORGANIZE_ENABLED,
+    AUTO_ORGANIZE_INVENTORY_CONCURRENCY,
     AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS,
+    AUTO_ORGANIZE_MANIFEST_INDEX_ENABLED,
+    AUTO_ORGANIZE_PREANALYSIS_ENABLED,
+    AUTO_ORGANIZE_PREANALYSIS_THRESHOLD,
+    AUTO_ORGANIZE_PREPARE_CONCURRENCY,
+    AUTO_ORGANIZE_RCLONE_CONCURRENCY,
     AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS,
+    AUTO_ORGANIZE_TARGETED_INVENTORY_ENABLED,
     AUTO_ORGANIZE_VERIFY_POLL_SECONDS,
     AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS,
     JELLYFIN_API_KEY,
@@ -141,13 +149,21 @@ class MediaAutomationConfig:
     auto_organize_verify_poll_seconds: float = 2.0
     auto_organize_resume_timeout_seconds: float = 30.0
     auto_organize_inventory_retry_delay_seconds: float = 2.0
+    auto_organize_targeted_inventory_enabled: bool = True
+    auto_organize_adaptive_poll_enabled: bool = True
+    auto_organize_prepare_concurrency: int = 3
+    auto_organize_rclone_concurrency: int = 2
+    auto_organize_inventory_concurrency: int = 2
+    auto_organize_preanalysis_enabled: bool = False
+    auto_organize_preanalysis_threshold: float = 0.95
+    auto_organize_manifest_index_enabled: bool = False
 
 
 def build_media_automation_config() -> MediaAutomationConfig:
     return MediaAutomationConfig(
         enabled=MEDIA_AUTOMATION_ENABLED,
         poll_seconds=max(1.0, MEDIA_AUTOMATION_POLL_SECONDS),
-        debounce_seconds=max(1.0, MEDIA_AUTOMATION_DEBOUNCE_SECONDS),
+        debounce_seconds=max(0.0, MEDIA_AUTOMATION_DEBOUNCE_SECONDS),
         jellyfin_delay_seconds=max(0.0, MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS),
         max_rclone_retries=max(1, MEDIA_AUTOMATION_MAX_RCLONE_RETRIES),
         max_mount_retries=max(1, MEDIA_AUTOMATION_MAX_MOUNT_RETRIES),
@@ -174,6 +190,16 @@ def build_media_automation_config() -> MediaAutomationConfig:
         auto_organize_inventory_retry_delay_seconds=max(
             0.0, AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS
         ),
+        auto_organize_targeted_inventory_enabled=AUTO_ORGANIZE_TARGETED_INVENTORY_ENABLED,
+        auto_organize_adaptive_poll_enabled=AUTO_ORGANIZE_ADAPTIVE_POLL_ENABLED,
+        auto_organize_prepare_concurrency=max(1, min(8, AUTO_ORGANIZE_PREPARE_CONCURRENCY)),
+        auto_organize_rclone_concurrency=max(1, min(8, AUTO_ORGANIZE_RCLONE_CONCURRENCY)),
+        auto_organize_inventory_concurrency=max(1, min(8, AUTO_ORGANIZE_INVENTORY_CONCURRENCY)),
+        auto_organize_preanalysis_enabled=AUTO_ORGANIZE_PREANALYSIS_ENABLED,
+        auto_organize_preanalysis_threshold=max(
+            0.5, min(1.0, AUTO_ORGANIZE_PREANALYSIS_THRESHOLD)
+        ),
+        auto_organize_manifest_index_enabled=AUTO_ORGANIZE_MANIFEST_INDEX_ENABLED,
     )
 
 
@@ -216,12 +242,33 @@ class MediaAutomationManager:
         self._started_at = time.time()
         self._pending_hashes: set[str] = set()
         self._pending_torrents: dict[str, dict[str, Any]] = {}
+        self._pending_since: float | None = None
         self._lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
         self._monitor_task: asyncio.Task[None] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._bootstrapped = False
         self._latest_notification: dict[str, Any] | None = None
+        self._inventory_semaphore = asyncio.Semaphore(
+            max(
+                1,
+                min(
+                    8,
+                    int(getattr(config, "auto_organize_inventory_concurrency", 2) or 2),
+                ),
+            )
+        )
+        self._rclone_semaphore = asyncio.Semaphore(
+            max(
+                1,
+                min(
+                    8,
+                    int(getattr(config, "auto_organize_rclone_concurrency", 2) or 2),
+                ),
+            )
+        )
+        self._rclone_inflight: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+        self._rclone_http_client: httpx.AsyncClient | None = None
 
     def _publish_progress(self, torrent_hash: str, stage: str, **extra: Any) -> None:
         """Publish a processing stage; telemetry must never break the workflow."""
@@ -243,6 +290,19 @@ class MediaAutomationManager:
         for entry in entries:
             torrent_hash = str(entry.get("torrentHash") or "").lower()
             record = self._processing.get(torrent_hash)
+            if record:
+                entry["processing"] = {
+                    "stage": record.get("stage"),
+                    "status": record.get("status"),
+                    "startedAt": record.get("startedAt"),
+                    "finishedAt": record.get("finishedAt"),
+                    "durationSeconds": record.get("durationSeconds"),
+                    "stageDurations": dict(record.get("stageDurations") or {}),
+                    "stages": list(record.get("stages") or []),
+                    "failedStage": record.get("failedStage"),
+                    "reason": record.get("reason"),
+                    "code": record.get("code"),
+                }
             if not record or record.get("status") != "active":
                 continue
             organize = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
@@ -286,6 +346,8 @@ class MediaAutomationManager:
         if self._pending_hashes:
             # Restored from a previous run: process after the usual debounce
             # instead of waiting for an unrelated future completion.
+            if self._pending_since is None:
+                self._pending_since = time.monotonic()
             self._wake_event.set()
         self._monitor_task = asyncio.create_task(self._monitor_loop(), name="torrent-panel-media-monitor")
         self._worker_task = asyncio.create_task(self._worker_loop(), name="torrent-panel-media-worker")
@@ -298,6 +360,11 @@ class MediaAutomationManager:
                     await task
         self._monitor_task = None
         self._worker_task = None
+        if self._rclone_http_client is not None:
+            client = self._rclone_http_client
+            self._rclone_http_client = None
+            with contextlib.suppress(Exception):
+                await client.aclose()
         # No stuck indicator after a restart: restored pending torrents are
         # republished as queued when the manager starts again.
         self._processing.interrupt_active("Traitement interrompu par l'arrêt du service.")
@@ -370,6 +437,11 @@ class MediaAutomationManager:
             logger.warning("Unable to persist media automation state: %s", exc.__class__.__name__)
             raise MediaAutomationError("La persistance de l'automatisation medias est indisponible.") from exc
 
+    def observe_external_snapshot(self, torrents: list[dict]) -> list[str]:
+        if not self._config.enabled:
+            return []
+        return self.observe_torrents(torrents, allow_enqueue=True)
+
     def observe_torrents(self, torrents: list[dict[str, Any]], *, allow_enqueue: bool) -> list[str]:
         completed_now: list[str] = []
         current_hashes = set()
@@ -420,6 +492,8 @@ class MediaAutomationManager:
                 }
                 self._pending_hashes.add(torrent_hash)
                 self._pending_torrents[torrent_hash] = dict(torrent)
+                if self._pending_since is None:
+                    self._pending_since = time.monotonic()
                 # Visible from the detection instant, debounce included.
                 self._publish_progress(
                     torrent_hash,
@@ -457,7 +531,13 @@ class MediaAutomationManager:
         while True:
             await self._wake_event.wait()
             self._wake_event.clear()
-            await asyncio.sleep(self._config.debounce_seconds)
+            debounce = self._config.debounce_seconds
+            remaining = (
+                debounce
+                if self._pending_since is None
+                else max(0.0, debounce - (time.monotonic() - self._pending_since))
+            )
+            await asyncio.sleep(remaining)
             try:
                 await self.process_pending_batch()
             except asyncio.CancelledError:
@@ -470,6 +550,7 @@ class MediaAutomationManager:
             hashes = list(self._pending_hashes)
             if not hashes:
                 return []
+            self._pending_since = None
             self._pending_hashes.clear()
             batch_torrents = [self._pending_torrents.pop(item) for item in hashes if item in self._pending_torrents]
             entries = [self._create_history_entry(torrent) for torrent in batch_torrents]
@@ -610,84 +691,118 @@ class MediaAutomationManager:
                 self._publish_progress(str(entry.get("torrentHash") or ""), "refreshing_source")
             return results_by_entry
 
-        organize_failed = False
-        for entry in entries:
-            torrent_hash = str(entry.get("torrentHash") or "").lower()
-            self._update_entry_state(entry, "organizing", "Rangement automatique")
-            try:
-                result = await organize_completed_torrent(
-                    self._qbit,
-                    torrent_hash,
-                    snapshot_torrent=(snapshots_by_hash or {}).get(torrent_hash),
-                    organize_lock=self._organize_lock,
-                    qbit_root=self._config.auto_organize_qbit_root,
-                    mount_root=self._config.mount_path,
-                    inventory_cache=self._inventory_cache,
-                    metadata_resolver=self._metadata_resolver,
-                    recheck=self._config.auto_organize_recheck,
-                    refresh_rclone=self.refresh_rclone,
-                    verify_timeout_seconds=self._config.auto_organize_verify_timeout_seconds,
-                    verify_poll_seconds=self._config.auto_organize_verify_poll_seconds,
-                    resume_timeout_seconds=self._config.auto_organize_resume_timeout_seconds,
-                    inventory_retry_delay_seconds=getattr(
-                        self._config, "auto_organize_inventory_retry_delay_seconds", 2.0
-                    ),
-                    progress_callback=self._processing.publish,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # isolate: one torrent never breaks the batch
-                logger.exception("Media automation: auto-organize crashed for %s", torrent_hash[:8])
-                result = {
-                    "status": "failed",
-                    "reason": sanitize_error_message(str(exc)),
-                    "code": "unexpected_error",
-                }
-            status = str(result.get("status") or "failed")
-            step_status = {"organized": "success", "already_organized": "success", "skipped": "skipped"}.get(
-                status, "failed"
+        semaphore = asyncio.Semaphore(
+            max(
+                1,
+                min(
+                    8,
+                    int(getattr(self._config, "auto_organize_prepare_concurrency", 3) or 3),
+                ),
             )
-            extra = {
-                "organizeStatus": status,
-                "code": str(result.get("code") or ""),
-                "targetPath": str(result.get("targetPath") or ""),
-                "moveConfirmed": result.get("moveConfirmed") is True,
-                "postRefreshOk": result.get("postRefreshOk") is True,
-            }
-            message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
-            self._mark_step(entry, "organize", step_status, message, **extra)
-            if status == "skipped":
-                # Remember where the skip happened so the final processing
-                # record (published after the Jellyfin scan) can preserve
-                # both the skipped status and its exact reason.
-                skipped_record = self._processing.get(torrent_hash)
-                if skipped_record and skipped_record.get("failedStage"):
-                    organize_step = entry.get("organize")
-                    if isinstance(organize_step, dict):
-                        organize_step["failedStage"] = skipped_record["failedStage"]
-            kind = str(result.get("kind") or "")
-            category_by_kind = {"film": "Films", "series": "Series", "game": "Jeux", "book": "Livres"}
-            if category_by_kind.get(kind):
-                # The torrent may have been reclassified (e.g. initial qbit
-                # category « films » but organized as a series): the Jellyfin
-                # scan must target the library of where the content landed.
-                jellyfin_step = entry.get("jellyfin")
-                if not isinstance(jellyfin_step, dict):
-                    jellyfin_step = {}
-                    entry["jellyfin"] = jellyfin_step
-                jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
-            results_by_entry[str(entry.get("id") or "")] = result
-            if status in {"organized", "already_organized"}:
-                # The wrapper closed its sub-steps; the wider workflow
-                # continues with the destination refresh (when not already
-                # confirmed) and then the Jellyfin scan.
-                self._publish_progress(
-                    torrent_hash,
-                    "jellyfin" if result.get("postRefreshOk") is True else "refreshing_destination",
+        )
+
+        async def organize_one(entry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            async with semaphore:
+                torrent_hash = str(entry.get("torrentHash") or "").lower()
+                self._update_entry_state(entry, "organizing", "Rangement automatique")
+                try:
+                    result = await organize_completed_torrent(
+                        self._qbit,
+                        torrent_hash,
+                        snapshot_torrent=(snapshots_by_hash or {}).get(torrent_hash),
+                        organize_lock=self._organize_lock,
+                        qbit_root=self._config.auto_organize_qbit_root,
+                        mount_root=self._config.mount_path,
+                        inventory_cache=self._inventory_cache,
+                        metadata_resolver=self._metadata_resolver,
+                        recheck=self._config.auto_organize_recheck,
+                        refresh_rclone=self.refresh_rclone,
+                        verify_timeout_seconds=self._config.auto_organize_verify_timeout_seconds,
+                        verify_poll_seconds=self._config.auto_organize_verify_poll_seconds,
+                        resume_timeout_seconds=self._config.auto_organize_resume_timeout_seconds,
+                        inventory_retry_delay_seconds=getattr(
+                            self._config, "auto_organize_inventory_retry_delay_seconds", 2.0
+                        ),
+                        progress_callback=self._processing.publish,
+                        targeted_inventory_enabled=getattr(
+                            self._config, "auto_organize_targeted_inventory_enabled", True
+                        ),
+                        adaptive_poll_enabled=getattr(
+                            self._config, "auto_organize_adaptive_poll_enabled", True
+                        ),
+                        inventory_semaphore=self._inventory_semaphore,
+                        rclone_semaphore=self._rclone_semaphore,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # isolate: one torrent never breaks the batch
+                    logger.exception("Media automation: auto-organize crashed for %s", torrent_hash[:8])
+                    result = {
+                        "status": "failed",
+                        "reason": sanitize_error_message(str(exc)),
+                        "code": "unexpected_error",
+                    }
+                status = str(result.get("status") or "failed")
+                step_status = {"organized": "success", "already_organized": "success", "skipped": "skipped"}.get(
+                    status, "failed"
                 )
-            if status in {"failed", "partial_failure"}:
-                organize_failed = True
-                entry["errorMessage"] = message
+                extra = {
+                    "organizeStatus": status,
+                    "code": str(result.get("code") or ""),
+                    "targetPath": str(result.get("targetPath") or ""),
+                    "moveConfirmed": result.get("moveConfirmed") is True,
+                    "postRefreshOk": result.get("postRefreshOk") is True,
+                }
+                for timing_field in (
+                    "timeToSeedSeconds",
+                    "resumeDurationSeconds",
+                    "refreshDurationSeconds",
+                    "totalDurationSeconds",
+                ):
+                    if isinstance(result.get(timing_field), (int, float)):
+                        extra[timing_field] = result[timing_field]
+                message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
+                self._mark_step(entry, "organize", step_status, message, **extra)
+                if status == "skipped":
+                    # Remember where the skip happened so the final processing
+                    # record (published after the Jellyfin scan) can preserve
+                    # both the skipped status and its exact reason.
+                    skipped_record = self._processing.get(torrent_hash)
+                    if skipped_record and skipped_record.get("failedStage"):
+                        organize_step = entry.get("organize")
+                        if isinstance(organize_step, dict):
+                            organize_step["failedStage"] = skipped_record["failedStage"]
+                kind = str(result.get("kind") or "")
+                category_by_kind = {"film": "Films", "series": "Series", "game": "Jeux", "book": "Livres"}
+                if category_by_kind.get(kind):
+                    # The torrent may have been reclassified (e.g. initial qbit
+                    # category « films » but organized as a series): the Jellyfin
+                    # scan must target the library of where the content landed.
+                    jellyfin_step = entry.get("jellyfin")
+                    if not isinstance(jellyfin_step, dict):
+                        jellyfin_step = {}
+                        entry["jellyfin"] = jellyfin_step
+                    jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
+                if status in {"organized", "already_organized"}:
+                    # The wrapper closed its sub-steps; the wider workflow
+                    # continues with the destination refresh (when not already
+                    # confirmed) and then the Jellyfin scan.
+                    self._publish_progress(
+                        torrent_hash,
+                        "jellyfin" if result.get("postRefreshOk") is True else "refreshing_destination",
+                    )
+                if status in {"failed", "partial_failure"}:
+                    entry["errorMessage"] = message
+                return str(entry.get("id") or ""), result
+
+        gathered = (
+            await asyncio.gather(*(organize_one(entry) for entry in entries)) if entries else []
+        )
+        results_by_entry = {entry_id: result for entry_id, result in gathered}
+        organize_failed = any(
+            str(result.get("status") or "failed") in {"failed", "partial_failure"}
+            for _, result in gathered
+        )
         if organize_failed:
             self._set_notification(
                 "Rangement automatique en échec — intervention manuelle requise",
@@ -1076,6 +1191,54 @@ class MediaAutomationManager:
         async_run: bool = False,
         timeout_seconds: float | None = None,
     ) -> None:
+        key = (tuple(dirs or ()), bool(recursive), bool(async_run), timeout_seconds)
+        inflight = self._rclone_inflight.get(key)
+        if inflight is not None and inflight.done():
+            # A finished refresh is never reused as proof of freshness: only
+            # genuinely concurrent identical requests are coalesced.
+            self._rclone_inflight.pop(key, None)
+            inflight = None
+        if inflight is not None:
+            try:
+                await asyncio.shield(inflight)
+            finally:
+                if inflight.done() and self._rclone_inflight.get(key) is inflight:
+                    self._rclone_inflight.pop(key, None)
+            return
+        task: asyncio.Task[None] = asyncio.ensure_future(
+            self._refresh_rclone_inner(
+                dirs=dirs,
+                recursive=recursive,
+                async_run=async_run,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+        self._rclone_inflight[key] = task
+        try:
+            await asyncio.shield(task)
+        finally:
+            if task.done() and self._rclone_inflight.get(key) is task:
+                self._rclone_inflight.pop(key, None)
+
+    def _get_rclone_client(self, timeout: float) -> httpx.AsyncClient:
+        client = self._rclone_http_client
+        if client is None or getattr(client, "is_closed", False):
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout),
+                trust_env=False,
+                limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+            )
+            self._rclone_http_client = client
+        return client
+
+    async def _refresh_rclone_inner(
+        self,
+        dirs: list[str] | None = None,
+        *,
+        recursive: bool = True,
+        async_run: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> None:
         mode = self._config.rclone_refresh_mode
         if mode not in {"auto", "rc", "systemd"}:
             raise MediaAutomationError("Mode de rafraîchissement rclone invalide.")
@@ -1115,8 +1278,12 @@ class MediaAutomationManager:
             params["_async"] = "true"
         try:
             request_timeout = timeout_seconds or self._config.rclone_rc_timeout_seconds
-            async with httpx.AsyncClient(timeout=httpx.Timeout(request_timeout)) as client:
-                response = await client.post(self._config.rclone_rc_refresh_url, params=params)
+            client = self._get_rclone_client(request_timeout)
+            response = await client.post(
+                self._config.rclone_rc_refresh_url,
+                params=params,
+                timeout=httpx.Timeout(request_timeout),
+            )
         except httpx.HTTPError as exc:
             raise MediaAutomationError("Endpoint RC rclone inaccessible — montage non modifié.") from exc
         if response.status_code >= 400:

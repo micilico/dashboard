@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import FastAPI
@@ -25,6 +26,8 @@ from .monitoring import (
     storage_snapshot,
 )
 from .relink import relink_status
+
+logger = logging.getLogger(__name__)
 
 VALID_TOPICS = frozenset(
     {
@@ -82,9 +85,16 @@ def build_live_hub(app: FastAPI, job_manager: JobManager) -> SharedSectionHub:
 
     async def torrents() -> dict[str, Any]:
         media_automation = getattr(app.state, "media_automation", None)
+        torrents_list = await app.state.qbit.torrents()
+        observer = getattr(media_automation, "observe_external_snapshot", None)
+        if callable(observer):
+            try:
+                observer(torrents_list)
+            except Exception:
+                logger.debug("live torrents: observe_external_snapshot failed", exc_info=True)
         processing_snapshot = getattr(media_automation, "processing_snapshot", None)
         result = {
-            "torrents": await app.state.qbit.torrents(),
+            "torrents": torrents_list,
             "processing": processing_snapshot() if callable(processing_snapshot) else {"records": {}, "activeCount": 0, "waitingCount": 0, "totalActive": 0},
             "observedAt": now_iso(),
         }

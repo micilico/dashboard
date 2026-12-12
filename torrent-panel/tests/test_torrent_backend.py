@@ -3741,13 +3741,18 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, **kwargs):
                 pass
 
+            is_closed = False
+
+            async def aclose(self):
+                return None
+
             async def __aenter__(self):
                 return self
 
             async def __aexit__(self, *args):
                 return False
 
-            async def post(self, url, params=None):
+            async def post(self, url, params=None, **kwargs):
                 rc_calls.append(dict(params or {}))
                 directory = (params or {}).get("dir", "")
                 return FakeResponse({"result": {directory: "OK"}})
@@ -3799,7 +3804,12 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_refresh(**kwargs):
             nonlocal films_calls
-            if kwargs.get("dirs") == ["qbittorrent/Films"]:
+            # Only the precise post-move destination refresh fails; the
+            # locked destination-revalidation refresh (non-recursive
+            # ancestors + target) must succeed or the run is refused.
+            if kwargs.get("dirs") == ["qbittorrent/Films/Dune (2021)"] and kwargs.get(
+                "recursive"
+            ):
                 films_calls += 1
                 if films_calls <= 3:
                     raise Exception("post-move boom")
@@ -3861,7 +3871,7 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
                 state["parent_unlocked"] = True
                 events.append(("parent", True))
                 return
-            if dirs == ("qbittorrent/Films",) and recursive:
+            if dirs == ("qbittorrent/Films/Dune (2021)",) and recursive:
                 if not state["parent_unlocked"]:
                     state["films_failures"] += 1
                     events.append(("films", False))
@@ -4003,13 +4013,18 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, **kwargs):
                 pass
 
+            is_closed = False
+
+            async def aclose(self):
+                return None
+
             async def __aenter__(self):
                 return self
 
             async def __aexit__(self, *args):
                 return False
 
-            async def post(self, url, params=None):
+            async def post(self, url, params=None, **kwargs):
                 return FakeResponse()
 
         with mock.patch.object(media_automation_service.httpx, "AsyncClient", FakeClient):
@@ -4030,13 +4045,18 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, **kwargs):
                 pass
 
+            is_closed = False
+
+            async def aclose(self):
+                return None
+
             async def __aenter__(self):
                 return self
 
             async def __aexit__(self, *args):
                 return False
 
-            async def post(self, url, params=None):
+            async def post(self, url, params=None, **kwargs):
                 return FakeResponse()
 
         with mock.patch.object(media_automation_service.httpx, "AsyncClient", FakeClient):
@@ -4067,13 +4087,18 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self, **kwargs):
                 pass
 
+            is_closed = False
+
+            async def aclose(self):
+                return None
+
             async def __aenter__(self):
                 return self
 
             async def __aexit__(self, *args):
                 return False
 
-            async def post(self, url, params=None):
+            async def post(self, url, params=None, **kwargs):
                 return FakeResponse()
 
         with mock.patch.object(media_automation_service.httpx, "AsyncClient", FakeClient):
@@ -4104,15 +4129,22 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
                 def __init__(self, **kwargs):
                     pass
 
+                is_closed = False
+
+                async def aclose(self):
+                    return None
+
                 async def __aenter__(self):
                     return self
 
                 async def __aexit__(self, *args):
                     return False
 
-                async def post(self, url, params=None):
+                async def post(self, url, params=None, **kwargs):
                     return FakeResponse()
 
+            # Shared-client cache must not leak the previous payload fake.
+            manager._rclone_http_client = None
             with mock.patch.object(media_automation_service.httpx, "AsyncClient", FakeClient):
                 await manager._refresh_rclone_rc(dirs=["qbittorrent"])
 
@@ -4130,16 +4162,16 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_fast_processing_defaults(self):
         self.assertEqual(panel_config.MEDIA_AUTOMATION_POLL_SECONDS, 2)
-        self.assertEqual(panel_config.MEDIA_AUTOMATION_DEBOUNCE_SECONDS, 3)
+        self.assertEqual(panel_config.MEDIA_AUTOMATION_DEBOUNCE_SECONDS, 0.5)
         self.assertEqual(panel_config.MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS, 0)
         self.assertLessEqual(panel_config.AUTO_ORGANIZE_VERIFY_POLL_SECONDS, 0.5)
-        self.assertEqual(panel_config.AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS, 2)
+        self.assertEqual(panel_config.AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS, 1)
         config = media_automation_service.build_media_automation_config()
         self.assertLessEqual(config.poll_seconds, 2)
-        self.assertLessEqual(config.debounce_seconds, 3)
+        self.assertEqual(config.debounce_seconds, 0.5)
         self.assertEqual(config.jellyfin_delay_seconds, 0)
         self.assertLessEqual(config.auto_organize_verify_poll_seconds, 0.5)
-        self.assertEqual(config.auto_organize_inventory_retry_delay_seconds, 2)
+        self.assertEqual(config.auto_organize_inventory_retry_delay_seconds, 1)
 
     async def test_processing_record_appears_at_detection_and_completes(self):
         _qbit, manager = self.build_manager()
@@ -4463,7 +4495,8 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(refresh_calls[0]["recursive"])
         self.assertIn(["qbittorrent/Films"], [call["dirs"] for call in refresh_calls])
         self.assertEqual(result["sourceDirs"], ["qbittorrent"])
-        self.assertEqual(result["destinationDirs"], ["qbittorrent/Films"])
+        # Precise destination (the label folder), not the whole Films category.
+        self.assertEqual(result["destinationDirs"], ["qbittorrent/Films/Dune (2021)"])
         self.assertEqual(result["kind"], "film")
 
     async def test_recheck_completion_is_awaited_before_resume(self):
@@ -4499,7 +4532,9 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
         arrange_mock.assert_not_called()
         self.assertEqual(result["status"], "skipped")
-        self.assertEqual(result["code"], "cleanup_required")
+        # The limited targeted snapshot cannot prove the sidecar unowned,
+        # so it is a blocking collision — never a cleanup/trash candidate.
+        self.assertEqual(result["code"], "collision")
         call_kinds = [call[0] for call in qbit.calls]
         for forbidden in ("pause", "rename_file", "rename_folder", "set_location", "resume", "force_start"):
             self.assertNotIn(forbidden, call_kinds)
@@ -4851,7 +4886,9 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
             mount_root=str(mount), inventory_cache=cache,
         )
         self.assertEqual(result["status"], "organized")
-        self.assertEqual(cache.calls, 2)
+        # Preparation load, bounded-retry load, then the locked revalidation
+        # rebuild (fresh inventory before any mutation).
+        self.assertEqual(cache.calls, 3)
 
     async def test_preplan_refresh_logs_failure_kind_and_attempt_duration(self):
         import httpx
@@ -4934,6 +4971,8 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(record["finishedAt"])
         self.assertIsNotNone(record["durationSeconds"])
         self.assertIn("refreshing_source", record["stageDurations"])
+        # Sequential stages keep their order; refreshing_destination and
+        # resuming then run in parallel, so their relative order is free.
         expected_order = [
             "waiting_lock",
             "refreshing_source",
@@ -4943,11 +4982,15 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
             "renaming",
             "moving",
             "verifying",
-            "refreshing_destination",
-            "resuming",
         ]
         positions = [record["stages"].index(stage) for stage in expected_order]
         self.assertEqual(positions, sorted(positions))
+        self.assertIn("refreshing_destination", record["stages"])
+        self.assertIn("resuming", record["stages"])
+        self.assertGreater(
+            record["stages"].index("refreshing_destination"), positions[-1]
+        )
+        self.assertGreater(record["stages"].index("resuming"), positions[-1])
         self.assertEqual(registry.snapshot()["totalActive"], 0)
 
     async def test_progress_publishes_rclone_retry_attempts(self):

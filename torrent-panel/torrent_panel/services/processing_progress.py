@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -100,6 +101,7 @@ class ProcessingProgressRegistry:
         code: str | None = None,
         name: str | None = None,
         failed_stage: str | None = None,
+        active_stages: Iterable[str] | None = None,
     ) -> dict[str, Any] | None:
         torrent_hash = str(torrent_hash or "").strip().lower()
         stage = str(stage or "").strip()
@@ -108,14 +110,17 @@ class ProcessingProgressRegistry:
         now_mono = time.monotonic()
         record = self._records.get(torrent_hash)
         if record is None:
+            now_iso = _now_iso()
             record = {
                 "hash": torrent_hash,
                 "name": "",
                 "stage": "",
                 "stageLabel": "",
                 "status": "active",
-                "startedAt": _now_iso(),
-                "updatedAt": _now_iso(),
+                "startedAt": now_iso,
+                "stageStartedAt": now_iso,
+                "activeStages": [],
+                "updatedAt": now_iso,
                 "finishedAt": None,
                 "durationSeconds": None,
                 "attempt": None,
@@ -145,8 +150,13 @@ class ProcessingProgressRegistry:
             if previous_stage in PROCESSING_STAGES:
                 elapsed = now_mono - float(record.get("_stageStartedMono") or now_mono)
                 durations = record.setdefault("stageDurations", {})
-                durations[previous_stage] = round(max(0.0, elapsed), 3)
+                durations[previous_stage] = round(
+                    float(durations.get(previous_stage, 0.0) or 0.0)
+                    + max(0.0, elapsed),
+                    3,
+                )
             record["_stageStartedMono"] = now_mono
+            record["stageStartedAt"] = _now_iso()
             if not is_terminal and stage not in record["stages"]:
                 record["stages"].append(stage)
             logger.debug(
@@ -174,6 +184,27 @@ class ProcessingProgressRegistry:
         record["stage"] = stage
         record["stageLabel"] = STAGE_LABELS[stage]
         record["status"] = stage if is_terminal else "active"
+        if is_terminal:
+            record["activeStages"] = []
+        elif active_stages is not None:
+            candidates = (
+                [active_stages] if isinstance(active_stages, str) else active_stages
+            )
+            sanitized: list[str] = []
+            for candidate in candidates:
+                value = str(candidate or "").strip()
+                if (
+                    value
+                    and value in STAGE_LABELS
+                    and value not in TERMINAL_STAGES
+                    and value not in sanitized
+                ):
+                    sanitized.append(value)
+                if len(sanitized) >= 4:
+                    break
+            record["activeStages"] = sanitized
+        else:
+            record["activeStages"] = [stage]
         record["updatedAt"] = _now_iso()
         if is_terminal:
             if not record.get("finishedAt") or not was_terminal:

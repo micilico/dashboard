@@ -932,14 +932,39 @@ def _missing_torrents(
     return missing
 
 
+def _is_file_selected(item: dict[str, Any]) -> bool:
+    """True unless qBittorrent marks the file deselected (priority 0)."""
+    try:
+        return int(item.get("priority")) != 0
+    except (TypeError, ValueError):
+        return True
+
+
 def _missing_from_inventory(
     torrents: list[dict[str, Any]],
     file_payloads: list[list[dict[str, Any]]],
     inventory: LibraryInventory,
+    *,
+    require_all_videos: bool = False,
 ) -> list[dict[str, str]]:
-    """Cheap missing-file check using the already-built inventory."""
+    """Cheap missing-file check using the already-built inventory.
+
+    Manual default: a film/series counts as present when *any* expected
+    video file is found (relocation/repair tolerance). Automatic
+    organization passes ``require_all_videos=True``: every selected
+    (``priority != 0``) expected video file must be present at its
+    physical path with a coherent size when the manifest size is known.
+    """
     if not inventory.available:
         return []
+    sizes_by_key: dict[str, int] | None = None
+    if require_all_videos:
+        sizes_by_key = {}
+        for item in inventory.files:
+            try:
+                sizes_by_key[_path_key(str(item.get("path") or ""))] = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                sizes_by_key[_path_key(str(item.get("path") or ""))] = 0
     missing: list[dict[str, str]] = []
     for torrent, files in zip(torrents, file_payloads):
         manifest_items = _torrent_manifest_items(torrent, files, inventory.qbit_root)
@@ -952,22 +977,68 @@ def _missing_from_inventory(
             else [entry for entry in manifest_items if posixpath.splitext(str(entry[0].get("name") or ""))[1].lower() in _VIDEO_EXTENSIONS]
         )
 
+        strict_videos = require_all_videos and kind not in {"game", "book"}
+
+        def _manifest_size(item: dict[str, Any]) -> int:
+            try:
+                return int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _size_coherent(item: dict[str, Any], physical_path: str) -> bool:
+            # Size is checked only when the manifest size is reliable
+            # (> 0); a 0/unknown manifest size cannot veto presence.
+            manifest_size = _manifest_size(item)
+            if manifest_size <= 0 or sizes_by_key is None:
+                return True
+            disk_size = sizes_by_key.get(_path_key(physical_path))
+            return disk_size is None or disk_size == manifest_size
+
         def present_in_inventory(
             item: dict[str, Any],
             physical_path: str | None,
             *,
             allow_shared_fallback: bool,
         ) -> bool:
+            if strict_videos:
+                # Automatic path: exact physical presence (plus size
+                # coherence) only. A same-name file elsewhere in the
+                # library is not proof this torrent's file is here.
+                if physical_path is not None:
+                    if getattr(inventory, "targeted", False):
+                        parent = posixpath.dirname(physical_path)
+                        inspected_dirs = getattr(inventory, "inspected_dirs", frozenset())
+                        if parent not in inspected_dirs:
+                            return False
+                    return _path_key(physical_path) in inventory.path_keys and _size_coherent(
+                        item, physical_path
+                    )
+                if getattr(inventory, "targeted", False):
+                    return False
+                name = _file_name_key(str(item.get("name") or ""))
+                size = _manifest_size(item)
+                if size > 0:
+                    return (name, size) in inventory.signatures
+                return inventory.name_counts.get(name, 0) == 1
+            if getattr(inventory, "targeted", False) and physical_path is not None:
+                parent = posixpath.dirname(physical_path)
+                inspected_dirs = getattr(inventory, "inspected_dirs", frozenset())
+                absent_dirs = getattr(inventory, "absent_dirs", frozenset())
+                uncertain_dirs = getattr(inventory, "uncertain_dirs", frozenset())
+                if parent in inspected_dirs:
+                    return _path_key(physical_path) in inventory.path_keys
+                if parent in absent_dirs:
+                    return False
+                if parent in uncertain_dirs:
+                    return False
+                return False
             if physical_path is not None:
                 if _path_key(physical_path) in inventory.path_keys:
                     return True
                 if not allow_shared_fallback:
                     return False
             name = _file_name_key(str(item.get("name") or ""))
-            try:
-                size = int(item.get("size") or 0)
-            except (TypeError, ValueError):
-                size = 0
+            size = _manifest_size(item)
             return (name, size) in inventory.signatures or inventory.name_counts.get(name, 0) == 1
 
         if kind in {"game", "book"}:
@@ -976,6 +1047,28 @@ def _missing_from_inventory(
                 for item, physical_path in expected
             )
             reason = "Fichiers du manifeste introuvables sur le stockage — aucune mutation effectuée"
+        elif strict_videos:
+            selected = [entry for entry in expected if _is_file_selected(entry[0])]
+            if selected:
+                missing_count = sum(
+                    1
+                    for item, physical_path in selected
+                    if not present_in_inventory(
+                        item, physical_path, allow_shared_fallback=True
+                    )
+                )
+                present = missing_count == 0
+                reason = (
+                    f"Fichiers vidéo sélectionnés introuvables sur le stockage "
+                    f"({missing_count} absent(s) sur {len(selected)} attendu(s)) "
+                    f"— aucune mutation effectuée"
+                )
+            else:
+                present = any(
+                    present_in_inventory(item, physical_path, allow_shared_fallback=True)
+                    for item, physical_path in expected
+                )
+                reason = "Fichiers média introuvables sur le stockage — aucune mutation effectuée"
         else:
             present = any(
                 present_in_inventory(item, physical_path, allow_shared_fallback=True)
@@ -1217,7 +1310,18 @@ async def build_organization_plan(
     mount_root: str | None = None,
     metadata_resolver: Any | None = None,
     inventory: LibraryInventory | None = None,
+    snapshot: tuple[list[dict[str, Any]], list[list[dict[str, Any]]]] | None = None,
+    owners_complete: bool = True,
+    require_all_videos: bool = False,
 ) -> dict[str, Any]:
+    """Build an organization plan.
+
+    ``owners_complete=False`` (limited snapshot, e.g. targeted inventory
+    for one torrent) disables the sidecar/unowned classification: a
+    snapshot containing only the selected torrent can never prove that an
+    existing destination file belongs to nobody else, so every existing
+    non-owned destination file is a blocker collision.
+    """
     started_at = time.perf_counter()
     root = _normalize_qbit_root(qbit_root)
     if not root:
@@ -1244,7 +1348,10 @@ async def build_organization_plan(
     warnings: list[dict[str, str]] = []
     signatures: set[tuple[str, int]] = set()
     total_bytes = 0
-    all_torrents, all_file_payloads = await _load_organization_snapshot(qbit)
+    if snapshot is not None:
+        all_torrents, all_file_payloads = snapshot
+    else:
+        all_torrents, all_file_payloads = await _load_organization_snapshot(qbit)
     source_fingerprint = _organization_snapshot_fingerprint(all_torrents, all_file_payloads)
     selected_indexes = [
         index
@@ -1262,7 +1369,13 @@ async def build_organization_plan(
         len(inventory.files) if inventory else 0,
         inventory.generation if inventory else "none",
     )
-    missing_torrents = _missing_from_inventory(torrents, file_payloads, inventory) if inventory else []
+    missing_torrents = (
+        _missing_from_inventory(
+            torrents, file_payloads, inventory, require_all_videos=require_all_videos
+        )
+        if inventory
+        else []
+    )
     missing_hashes = {item["hash"] for item in missing_torrents}
     warnings.extend(missing_torrents)
     for torrent, files in zip(torrents, file_payloads):
@@ -1380,10 +1493,14 @@ async def build_organization_plan(
         # Metadata leftovers (NFO, checksums…) from a previous attempt can be
         # moved to the trash instead of blocking the whole torrent. Payload
         # files and files owned by another torrent still block the plan.
+        # With an incomplete ownership snapshot (owners_complete=False) a
+        # limited snapshot cannot prove the existing file is unowned, so
+        # no collision is ever classified as a disposable sidecar.
         sidecars = [
             (target_file, physical_target)
             for target_file, physical_target in collisions
-            if posixpath.splitext(target_file)[1].lower() in _ORGANIZER_SIDECAR_EXTENSIONS
+            if owners_complete
+            and posixpath.splitext(target_file)[1].lower() in _ORGANIZER_SIDECAR_EXTENSIONS
             and _path_key(physical_target) not in all_manifest_keys
         ]
         blockers = [
@@ -1551,6 +1668,16 @@ def _expected_paths(
     return (paths - {old_path}) | {new_path}
 
 
+_ADAPTIVE_POLL_DELAYS: tuple[float, ...] = (0.1, 0.2, 0.4, 0.75, 1.0, 2.0)
+
+
+def _adaptive_poll_delay(attempt: int, poll_seconds: float) -> float:
+    delay = _ADAPTIVE_POLL_DELAYS[min(max(attempt, 0), len(_ADAPTIVE_POLL_DELAYS) - 1)]
+    if poll_seconds and poll_seconds > 0:
+        return min(delay, poll_seconds)
+    return delay
+
+
 async def _wait_for_rename(
     qbit: Any,
     torrent_hash: str,
@@ -1578,11 +1705,13 @@ async def _wait_for_rename(
     if expected is None:
         return
     deadline = time.monotonic() + timeout_seconds
+    attempt = 0
     while time.monotonic() < deadline:
         current = _normalized_paths(payload)
         if expected <= current:
             return
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(_adaptive_poll_delay(attempt, 0.5))
+        attempt += 1
         try:
             payload = await qbit.files(torrent_hash)
         except QbitError:
@@ -1602,6 +1731,7 @@ async def _rename_path(qbit: Any, torrent_hash: str, path_type: str, old_path: s
 async def _wait_until_paused(qbit: Any, torrent_hash: str, timeout_seconds: float = 10.0) -> None:
     """Wait for qBittorrent to finish stopping before path mutations."""
     deadline = time.monotonic() + timeout_seconds
+    attempt = 0
     while time.monotonic() < deadline:
         torrents = await _torrents_fresh(qbit)
         torrent = next((item for item in torrents if str(item.get("hash") or "").lower() == torrent_hash), None)
@@ -1609,7 +1739,8 @@ async def _wait_until_paused(qbit: Any, torrent_hash: str, timeout_seconds: floa
             raise QbitError(404, "Torrent introuvable après sa mise en pause.")
         if str(torrent.get("state") or "") in _PAUSED_STATES:
             return
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(_adaptive_poll_delay(attempt, 0.5))
+        attempt += 1
     raise QbitError(409, "qBittorrent n'a pas confirmé la mise en pause — rangement annulé.")
 
 

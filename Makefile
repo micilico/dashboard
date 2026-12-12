@@ -22,7 +22,7 @@ compile: setup
 	$(VENV_PYTHON) -m compileall -q common torrent-panel/torrent_panel prowlarr-panel/prowlarr_panel cloud-panel/cloud_panel
 
 test-backend: setup
-	$(VENV_PYTHON) -m pytest torrent-panel/tests/test_backend.py -q
+	$(VENV_PYTHON) -m pytest torrent-panel/tests/ -q
 	$(VENV_PYTHON) -m pytest prowlarr-panel/tests/test_backend.py -q
 	$(VENV_PYTHON) -m pytest cloud-panel/tests/test_backend.py -q
 

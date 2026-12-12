@@ -237,7 +237,7 @@ assert.match(overviewCss, /\.metric-card\.unavailable/);
 vm.runInNewContext(
   `${commonApiSource}
 ${source}
-globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail };`,
+globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail, processingBlocksTransfers };`,
   context,
 );
 
@@ -393,6 +393,73 @@ const failedDetail = api.renderProcessingDetail({
 const failedSteps = failedDetail.children[1];
 assert.equal(failedSteps.children[4].dataset.state, "error");
 assert.ok(failedDetail.children.some((child) => String(child.textContent || "").includes("Fichiers introuvables")));
+
+// Lot 4 : durées d'étape en 3e enfant + étapes actives multiples (activeStages).
+assert.ok(torrentsCss.includes(".processing-step-duration"), "step duration styles required");
+const durationDetail = api.renderProcessingDetail({
+  hash: "a",
+  stage: "inventory",
+  status: "active",
+  startedAt: processingStartedAt,
+  stages: ["queued", "refreshing_source", "inventory"],
+  activeStages: ["refreshing_source", "inventory"],
+  stageDurations: { queued: 2, refreshing_source: 65, inventory: 0 },
+});
+const durationSteps = durationDetail.children[1];
+assert.equal(durationSteps.children.length, 8, "step durations must not change the 8-step timeline");
+// Repli terminé (queued) : somme des durées du groupe, 3e enfant dédié.
+assert.equal(durationSteps.children[0].dataset.state, "done");
+assert.equal(durationSteps.children[0].children.length, 3);
+assert.equal(durationSteps.children[0].children[1].textContent, "Téléchargement terminé");
+assert.equal(durationSteps.children[0].children[2].className, "processing-step-duration");
+assert.equal(durationSteps.children[0].children[2].textContent, "2 s");
+// refreshing_source est actif via activeStages alors que l'étape primaire est inventory.
+assert.equal(durationSteps.children[1].dataset.state, "active");
+assert.equal(durationSteps.children[1].children.length, 3);
+assert.equal(durationSteps.children[1].children[1].textContent, "Stockage actualisé", "duration must never fold into the step label");
+assert.equal(durationSteps.children[1].children[2].className, "processing-step-duration");
+assert.equal(durationSteps.children[1].children[2].textContent, "1 min 05 s");
+// Étape active sans durée terminée (inventory: 0) : aucun span, contrat à 2 enfants inchangé.
+assert.equal(durationSteps.children[2].dataset.state, "active");
+assert.equal(durationSteps.children[2].children.length, 2);
+assert.equal(durationSteps.children[2].children[1].textContent, "Contenu identifié");
+// Somme sur les stages bruts du groupe (inventory + analyzing).
+const groupedDurationDetail = api.renderProcessingDetail({
+  hash: "a",
+  stage: "analyzing",
+  status: "active",
+  startedAt: processingStartedAt,
+  stages: ["inventory", "analyzing"],
+  stageDurations: { inventory: 3, analyzing: 4 },
+});
+const groupedSteps = groupedDurationDetail.children[1];
+assert.equal(groupedSteps.children[2].dataset.state, "active");
+assert.equal(groupedSteps.children[2].children.length, 3);
+assert.equal(groupedSteps.children[2].children[2].textContent, "7 s");
+// Ancien payload sans activeStages ni stageDurations : repli sur record.stage, aucun span.
+const fallbackDetail = api.renderProcessingDetail({ ...movingRecord });
+const fallbackSteps = fallbackDetail.children[1];
+assert.equal(fallbackSteps.children.length, 8);
+assert.equal(fallbackSteps.children[4].dataset.state, "active");
+assert.equal(fallbackSteps.children[1].dataset.state, "done");
+assert.ok(
+  fallbackSteps.children.every((item) => item.children.length === 2),
+  "missing stageDurations must keep the historical 2-child step shape",
+);
+// processingBlocksTransfers : intersection activeStages, repli sur stage.
+assert.equal(api.processingBlocksTransfers({ stage: "inventory", activeStages: ["inventory", "moving"] }), true);
+assert.equal(api.processingBlocksTransfers({ stage: "moving" }), true, "critical stage fallback without activeStages");
+assert.equal(api.processingBlocksTransfers({ stage: "inventory", activeStages: ["inventory"] }), false);
+assert.equal(api.processingBlocksTransfers({ stage: "inventory", activeStages: [] }), false, "empty activeStages falls back to the primary stage");
+assert.equal(api.processingBlocksTransfers(null), false);
+// Signature de ligne : activeStages et stageDurations provoquent un rebuild.
+api.applyProcessingPayload({ records: { a: { ...movingRecord, activeStages: ["moving"], stageDurations: { moving: 3 } } } });
+const signatureWithDurations = api.torrentRowSignature(rowTemplate);
+api.applyProcessingPayload({ records: { a: { ...movingRecord, activeStages: ["moving", "verifying"], stageDurations: { moving: 3 } } } });
+assert.notEqual(api.torrentRowSignature(rowTemplate), signatureWithDurations, "an activeStages change must rebuild the row");
+const signatureWithActiveStages = api.torrentRowSignature(rowTemplate);
+api.applyProcessingPayload({ records: { a: { ...movingRecord, activeStages: ["moving", "verifying"], stageDurations: { moving: 9 } } } });
+assert.notEqual(api.torrentRowSignature(rowTemplate), signatureWithActiveStages, "a stageDurations change must rebuild the row");
 api.state.torrents = [
   { hash: "a", name: "Show", state: "pausedUP", progress: 1 },
   { hash: "b", name: "Other", state: "pausedUP", progress: 1 },

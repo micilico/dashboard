@@ -73,6 +73,7 @@ class MediaMetadataResolver:
 
     def __init__(self, *, cache_ttl: float = MEDIA_METADATA_CACHE_TTL_SECONDS) -> None:
         self._cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+        self._inflight: dict[tuple[str, str, str], asyncio.Task[dict[str, Any]]] = {}
         self._ttl = max(60.0, cache_ttl)
         self._max_entries = max(1, MEDIA_METADATA_CACHE_MAX_ENTRIES)
         self._limit = asyncio.Semaphore(4)
@@ -82,6 +83,35 @@ class MediaMetadataResolver:
         cached = self._cache.get(key)
         if cached and time.monotonic() - cached[0] < self._ttl:
             return dict(cached[1])
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.create_task(self._resolve_and_cache(key, title, kind, year))
+            self._inflight[key] = task
+
+            def _discard_inflight(
+                _task: asyncio.Task[dict[str, Any]],
+                *,
+                _key: tuple[str, str, str] = key,
+                _task_ref: asyncio.Task[dict[str, Any]] = task,
+            ) -> None:
+                if self._inflight.get(_key) is _task_ref:
+                    self._inflight.pop(_key, None)
+
+            task.add_done_callback(_discard_inflight)
+        try:
+            result = await asyncio.shield(task)
+        finally:
+            if task.done() and self._inflight.get(key) is task:
+                self._inflight.pop(key, None)
+        return dict(result)
+
+    async def _resolve_and_cache(
+        self,
+        key: tuple[str, str, str],
+        title: str,
+        kind: str,
+        year: str | None,
+    ) -> dict[str, Any]:
         async with self._limit:
             result = await self._resolve_uncached(title, kind, year)
         self._cache[key] = (time.monotonic(), result)
@@ -92,14 +122,21 @@ class MediaMetadataResolver:
         if len(self._cache) > self._max_entries:
             for cached_key, _entry in sorted(self._cache.items(), key=lambda item: item[1][0])[: len(self._cache) - self._max_entries]:
                 self._cache.pop(cached_key, None)
-        return dict(result)
+        return result
 
     async def _resolve_uncached(self, title: str, kind: str, year: str | None) -> dict[str, Any]:
         candidates: list[dict[str, Any]] = []
         async with httpx.AsyncClient(timeout=httpx.Timeout(MEDIA_METADATA_TIMEOUT_SECONDS), trust_env=False) as client:
-            if JELLYFIN_API_KEY:
+            if JELLYFIN_API_KEY and TMDB_API_KEY:
+                jellyfin_candidates, tmdb_candidates = await asyncio.gather(
+                    self._jellyfin(client, title, kind),
+                    self._tmdb(client, title, kind, year),
+                )
+                candidates.extend(jellyfin_candidates)
+                candidates.extend(tmdb_candidates)
+            elif JELLYFIN_API_KEY:
                 candidates.extend(await self._jellyfin(client, title, kind))
-            if TMDB_API_KEY:
+            elif TMDB_API_KEY:
                 candidates.extend(await self._tmdb(client, title, kind, year))
         ranked = sorted(
             ({**item, "score": _score(title, str(item.get("title") or ""), year, item.get("year"))} for item in candidates),
