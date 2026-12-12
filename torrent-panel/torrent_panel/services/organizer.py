@@ -1687,38 +1687,68 @@ async def _wait_for_rename(
     *,
     timeout_seconds: float = 20.0,
     required: bool = True,
-) -> None:
+) -> dict[str, Any]:
     """Wait until qBittorrent advertises a queued rename as applied.
 
     ``renameFile``/``renameFolder`` update the torrent metadata on the next
     file-renamed alert.  Chaining a second rename immediately can therefore
     select the old path and be answered with 409.  Clients that cannot list
     torrent files skip the wait.
+
+    Returns measurement stats only (existing callers may ignore them):
+    ``waitSeconds`` is the monotonic elapsed time from function entry to
+    return, ``polls`` counts the sleeps performed (each followed by a
+    refetch), ``sleepSeconds`` sums the scheduled sleep durations actually
+    slept, and ``immediate`` is True only when the rename was already
+    confirmed on the prefetch check (``polls == 0 and outcome ==
+    "prefetch"``).  A required timeout still raises ``QbitError(409)``
+    exactly as before; the stats are lost on that raise.
     """
+    entered = time.monotonic()
+    files_calls = 0
+    polls = 0
+    sleep_seconds = 0.0
+
+    def _stats(outcome: str) -> dict[str, Any]:
+        return {
+            "filesCalls": files_calls,
+            "polls": polls,
+            "immediate": polls == 0 and outcome == "prefetch",
+            "sleepSeconds": sleep_seconds,
+            "waitSeconds": time.monotonic() - entered,
+            "outcome": outcome,
+        }
+
     if not callable(getattr(qbit, "files", None)):
-        return
+        return _stats("unavailable")
+    files_calls += 1
     try:
         payload = await qbit.files(torrent_hash)
     except QbitError:
-        return
+        return _stats("prefetch_error")
     expected = _expected_paths(_normalized_paths(payload), path_type, old_path, new_path)
     if expected is None:
-        return
+        return _stats("no_expected")
     deadline = time.monotonic() + timeout_seconds
     attempt = 0
     while time.monotonic() < deadline:
         current = _normalized_paths(payload)
         if expected <= current:
-            return
-        await asyncio.sleep(_adaptive_poll_delay(attempt, 0.5))
+            return _stats("prefetch" if polls == 0 else "confirmed")
+        delay = _adaptive_poll_delay(attempt, 0.5)
+        sleep_seconds += delay
+        await asyncio.sleep(delay)
+        polls += 1
         attempt += 1
+        files_calls += 1
         try:
             payload = await qbit.files(torrent_hash)
         except QbitError:
-            return
+            return _stats("poll_error")
     if required:
         raise QbitError(409, "qBittorrent n'a pas confirmé le renommage — rangement annulé.")
     logger.warning("organize: rename not confirmed by qBittorrent (%s -> %s)", old_path, new_path)
+    return _stats("timeout")
 
 
 async def _rename_path(qbit: Any, torrent_hash: str, path_type: str, old_path: str, new_path: str) -> None:
@@ -1777,11 +1807,31 @@ async def _rollback(
     return errors
 
 
+def _init_rename_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Initialize missing rename counters, keeping any existing values."""
+    for key in (
+        "fileOps",
+        "folderOps",
+        "tempOps",
+        "postsAttempted",
+        "postsSucceeded",
+        "postSeconds",
+        "filesCalls",
+        "immediateConfirmations",
+        "extraPolls",
+        "waitSeconds",
+        "sleepSeconds",
+    ):
+        metrics.setdefault(key, 0)
+    return metrics
+
+
 async def _apply_renames(
     qbit: Any,
     torrent_hash: str,
     operations: list[dict[str, Any]],
     renamed: list[tuple[str, str, str]] | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Apply renames directly when possible, staging only real collisions.
 
@@ -1790,8 +1840,44 @@ async def _apply_renames(
     both faster and safer: it removes the temporary hidden hop that used to be
     created inside directories that did not exist yet.  Staging is reserved
     for the rare case where a target path is already owned by the torrent.
+
+    When ``metrics`` is given it is mutated in place (so partial metrics
+    survive a raised wait timeout) with measurement-only counters:
+    ``fileOps``/``folderOps`` count attempted operations (``oldPath ==
+    newPath`` operations are skipped and not counted), ``tempOps`` counts
+    operations staged through a temporary path, posts and waits are counted
+    for both phases of a staged rename, and wait stats are aggregated from
+    each ``_wait_for_rename`` result.  Behavior, order and cadence are
+    unchanged.
     """
+    if metrics is not None:
+        _init_rename_metrics(metrics)
+
+    async def _counted_rename(path_type: str, old_path: str, new_path: str) -> None:
+        if metrics is not None:
+            metrics["postsAttempted"] += 1
+        post_started = time.monotonic()
+        try:
+            await _rename_path(qbit, torrent_hash, path_type, old_path, new_path)
+        finally:
+            if metrics is not None:
+                metrics["postSeconds"] += time.monotonic() - post_started
+        if metrics is not None:
+            metrics["postsSucceeded"] += 1
+
+    async def _counted_wait(path_type: str, old_path: str, new_path: str) -> None:
+        stats = await _wait_for_rename(qbit, torrent_hash, path_type, old_path, new_path)
+        if metrics is not None and isinstance(stats, dict):
+            metrics["filesCalls"] += int(stats.get("filesCalls") or 0)
+            metrics["extraPolls"] += int(stats.get("polls") or 0)
+            metrics["waitSeconds"] += float(stats.get("waitSeconds") or 0.0)
+            metrics["sleepSeconds"] += float(stats.get("sleepSeconds") or 0.0)
+            if stats.get("immediate"):
+                metrics["immediateConfirmations"] += 1
+
     try:
+        if metrics is not None:
+            metrics["filesCalls"] += 1
         payload = await qbit.files(torrent_hash)
     except QbitError:
         payload = None
@@ -1804,9 +1890,11 @@ async def _apply_renames(
             new_path = _safe_relative(str(operation.get("newPath") or ""))
             if old_path == new_path:
                 continue
-            await _rename_path(qbit, torrent_hash, path_type, old_path, new_path)
+            if metrics is not None:
+                metrics["folderOps" if path_type == "folder" else "fileOps"] += 1
+            await _counted_rename(path_type, old_path, new_path)
             renamed.append((path_type, new_path, old_path))
-            await _wait_for_rename(qbit, torrent_hash, path_type, old_path, new_path)
+            await _counted_wait(path_type, old_path, new_path)
         return renamed
 
     temporary: list[tuple[str, str, str, str]] = []
@@ -1816,15 +1904,18 @@ async def _apply_renames(
         new_path = _safe_relative(str(operation.get("newPath") or ""))
         if old_path == new_path:
             continue
+        if metrics is not None:
+            metrics["folderOps" if path_type == "folder" else "fileOps"] += 1
+            metrics["tempOps"] += 1
         temp_path = _temporary_path(torrent_hash, index, old_path)
-        await _rename_path(qbit, torrent_hash, path_type, old_path, temp_path)
+        await _counted_rename(path_type, old_path, temp_path)
         renamed.append((path_type, temp_path, old_path))
-        await _wait_for_rename(qbit, torrent_hash, path_type, old_path, temp_path)
+        await _counted_wait(path_type, old_path, temp_path)
         temporary.append((path_type, temp_path, new_path, old_path))
     for index, (path_type, temp_path, new_path, old_path) in enumerate(temporary):
-        await _rename_path(qbit, torrent_hash, path_type, temp_path, new_path)
+        await _counted_rename(path_type, temp_path, new_path)
         renamed[index] = (path_type, new_path, old_path)
-        await _wait_for_rename(qbit, torrent_hash, path_type, temp_path, new_path)
+        await _counted_wait(path_type, temp_path, new_path)
     return renamed
 
 
@@ -1868,6 +1959,9 @@ async def apply_organization_plan(
         renamed: list[tuple[str, str, str]] = []
         location_changed = False
         current_stage = "pausing"
+        rename_metrics: dict[str, Any] = _init_rename_metrics({})
+        rename_metrics.setdefault("pausePostSeconds", 0.0)
+        rename_metrics.setdefault("pauseWaitSeconds", 0.0)
         try:
             await report({
                 "stage": "pausing",
@@ -1878,8 +1972,16 @@ async def apply_organization_plan(
                 "name": torrent_name,
                 "message": "Mise en pause avant toute mutation.",
             })
-            await qbit.pause_many([torrent_hash])
-            await _wait_until_paused(qbit, torrent_hash)
+            _pause_post_started = time.monotonic()
+            try:
+                await qbit.pause_many([torrent_hash])
+            finally:
+                rename_metrics["pausePostSeconds"] += time.monotonic() - _pause_post_started
+            _pause_wait_started = time.monotonic()
+            try:
+                await _wait_until_paused(qbit, torrent_hash)
+            finally:
+                rename_metrics["pauseWaitSeconds"] += time.monotonic() - _pause_wait_started
             cleanup_ops = entry.get("cleanup") or []
             if cleanup_ops:
                 try:
@@ -1909,7 +2011,7 @@ async def apply_organization_plan(
                 "name": torrent_name,
                 "message": "Pause confirmée — renommage et déplacement en cours.",
             })
-            renamed = await _apply_renames(qbit, torrent_hash, entry["operations"], renamed)
+            renamed = await _apply_renames(qbit, torrent_hash, entry["operations"], renamed, metrics=rename_metrics)
             if entry["currentPath"] != entry["targetPath"]:
                 await qbit.set_location_many([torrent_hash], entry["targetPath"])
                 location_changed = True
@@ -1947,7 +2049,7 @@ async def apply_organization_plan(
                     "message": "Déplacement effectué — vérification ignorée (métadonnées qBittorrent à jour).",
                 })
             organized += 1
-            results.append({"hash": torrent_hash, "name": entry["name"], "success": True, "status": "verification"})
+            results.append({"hash": torrent_hash, "name": entry["name"], "success": True, "status": "verification", "renameMetrics": rename_metrics})
         except QbitError as exc:
             rollback_errors = await _rollback(qbit, entry, renamed, location_changed)
             results.append(
@@ -1958,6 +2060,7 @@ async def apply_organization_plan(
                     "error": exc.public_message,
                     "rollback": "ok" if not rollback_errors else "incomplet",
                     "rollbackErrors": rollback_errors,
+                    "renameMetrics": rename_metrics,
                 }
             )
             await report({

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import re
 import time
 import unicodedata
@@ -68,42 +69,82 @@ def _deduplicate_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, 
     return unique
 
 
+# Internal channel from _resolve_uncached to _resolve_and_cache within the
+# same task: the timed implementation records per-endpoint durations here so
+# _resolve_and_cache can attach them to the leader outcome. A replaced
+# _resolve_uncached (subclass/testdouble) leaves this unset -> None durations.
+_ENDPOINT_SECONDS: contextvars.ContextVar[dict[str, float | None] | None] = contextvars.ContextVar(
+    "torrent_panel_metadata_endpoint_seconds",
+    default=None,
+)
+
+
 class MediaMetadataResolver:
     """Cache and bound metadata lookups; never returns credentials or URLs."""
 
     def __init__(self, *, cache_ttl: float = MEDIA_METADATA_CACHE_TTL_SECONDS) -> None:
         self._cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
-        self._inflight: dict[tuple[str, str, str], asyncio.Task[dict[str, Any]]] = {}
+        self._inflight: dict[
+            tuple[str, str, str], asyncio.Task[tuple[dict[str, Any], dict[str, Any]]]
+        ] = {}
         self._ttl = max(60.0, cache_ttl)
         self._max_entries = max(1, MEDIA_METADATA_CACHE_MAX_ENTRIES)
         self._limit = asyncio.Semaphore(4)
 
+    @staticmethod
+    def _cache_key(title: str, kind: str, year: str | None = None) -> tuple[str, str, str]:
+        return (kind, title.casefold().strip(), str(year or ""))
+
+    def peek_cache_outcome(self, title: str, kind: str, year: str | None = None) -> bool:
+        """True if a non-expired cached entry exists; never fetches."""
+        cached = self._cache.get(self._cache_key(title, kind, year))
+        return bool(cached and time.monotonic() - cached[0] < self._ttl)
+
     async def resolve(self, title: str, kind: str, year: str | None = None) -> dict[str, Any]:
-        key = (kind, title.casefold().strip(), str(year or ""))
+        result, _outcome = await self.resolve_with_outcome(title, kind, year)
+        return result
+
+    async def resolve_with_outcome(
+        self, title: str, kind: str, year: str | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        key = self._cache_key(title, kind, year)
         cached = self._cache.get(key)
         if cached and time.monotonic() - cached[0] < self._ttl:
-            return dict(cached[1])
+            return dict(cached[1]), {
+                "cache": "hit",
+                "semaphoreWaitSeconds": 0.0,
+                "jellyfinSeconds": None,
+                "tmdbSeconds": None,
+            }
         task = self._inflight.get(key)
-        if task is None:
+        is_leader = task is None
+        if is_leader:
             task = asyncio.create_task(self._resolve_and_cache(key, title, kind, year))
             self._inflight[key] = task
 
             def _discard_inflight(
-                _task: asyncio.Task[dict[str, Any]],
+                _task: asyncio.Task[tuple[dict[str, Any], dict[str, Any]]],
                 *,
                 _key: tuple[str, str, str] = key,
-                _task_ref: asyncio.Task[dict[str, Any]] = task,
+                _task_ref: asyncio.Task[tuple[dict[str, Any], dict[str, Any]]] = task,
             ) -> None:
                 if self._inflight.get(_key) is _task_ref:
                     self._inflight.pop(_key, None)
 
             task.add_done_callback(_discard_inflight)
         try:
-            result = await asyncio.shield(task)
+            result, leader_outcome = await asyncio.shield(task)
         finally:
             if task.done() and self._inflight.get(key) is task:
                 self._inflight.pop(key, None)
-        return dict(result)
+        if is_leader:
+            return dict(result), dict(leader_outcome)
+        return dict(result), {
+            "cache": "inflight",
+            "semaphoreWaitSeconds": 0.0,
+            "jellyfinSeconds": None,
+            "tmdbSeconds": None,
+        }
 
     async def _resolve_and_cache(
         self,
@@ -111,9 +152,23 @@ class MediaMetadataResolver:
         title: str,
         kind: str,
         year: str | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        _ENDPOINT_SECONDS.set(None)
+        semaphore_wait_seconds = 0.0
+        semaphore_started_at = time.monotonic()
         async with self._limit:
+            semaphore_wait_seconds = time.monotonic() - semaphore_started_at
             result = await self._resolve_uncached(title, kind, year)
+        endpoint_seconds = _ENDPOINT_SECONDS.get() or {
+            "jellyfinSeconds": None,
+            "tmdbSeconds": None,
+        }
+        outcome: dict[str, Any] = {
+            "cache": "miss",
+            "semaphoreWaitSeconds": semaphore_wait_seconds,
+            "jellyfinSeconds": endpoint_seconds.get("jellyfinSeconds"),
+            "tmdbSeconds": endpoint_seconds.get("tmdbSeconds"),
+        }
         self._cache[key] = (time.monotonic(), result)
         now = time.monotonic()
         for cached_key, (stored_at, _value) in list(self._cache.items()):
@@ -122,22 +177,45 @@ class MediaMetadataResolver:
         if len(self._cache) > self._max_entries:
             for cached_key, _entry in sorted(self._cache.items(), key=lambda item: item[1][0])[: len(self._cache) - self._max_entries]:
                 self._cache.pop(cached_key, None)
-        return result
+        return result, outcome
 
     async def _resolve_uncached(self, title: str, kind: str, year: str | None) -> dict[str, Any]:
+        result, durations = await self._resolve_uncached_timed(title, kind, year)
+        _ENDPOINT_SECONDS.set(dict(durations))
+        return result
+
+    async def _resolve_uncached_timed(
+        self, title: str, kind: str, year: str | None
+    ) -> tuple[dict[str, Any], dict[str, float | None]]:
         candidates: list[dict[str, Any]] = []
+        durations: dict[str, float | None] = {"jellyfinSeconds": None, "tmdbSeconds": None}
+
+        async def _timed_jellyfin(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+            started_at = time.monotonic()
+            try:
+                return await self._jellyfin(client, title, kind)
+            finally:
+                durations["jellyfinSeconds"] = time.monotonic() - started_at
+
+        async def _timed_tmdb(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+            started_at = time.monotonic()
+            try:
+                return await self._tmdb(client, title, kind, year)
+            finally:
+                durations["tmdbSeconds"] = time.monotonic() - started_at
+
         async with httpx.AsyncClient(timeout=httpx.Timeout(MEDIA_METADATA_TIMEOUT_SECONDS), trust_env=False) as client:
             if JELLYFIN_API_KEY and TMDB_API_KEY:
                 jellyfin_candidates, tmdb_candidates = await asyncio.gather(
-                    self._jellyfin(client, title, kind),
-                    self._tmdb(client, title, kind, year),
+                    _timed_jellyfin(client),
+                    _timed_tmdb(client),
                 )
                 candidates.extend(jellyfin_candidates)
                 candidates.extend(tmdb_candidates)
             elif JELLYFIN_API_KEY:
-                candidates.extend(await self._jellyfin(client, title, kind))
+                candidates.extend(await _timed_jellyfin(client))
             elif TMDB_API_KEY:
-                candidates.extend(await self._tmdb(client, title, kind, year))
+                candidates.extend(await _timed_tmdb(client))
         ranked = sorted(
             ({**item, "score": _score(title, str(item.get("title") or ""), year, item.get("year"))} for item in candidates),
             key=lambda item: float(item["score"]),
@@ -149,7 +227,7 @@ class MediaMetadataResolver:
             reverse=True,
         )
         if not ranked:
-            return {"status": "heuristic", "confidence": "heuristic"}
+            return {"status": "heuristic", "confidence": "heuristic"}, durations
         best = ranked[0]
         second_score = float(ranked[1]["score"]) if len(ranked) > 1 else 0.0
         confidence = "certain" if best["score"] >= 0.85 and best["score"] - second_score >= 0.1 else "ambiguous"
@@ -159,7 +237,7 @@ class MediaMetadataResolver:
             "title": best.get("title", ""),
             "year": str(best.get("year") or "") or None,
             "source": best.get("source", ""),
-        }
+        }, durations
 
     async def _jellyfin(self, client: httpx.AsyncClient, title: str, kind: str) -> list[dict[str, Any]]:
         item_type = "Movie" if kind == "film" else "Series"

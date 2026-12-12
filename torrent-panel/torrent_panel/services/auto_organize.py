@@ -50,6 +50,7 @@ from .organizer import (
     build_organization_plan,
 )
 from .organizer import LibraryInventoryCache
+from .request_stats import rclone_coalesced_count, request_stats_scope
 from .targeted_inventory import (
     audit_physical_paths,
     build_targeted_inventory,
@@ -161,6 +162,162 @@ def _result(
         payload["code"] = code
     payload.update(extra)
     return payload
+
+
+_TIMING_METRIC_KEYS = (
+    "inventoryScanSeconds",
+    "scanSeconds",
+    "inventorySemaphoreWaitSeconds",
+    "scanSemaphoreWaitSeconds",
+    "metadataPrewarmSeconds",
+    "prewarmSeconds",
+    "metadataCacheOutcome",
+    "jellyfinMetadataSeconds",
+    "tmdbMetadataSeconds",
+    "metadataSemaphoreWaitSeconds",
+    "planBuildSeconds",
+    "destinationRevalidationSeconds",
+    "destRefreshSeconds",
+    "preparationInventoryScanSeconds",
+    "preparationMetadataPrewarmSeconds",
+    "preparationMetadataCacheOutcome",
+    "preparationPlanBuildSeconds",
+    "preparationInventorySemaphoreWaitSeconds",
+    "preparationJellyfinMetadataSeconds",
+    "preparationTmdbMetadataSeconds",
+    "preparationMetadataSemaphoreWaitSeconds",
+    "preparationDestinationRevalidationSeconds",
+    "preparationRetryInventoryScanSeconds",
+    "preparationRetryMetadataPrewarmSeconds",
+    "preparationRetryMetadataCacheOutcome",
+    "preparationRetryPlanBuildSeconds",
+    "preparationRetryInventorySemaphoreWaitSeconds",
+    "preparationRetryJellyfinMetadataSeconds",
+    "preparationRetryTmdbMetadataSeconds",
+    "preparationRetryMetadataSemaphoreWaitSeconds",
+    "revalidationInventoryScanSeconds",
+    "revalidationMetadataPrewarmSeconds",
+    "revalidationMetadataCacheOutcome",
+    "revalidationPlanBuildSeconds",
+    "revalidationInventorySemaphoreWaitSeconds",
+    "revalidationJellyfinMetadataSeconds",
+    "revalidationTmdbMetadataSeconds",
+    "revalidationMetadataSemaphoreWaitSeconds",
+    "revalidationDestinationRevalidationSeconds",
+    "auditSeconds",
+    "lockedRevalidationSeconds",
+)
+
+
+def _attach_timing_aggregates(
+    result: dict[str, Any],
+    metrics: dict[str, Any] | None,
+    physical_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Copy timing aggregates computed from ``metrics`` onto ``result``.
+
+    Measurement only: safe on an empty/absent metrics dict. Bucket
+    aggregates are sums of the physical rclone call durations
+    (``rcSeconds``, excluding coalesced follower records whose duration
+    is follower wait, not network time) for records in each bucket/phase:
+    prep source
+    ancestors/target (``source``/``source-retry`` phases, ``:parent`` /
+    ``:child`` bucket suffixes), locked destination revalidation
+    (``destination-revalidation`` bucket), and the post-move destination /
+    source-cleanup refreshes (``post-move-*`` phases). Scalar scan /
+    prewarm / plan metrics recorded by ``_build_targeted_plan`` are copied
+    through unchanged.
+    """
+    if not isinstance(result, dict) or not isinstance(metrics, dict):
+        return result
+    records = metrics.get("rcloneCalls") or []
+    if not isinstance(records, list):
+        records = []
+
+    def _number(value: Any) -> float:
+        try:
+            return float(value) if isinstance(value, (int, float)) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    source_parent = 0.0
+    source_child = 0.0
+    destination_before = 0.0
+    destination_after = 0.0
+    source_cleanup = 0.0
+    total_rc = 0.0
+    total_wait = 0.0
+    coalesced_records = 0
+    follower_wait_from_records = 0.0
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        rc_seconds = _number(record.get("rcSeconds"))
+        total_wait += _number(record.get("semaphoreWaitSeconds"))
+        if record.get("coalesced"):
+            # Follower of a singleflight leader: its rcSeconds is wait
+            # time, not a physical network call. Never count it physical.
+            coalesced_records += 1
+            follower_wait_from_records += rc_seconds
+            continue
+        total_rc += rc_seconds
+        bucket = str(record.get("bucket") or record.get("phase") or "")
+        phase = str(record.get("phase") or "")
+        prefix = bucket.split(":", 1)[0]
+        suffix = bucket.rsplit(":", 1)[-1] if ":" in bucket else ""
+        if prefix in {"source", "source-retry"}:
+            if suffix == "parent":
+                source_parent += rc_seconds
+            elif suffix == "child":
+                source_child += rc_seconds
+        if bucket == "destination-revalidation":
+            destination_before += rc_seconds
+        if phase == "post-move-destination":
+            destination_after += rc_seconds
+        if phase == "post-move-source":
+            source_cleanup += rc_seconds
+    # RequestStatsScope is the source of truth for physical calls when a
+    # snapshot is available: each physical call is counted exactly once,
+    # by the workflow whose leader executed it. Records are the fallback
+    # when no scope snapshot exists (direct callers / fake refreshers).
+    snapshot_rclone = physical_snapshot.get("rclone") if isinstance(physical_snapshot, dict) else None
+    if isinstance(snapshot_rclone, dict) and snapshot_rclone:
+        physical_calls = sum(
+            int(entry.get("calls") or 0)
+            for entry in snapshot_rclone.values()
+            if isinstance(entry, dict)
+        )
+        physical_seconds = sum(
+            _number(entry.get("durationSeconds"))
+            for entry in snapshot_rclone.values()
+            if isinstance(entry, dict)
+        )
+        coalesced_calls = int(physical_snapshot.get("rcloneCoalescedCalls") or 0)
+        result["rcloneFollowerWaitSeconds"] = round(
+            _number(physical_snapshot.get("rcloneFollowerWaitSeconds")), 3
+        )
+    else:
+        physical_calls = len(records) - coalesced_records
+        physical_seconds = total_rc
+        coalesced_calls = coalesced_records
+        result.setdefault(
+            "rcloneFollowerWaitSeconds", round(follower_wait_from_records, 3)
+        )
+    result["rclonePhysicalCalls"] = physical_calls
+    result["rclonePhysicalSeconds"] = round(physical_seconds, 3)
+    result["rcloneLogicalCalls"] = physical_calls + coalesced_calls
+    result["rcloneSemaphoreWaitSeconds"] = round(total_wait, 3)
+    result["rcloneRetrySleepSeconds"] = round(_number(metrics.get("retrySleepSeconds")), 3)
+    if records:
+        result["sourceParentSeconds"] = round(source_parent, 3)
+        result["sourceChildSeconds"] = round(source_child, 3)
+        result["destinationBeforeSeconds"] = round(destination_before, 3)
+        result["destinationAfterSeconds"] = round(destination_after, 3)
+        result["sourceCleanupSeconds"] = round(source_cleanup, 3)
+    for key in _TIMING_METRIC_KEYS:
+        if key in metrics and metrics.get(key) is not None:
+            result[key] = metrics[key]
+    return result
 
 
 def _state(torrent: dict[str, Any] | None) -> str:
@@ -327,48 +484,130 @@ async def _refresh_one_dir(
     progress_callback: Callable[..., Any] | None = None,
     progress_stage: str | None = None,
     semaphore: asyncio.Semaphore | None = None,
+    metrics: dict[str, Any] | None = None,
+    bucket: str | None = None,
 ) -> Exception | None:
-    """Refresh one dir with the bounded retry policy; log every attempt."""
+    """Refresh one dir with the bounded retry policy; log every attempt.
+
+    Measurement only: the semaphore wait (before ``async with semaphore``
+    to acquiring it, 0 when no semaphore is given) is timed separately
+    from the rclone call duration itself. Every attempt is logged at
+    DEBUG and, when ``metrics`` is given, appended to
+    ``metrics["rcloneCalls"]``; scheduled retry sleeps accumulate into
+    ``metrics["retrySleepSeconds"]``.
+    """
     last_error: Exception | None = None
     stage = progress_stage or _progress_stage_for_phase(phase)
+    effective_bucket = bucket if bucket is not None else phase
     for attempt in range(1, _REFRESH_ATTEMPTS + 1):
         await _emit_progress(
             progress_callback, torrent_hash, stage, attempt=attempt, max_attempts=_REFRESH_ATTEMPTS
         )
         started = time.monotonic()
+        wait_seconds = 0.0
+        rc_seconds = 0.0
+        rc_started: float | None = None
+        coalesced_before = rclone_coalesced_count()
         try:
             if semaphore is not None:
                 async with semaphore:
+                    wait_seconds = time.monotonic() - started
+                    rc_started = time.monotonic()
                     await refresh_rclone(
                         dirs=[directory],
                         recursive=recursive,
                         async_run=False,
                         timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
                     )
+                    rc_seconds = time.monotonic() - rc_started
             else:
+                rc_started = time.monotonic()
                 await refresh_rclone(
                     dirs=[directory],
                     recursive=recursive,
                     async_run=False,
                     timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
                 )
+                rc_seconds = time.monotonic() - rc_started
+            logger.debug(
+                "auto-organize[%s]: phase=%s bucket=%s dir=%s recursive=%s "
+                "attempt=%d wait_ms=%.3f rc_ms=%.3f outcome=%s",
+                torrent_hash[:8],
+                phase,
+                effective_bucket,
+                directory,
+                recursive,
+                attempt,
+                wait_seconds * 1000.0,
+                rc_seconds * 1000.0,
+                "ok",
+            )
+            if metrics is not None:
+                metrics.setdefault("rcloneCalls", []).append(
+                    {
+                        "phase": phase,
+                        "bucket": effective_bucket,
+                        "dir": directory,
+                        "recursive": recursive,
+                        "attempt": attempt,
+                        "semaphoreWaitSeconds": round(wait_seconds, 3),
+                        "rcSeconds": round(rc_seconds, 3),
+                        "coalesced": rclone_coalesced_count() > coalesced_before,
+                        "outcome": "ok",
+                    }
+                )
             if attempt > 1:
                 logger.info(
                     "auto-organize[%s]: %s refresh succeeded on attempt %d "
-                    "kind=ok duration_seconds=%.3f dir=%s recursive=%s",
+                    "kind=ok duration_seconds=%.3f dir=%s recursive=%s "
+                    "wait_ms=%.3f rc_ms=%.3f",
                     torrent_hash[:8],
                     phase,
                     attempt,
                     time.monotonic() - started,
                     directory,
                     recursive,
+                    wait_seconds * 1000.0,
+                    rc_seconds * 1000.0,
                 )
             return None
         except Exception as exc:
             last_error = exc
+            if rc_started is not None:
+                rc_seconds = time.monotonic() - rc_started
+            elif semaphore is not None:
+                wait_seconds = time.monotonic() - started
+            logger.debug(
+                "auto-organize[%s]: phase=%s bucket=%s dir=%s recursive=%s "
+                "attempt=%d wait_ms=%.3f rc_ms=%.3f outcome=%s",
+                torrent_hash[:8],
+                phase,
+                effective_bucket,
+                directory,
+                recursive,
+                attempt,
+                wait_seconds * 1000.0,
+                rc_seconds * 1000.0,
+                "error",
+            )
+            if metrics is not None:
+                metrics.setdefault("rcloneCalls", []).append(
+                    {
+                        "phase": phase,
+                        "bucket": effective_bucket,
+                        "dir": directory,
+                        "recursive": recursive,
+                        "attempt": attempt,
+                        "semaphoreWaitSeconds": round(wait_seconds, 3),
+                        "rcSeconds": round(rc_seconds, 3),
+                        "coalesced": rclone_coalesced_count() > coalesced_before,
+                        "outcome": "error",
+                    }
+                )
             logger.warning(
                 "auto-organize[%s]: %s refresh attempt %d/%d failed "
-                "kind=%s duration_seconds=%.3f dir=%s recursive=%s error=%s",
+                "kind=%s duration_seconds=%.3f dir=%s recursive=%s error=%s "
+                "wait_ms=%.3f rc_ms=%.3f",
                 torrent_hash[:8],
                 phase,
                 attempt,
@@ -380,9 +619,16 @@ async def _refresh_one_dir(
                 _sanitize_reason(
                     exc.public_message if isinstance(exc, QbitError) else str(exc)
                 ),
+                wait_seconds * 1000.0,
+                rc_seconds * 1000.0,
             )
             if attempt < _REFRESH_ATTEMPTS:
-                await asyncio.sleep(0.5 * attempt)
+                sleep_seconds = 0.5 * attempt
+                if metrics is not None:
+                    metrics["retrySleepSeconds"] = round(
+                        float(metrics.get("retrySleepSeconds") or 0.0) + sleep_seconds, 3
+                    )
+                await asyncio.sleep(sleep_seconds)
     return last_error
 
 
@@ -397,17 +643,25 @@ async def _refresh_with_ancestors(
     progress_callback: Callable[..., Any] | None = None,
     progress_stage: str | None = None,
     semaphore: asyncio.Semaphore | None = None,
+    metrics: dict[str, Any] | None = None,
+    bucket: str | None = None,
 ) -> Exception | None:
     """Refresh ancestors root-first (confirmed each), then the target dir.
 
     Stops at the first dir that keeps failing after its retries: deeper
     refreshes are pointless (and misleading) until ancestors are confirmed
     fresh. Never falls back to a recursive refresh of the whole library.
+
+    Measurement only: ancestor steps are bucketed ``"<phase>:parent"`` and
+    the target step ``"<phase>:child"`` (``bucket``, when given, replaces
+    the phase as the bucket prefix; with ``include_target=False`` every
+    step is an ancestor step).
     """
-    steps = [(ancestor, False) for ancestor in _ancestor_dirs(target_dir)]
+    prefix = bucket if bucket is not None else phase
+    steps = [(ancestor, False, f"{prefix}:parent") for ancestor in _ancestor_dirs(target_dir)]
     if include_target:
-        steps.append((target_dir, target_recursive))
-    for directory, recursive in steps:
+        steps.append((target_dir, target_recursive, f"{prefix}:child"))
+    for directory, recursive, step_bucket in steps:
         error = await _refresh_one_dir(
             refresh_rclone,
             directory,
@@ -417,6 +671,8 @@ async def _refresh_with_ancestors(
             progress_callback=progress_callback,
             progress_stage=progress_stage,
             semaphore=semaphore,
+            metrics=metrics,
+            bucket=step_bucket,
         )
         if error is not None:
             return error
@@ -432,6 +688,7 @@ async def _refresh_destination_progressive(
     qbit_root: str,
     semaphore: asyncio.Semaphore | None = None,
     confirmed_dirs: set[str] | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> Exception | None:
     """Refresh a not-yet-existing destination chain top-down.
 
@@ -470,6 +727,8 @@ async def _refresh_destination_progressive(
             torrent_hash,
             "destination-revalidation",
             semaphore=semaphore,
+            metrics=metrics,
+            bucket="destination-revalidation",
         )
         if error is None:
             confirmed.add(directory)
@@ -1034,6 +1293,8 @@ async def _build_targeted_plan(
     refresh_rclone: Callable[..., Awaitable[Any]] | None = None,
     rclone_semaphore: asyncio.Semaphore | None = None,
     refresh_destination: bool = False,
+    metrics: dict[str, Any] | None = None,
+    metrics_prefix: str | None = None,
 ) -> tuple[dict[str, Any] | None, Any | None, str | None]:
     """Build a plan from a targeted inventory.
 
@@ -1059,6 +1320,12 @@ async def _build_targeted_plan(
 
     The storage scan and the metadata pre-warm (from the preliminary plan)
     run concurrently; the plan build then resolves from the warmed cache.
+
+    ``metrics_prefix`` ("preparation" / "preparationRetry" / "revalidation")
+    stores this passage's scan/prewarm/plan timings under prefixed keys
+    (e.g. ``preparationInventoryScanSeconds``) so preparation and locked
+    revalidation measurements never overwrite each other. The legacy
+    unprefixed keys keep their historical semantics: last passage wins.
     """
     if manifest is None:
         manifest = await _load_manifest(qbit, torrent_hash)
@@ -1067,6 +1334,13 @@ async def _build_targeted_plan(
     dirs, resolvable = _targeted_scopes(torrent, manifest, qbit_root)
     if not resolvable:
         return None, None, None
+    def _set_metric(key: str, value: Any) -> None:
+        if metrics is None:
+            return
+        metrics[key] = value
+        if metrics_prefix:
+            metrics[f"{metrics_prefix}{key[:1].upper()}{key[1:]}"] = value
+
     try:
         preliminary = _torrent_plan(torrent, manifest, _normalize_qbit_root(qbit_root))
     except Exception:
@@ -1083,7 +1357,12 @@ async def _build_targeted_plan(
             destination_parents.add(parent)
             dirs.add(parent)
     if refresh_destination and preliminary:
+        dest_refresh_started = time.monotonic()
         if refresh_rclone is None:
+            if metrics is not None:
+                _dest_seconds = round(time.monotonic() - dest_refresh_started, 3)
+                _set_metric("destinationRevalidationSeconds", _dest_seconds)
+                _set_metric("destRefreshSeconds", _dest_seconds)
             return None, None, "destination_refresh_failed"
         # Progressive descent: a destination folder that does not exist yet
         # (new film/series/season) is confirmed absent from its freshly
@@ -1098,18 +1377,41 @@ async def _build_targeted_plan(
                 qbit_root=qbit_root,
                 semaphore=rclone_semaphore,
                 confirmed_dirs=confirmed_refresh_dirs,
+                metrics=metrics,
             )
             if refresh_error is not None:
+                if metrics is not None:
+                    _dest_seconds = round(time.monotonic() - dest_refresh_started, 3)
+                    _set_metric("destinationRevalidationSeconds", _dest_seconds)
+                    _set_metric("destRefreshSeconds", _dest_seconds)
                 return None, None, "destination_refresh_failed"
+        if metrics is not None:
+            _dest_seconds = round(time.monotonic() - dest_refresh_started, 3)
+            _set_metric("destinationRevalidationSeconds", _dest_seconds)
+            _set_metric("destRefreshSeconds", _dest_seconds)
     async def scan_inventory() -> Any:
+        wait_seconds = 0.0
+        scan_seconds = 0.0
         if inventory_semaphore is not None:
+            wait_started = time.monotonic()
             async with inventory_semaphore:
-                return await asyncio.to_thread(
+                wait_seconds = time.monotonic() - wait_started
+                scan_started = time.monotonic()
+                scanned_inventory = await asyncio.to_thread(
                     build_targeted_inventory, mount_root, qbit_root, dirs
                 )
-        return await asyncio.to_thread(
-            build_targeted_inventory, mount_root, qbit_root, dirs
-        )
+                scan_seconds = time.monotonic() - scan_started
+        else:
+            scan_started = time.monotonic()
+            scanned_inventory = await asyncio.to_thread(
+                build_targeted_inventory, mount_root, qbit_root, dirs
+            )
+            scan_seconds = time.monotonic() - scan_started
+        _set_metric("inventorySemaphoreWaitSeconds", round(wait_seconds, 3))
+        _set_metric("scanSemaphoreWaitSeconds", round(wait_seconds, 3))
+        _set_metric("inventoryScanSeconds", round(scan_seconds, 3))
+        _set_metric("scanSeconds", round(scan_seconds, 3))
+        return scanned_inventory
 
     async def prewarm_metadata() -> None:
         # Branch B of the preparation runs concurrently with the storage
@@ -1125,27 +1427,62 @@ async def _build_targeted_plan(
         folder = str(preliminary.get("folder") or "")
         title = folder or str(preliminary.get("name") or "")
         year = folder.rsplit("(", 1)[-1].rstrip(")") if kind == "film" else None
-        with contextlib.suppress(Exception):
-            await metadata_resolver.resolve(
-                title, "film" if kind == "film" else "series", year
+        resolver_kind = "film" if kind == "film" else "series"
+        prewarm_started = time.monotonic()
+        cache_outcome: Any = "unknown"
+        jellyfin_seconds: Any = None
+        tmdb_seconds: Any = None
+        semaphore_wait_seconds: Any = None
+        try:
+            resolve_with_outcome = getattr(metadata_resolver, "resolve_with_outcome", None)
+            if callable(resolve_with_outcome):
+                _result_value, outcome = await resolve_with_outcome(
+                    title, resolver_kind, year
+                )
+                if isinstance(outcome, dict):
+                    cache_outcome = outcome.get("cache") or "unknown"
+                    jellyfin_seconds = outcome.get("jellyfinSeconds")
+                    tmdb_seconds = outcome.get("tmdbSeconds")
+                    semaphore_wait_seconds = outcome.get("semaphoreWaitSeconds")
+            else:
+                await metadata_resolver.resolve(title, resolver_kind, year)
+        except Exception:
+            # Suppressed exactly as before: the plan build resolves again.
+            cache_outcome = "unknown"
+            jellyfin_seconds = None
+            tmdb_seconds = None
+        if metrics is not None:
+            prewarm_seconds = round(time.monotonic() - prewarm_started, 3)
+            _set_metric("metadataPrewarmSeconds", prewarm_seconds)
+            _set_metric("prewarmSeconds", prewarm_seconds)
+            _set_metric(
+                "metadataCacheOutcome",
+                str(cache_outcome) if cache_outcome is not None else "unknown",
             )
+            _set_metric("jellyfinMetadataSeconds", jellyfin_seconds)
+            _set_metric("tmdbMetadataSeconds", tmdb_seconds)
+            _set_metric("metadataSemaphoreWaitSeconds", semaphore_wait_seconds)
 
     scanned, _prewarmed = await asyncio.gather(scan_inventory(), prewarm_metadata())
     inventory = scanned
     coverage_error = _targeted_coverage_error(inventory, dirs)
     if coverage_error is not None:
         return None, inventory, coverage_error
-    plan = await build_organization_plan(
-        qbit,
-        qbit_root,
-        hashes=[torrent_hash],
-        mount_root=mount_root,
-        metadata_resolver=metadata_resolver,
-        inventory=inventory,
-        snapshot=([torrent], [manifest]),
-        owners_complete=False,
-        require_all_videos=True,
-    )
+    plan_started = time.monotonic()
+    try:
+        plan = await build_organization_plan(
+            qbit,
+            qbit_root,
+            hashes=[torrent_hash],
+            mount_root=mount_root,
+            metadata_resolver=metadata_resolver,
+            inventory=inventory,
+            snapshot=([torrent], [manifest]),
+            owners_complete=False,
+            require_all_videos=True,
+        )
+    finally:
+        _set_metric("planBuildSeconds", round(time.monotonic() - plan_started, 3))
     return plan, inventory, None
 
 
@@ -1168,6 +1505,7 @@ async def _prepare_organization(
     inventory_semaphore: asyncio.Semaphore | None = None,
     rclone_semaphore: asyncio.Semaphore | None = None,
     started_mono: float | None = None,
+    detection_mono: float | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Pre-lock preparation: refresh, targeted inventory, provisional plan.
 
@@ -1252,6 +1590,10 @@ async def _prepare_organization(
             "incomplete",
         ), None
 
+    # Per-workflow timing metrics (measurement only): rclone call records
+    # plus scan/prewarm/plan durations are threaded through preparation
+    # and the locked phase, then aggregated onto the result dict.
+    metrics: dict[str, Any] = {"rcloneCalls": []}
     await _emit_progress(progress_callback, torrent_hash, "refreshing_source")
     manifest = await _load_manifest(qbit, torrent_hash)
     source_dir, source_recursive = await _source_refresh_target(
@@ -1275,6 +1617,7 @@ async def _prepare_organization(
         progress_callback=progress_callback,
         progress_stage="refreshing_source",
         semaphore=rclone_semaphore,
+        metrics=metrics,
     )
     if refresh_error is not None:
         detail = (
@@ -1288,38 +1631,53 @@ async def _prepare_organization(
             _REFRESH_ATTEMPTS,
             detail,
         )
-        return skipped(
-            "Actualisation rclone du dossier source impossible — rangement automatique ignoré.",
-            "rclone_refresh_failed",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            skipped(
+                "Actualisation rclone du dossier source impossible — rangement automatique ignoré.",
+                "rclone_refresh_failed",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
 
     # The refresh above took time: re-validate before building the plan.
     fresh = await _fetch_torrent(qbit, torrent_hash)
     if fresh is None:
-        return skipped(
-            "Torrent introuvable — rangement automatique ignoré.",
-            "not_found",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            skipped(
+                "Torrent introuvable — rangement automatique ignoré.",
+                "not_found",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
     name = str(fresh.get("name") or name)
     if _manual_stop(snapshot_torrent, fresh):
-        return skipped(
-            "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
-            "manual_stop",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            skipped(
+                "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
+                "manual_stop",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
     if _state(fresh) in _ABNORMAL_STATES:
-        return skipped(
-            f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
-            "abnormal_state",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            skipped(
+                f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
+                "abnormal_state",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
     if _state(fresh) in _CHECKING_STATES or not _is_complete(fresh):
-        return skipped(
-            f"Torrent incomplet ou en vérification ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
-            "incomplete",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            skipped(
+                f"Torrent incomplet ou en vérification ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
+                "incomplete",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
     save_path_before_plan = _save_path(fresh)
 
@@ -1370,6 +1728,8 @@ async def _prepare_organization(
                 mount_root,
                 metadata_resolver,
                 inventory_semaphore,
+                metrics=metrics,
+                metrics_prefix="preparation",
             )
             targeted_used = plan is not None
             if plan is None:
@@ -1383,19 +1743,25 @@ async def _prepare_organization(
         if plan is None:
             plan, inventory = await build_global_plan()
             if inventory is None:
-                return skipped(
-                    "Inventaire du montage indisponible — rangement automatique refusé.",
-                    "inventory_unavailable",
-                    source_dirs=[source_dir],
+                return _attach_timing_aggregates(
+                    skipped(
+                        "Inventaire du montage indisponible — rangement automatique refusé.",
+                        "inventory_unavailable",
+                        source_dirs=[source_dir],
+                    ),
+                    metrics,
                 ), None
     except QbitError as exc:
-        return _result(
-            "failed",
-            exc.public_message,
-            torrent_hash=torrent_hash,
-            name=name,
-            code="plan_failed",
-            source_dirs=[source_dir],
+        return _attach_timing_aggregates(
+            _result(
+                "failed",
+                exc.public_message,
+                torrent_hash=torrent_hash,
+                name=name,
+                code="plan_failed",
+                source_dirs=[source_dir],
+            ),
+            metrics,
         ), None
     logger.info(
         "auto-organize[%s]: phase=inventory mode=%s duration_seconds=%.3f "
@@ -1431,6 +1797,7 @@ async def _prepare_organization(
             progress_callback=progress_callback,
             progress_stage="refreshing_source",
             semaphore=rclone_semaphore,
+            metrics=metrics,
         )
         if retry_error is None:
             await _emit_progress(progress_callback, torrent_hash, "inventory")
@@ -1447,6 +1814,8 @@ async def _prepare_organization(
                         mount_root,
                         metadata_resolver,
                         inventory_semaphore,
+                        metrics=metrics,
+                        metrics_prefix="preparationRetry",
                     )
                 if retry_plan is None:
                     retry_plan, retry_inventory = await build_global_plan()
@@ -1478,7 +1847,9 @@ async def _prepare_organization(
     entry, moved, skip = _select_entry(plan or {}, torrent_hash)
     if skip is not None:
         code, reason = skip
-        return skipped(reason, code, source_dirs=[source_dir]), None
+        return _attach_timing_aggregates(
+            skipped(reason, code, source_dirs=[source_dir]), metrics
+        ), None
     assert entry is not None
     target_path = str(entry.get("targetPath") or "")
     destination_dir = _precise_destination_dir(entry, qbit_root, mount_root)
@@ -1516,6 +1887,8 @@ async def _prepare_organization(
         "use_targeted": use_targeted,
         "targeted_used": targeted_used,
         "started_mono": started_mono if started_mono is not None else time.monotonic(),
+        "detection_mono": detection_mono,
+        "timingMetrics": metrics,
     }
     return None, context
 
@@ -1551,6 +1924,24 @@ async def _apply_prepared_organization_inner(
     name = str(context.get("name") or "Torrent")
     source_dir = str(context.get("source_dir") or "")
     destination_label = str(context.get("destination_label") or "") or None
+    inner_started = time.monotonic()
+    metrics = context.get("timingMetrics")
+    if not isinstance(metrics, dict):
+        metrics = {"rcloneCalls": []}
+    context["timingMetrics"] = metrics
+    _started_ctx = context.get("started_mono")
+    if isinstance(_started_ctx, (int, float)) and not isinstance(_started_ctx, bool):
+        _base_ctx = context.get("base_result")
+        if isinstance(_base_ctx, dict):
+            _base_ctx.setdefault(
+                "preparationSeconds", round(inner_started - float(_started_ctx), 3)
+            )
+
+    def _detection_ref(fallback: float) -> float:
+        for candidate in (context.get("detection_mono"), context.get("started_mono")):
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+                return float(candidate)
+        return fallback
 
     def skipped(reason: str, code: str, **extra: Any) -> dict[str, Any]:
         return _result(
@@ -1638,6 +2029,8 @@ async def _apply_prepared_organization_inner(
                 refresh_rclone=refresh_rclone,
                 rclone_semaphore=rclone_semaphore,
                 refresh_destination=True,
+                metrics=metrics,
+                metrics_prefix="revalidation",
             )
             if coverage_error == "destination_refresh_failed":
                 return skipped(
@@ -1724,6 +2117,79 @@ async def _apply_prepared_organization_inner(
     )
     base_result.pop("postRefreshError", None)
 
+    paused_started: float | None = None
+    _paused_finished = False
+
+    def _finish_paused(forced: bool) -> None:
+        # Split pause timing: the pause POST and its confirmation wait are
+        # measured inside apply_organization_plan (renameMetrics); the
+        # confirmed-pause duration runs from that confirmation up to the
+        # confirmed forced resume. When the torrent is left paused after
+        # a failure, the final pause duration is by definition unknown:
+        # pausedDurationSeconds stays None (never a partial duration
+        # presented as final) with pausedDurationComplete=False.
+        nonlocal _paused_finished
+        if _paused_finished:
+            return
+        _paused_finished = True
+        rename_metrics = base_result.get("renameMetrics") or {}
+        def _num(key: str) -> float:
+            value = rename_metrics.get(key) if isinstance(rename_metrics, dict) else None
+            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+        pause_post = _num("pausePostSeconds")
+        pause_wait = _num("pauseWaitSeconds")
+        base_result["pauseRequestSeconds"] = round(pause_post, 3)
+        base_result["pauseConfirmationWaitSeconds"] = round(pause_wait, 3)
+        if not moved:
+            base_result["pausedDurationSeconds"] = 0.0
+            base_result["pausedDurationComplete"] = True
+            return
+        if not forced or paused_started is None:
+            base_result["pausedDurationSeconds"] = None
+            base_result["pausedDurationComplete"] = False
+            return
+        confirmed_at = paused_started + pause_post + pause_wait
+        base_result["pausedDurationSeconds"] = round(
+            max(0.0, time.monotonic() - confirmed_at), 3
+        )
+        base_result["pausedDurationComplete"] = True
+
+    def _capture_rename_metrics(apply_result_capture: dict[str, Any]) -> None:
+        items = apply_result_capture.get("results") or []
+        chosen: dict[str, Any] | None = None
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            rename_metrics = item.get("renameMetrics")
+            if not isinstance(rename_metrics, dict):
+                continue
+            item_hash = str(item.get("hash") or item.get("torrent_hash") or "").lower()
+            if not item_hash or item_hash == torrent_hash:
+                chosen = item
+                break
+            if chosen is None:
+                chosen = item
+        if chosen is None:
+            return
+        rename_metrics = chosen.get("renameMetrics")
+        if not isinstance(rename_metrics, dict):
+            return
+        base_result["renameMetrics"] = dict(rename_metrics)
+        for source_key, flat_key in (
+            ("fileOps", "renameFileOps"),
+            ("folderOps", "renameFolderOps"),
+            ("tempOps", "renameTempOps"),
+            ("postsAttempted", "renamePostsAttempted"),
+            ("postSeconds", "renamePostSeconds"),
+            ("filesCalls", "renameFilesCalls"),
+            ("immediateConfirmations", "renameImmediateConfirmations"),
+            ("extraPolls", "renameExtraPolls"),
+            ("waitSeconds", "renameWaitSeconds"),
+            ("sleepSeconds", "renameSleepSeconds"),
+        ):
+            if source_key in rename_metrics:
+                base_result[flat_key] = rename_metrics[source_key]
+
     if need_audit:
         # The inventory used for this plan cannot prove presence/absence
         # (uncertain/truncated/incomplete targeted coverage, or the global
@@ -1737,9 +2203,13 @@ async def _apply_prepared_organization_inner(
                 code="manifest_unavailable",
                 **base_result,
             )
+        audit_started = time.monotonic()
         audit_code = await asyncio.to_thread(
             _audit_entry_paths, entry, latest, definitive_manifest, mount_root, qbit_root
         )
+        audit_seconds = round(time.monotonic() - audit_started, 3)
+        metrics["auditSeconds"] = audit_seconds
+        base_result["auditSeconds"] = audit_seconds
         if audit_code == "collision":
             return skipped(
                 "Collision de destination vérifiée sur le montage — rangement automatique ignoré.",
@@ -1853,6 +2323,9 @@ async def _apply_prepared_organization_inner(
             return f"{phase} — torrent laissé en pause, aucune reprise."
         return f"{phase} — aucune reprise forcée effectuée, état du torrent inchangé."
 
+    base_result["lockedRevalidationSeconds"] = round(time.monotonic() - inner_started, 3)
+    metrics["lockedRevalidationSeconds"] = base_result["lockedRevalidationSeconds"]
+
     if moved:
         # The recheck (when enabled) is triggered and explicitly awaited by
         # this wrapper after the move is confirmed, instead of relying on
@@ -1896,15 +2369,18 @@ async def _apply_prepared_organization_inner(
             "pausing",
             destination_label=destination_label or None,
         )
+        paused_started = time.monotonic()
         apply_result = await apply_organization_plan(
             _SetLocationProgressQbit(qbit, _on_set_location),
             filtered_plan,
             progress=_apply_progress,
             recheck=False,
         )
+        _capture_rename_metrics(apply_result)
         if int(apply_result.get("organized") or 0) != 1 or int(
             apply_result.get("failed") or 0
         ):
+            _finish_paused(False)
             failure = next(
                 (
                     item
@@ -1957,6 +2433,7 @@ async def _apply_prepared_organization_inner(
             destination_dirs=[destination_dir],
         )
     if verified is None or verify_reason:
+        _finish_paused(False)
         return _result(
             "failed",
             unconfirmed_reason("Déplacement non confirmé par qBittorrent"),
@@ -1986,6 +2463,7 @@ async def _apply_prepared_organization_inner(
                 torrent_hash[:8],
                 detail,
             )
+            _finish_paused(False)
             return _result(
                 "failed",
                 unconfirmed_reason("Revérification demandée mais non confirmée"),
@@ -2003,6 +2481,7 @@ async def _apply_prepared_organization_inner(
             adaptive=adaptive_poll_enabled,
         )
         if verified is None or verify_reason:
+            _finish_paused(False)
             return _result(
                 "failed",
                 unconfirmed_reason("Revérification non confirmée par qBittorrent"),
@@ -2010,8 +2489,15 @@ async def _apply_prepared_organization_inner(
                 **base_result,
             )
 
-    async def _post_move_refresh() -> tuple[Any, Any]:
-        """Destination + source-ancestor refresh; errors are values, not raises."""
+    async def _post_move_refresh() -> tuple[Any, Any, float, float, float]:
+        """Destination + source-ancestor refresh; errors are values, not raises.
+
+        Returns ``(dest_error, source_error, dest_seconds, source_seconds,
+        total_seconds)`` measured inside this task: the destination chain
+        duration, the source-ancestor chain duration, and the total task
+        duration (task start to task end).
+        """
+        task_started = time.monotonic()
         try:
             dest_error = await _refresh_with_ancestors(
                 refresh_rclone,  # type: ignore[arg-type]
@@ -2022,9 +2508,12 @@ async def _apply_prepared_organization_inner(
                 progress_callback=progress_callback,
                 progress_stage="refreshing_destination",
                 semaphore=rclone_semaphore,
+                metrics=metrics,
             )
         except Exception as exc:  # defensive: refresh must never mask the resume outcome
             dest_error = exc
+        dest_seconds = time.monotonic() - task_started
+        source_started = time.monotonic()
         try:
             source_error = await _refresh_with_ancestors(
                 refresh_rclone,  # type: ignore[arg-type]
@@ -2036,10 +2525,13 @@ async def _apply_prepared_organization_inner(
                 progress_callback=progress_callback,
                 progress_stage="refreshing_destination",
                 semaphore=rclone_semaphore,
+                metrics=metrics,
             )
         except Exception as exc:
             source_error = exc
-        return dest_error, source_error
+        source_seconds = time.monotonic() - source_started
+        total_seconds = time.monotonic() - task_started
+        return dest_error, source_error, dest_seconds, source_seconds, total_seconds
 
     resume_started = time.monotonic()
     if moved:
@@ -2055,8 +2547,26 @@ async def _apply_prepared_organization_inner(
             destination_label=destination_label or None,
             active_stages=["resuming", "refreshing_destination"],
         )
-        refresh_started = time.monotonic()
         refresh_task = asyncio.create_task(_post_move_refresh())
+        _parallel_state = {"resume_confirmed": False}
+
+        def _on_refresh_done(done_task: asyncio.Task) -> None:
+            if done_task.cancelled() or _parallel_state["resume_confirmed"]:
+                return
+            if progress_callback is None:
+                return
+            try:
+                outcome = progress_callback(
+                    torrent_hash,
+                    "refreshing_destination",
+                    active_stages=["resuming"],
+                )
+                if inspect.isawaitable(outcome):
+                    outcome.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        refresh_task.add_done_callback(_on_refresh_done)
         try:
             forced, resume_reason = await _resume_and_confirm_forced(
                 qbit,
@@ -2075,13 +2585,31 @@ async def _apply_prepared_organization_inner(
                 seeded_base = context.get("started_mono")
                 _seed_ref = float(seeded_base) if isinstance(seeded_base, (int, float)) else resume_started
                 base_result["timeToSeedSeconds"] = round(time.monotonic() - _seed_ref, 3)
+                base_result["detectionToSeedSeconds"] = round(
+                    time.monotonic() - _detection_ref(resume_started), 3
+                )
+                _finish_paused(True)
+                _parallel_state["resume_confirmed"] = True
                 if on_resume_confirmed is not None:
                     with contextlib.suppress(Exception):
                         on_resume_confirmed()
-            dest_error, source_error = await refresh_task
-            base_result["refreshDurationSeconds"] = round(
-                time.monotonic() - refresh_started, 3
-            )
+                if not refresh_task.done():
+                    await _emit_progress(
+                        progress_callback,
+                        torrent_hash,
+                        "refreshing_destination",
+                        active_stages=["refreshing_destination"],
+                    )
+            (
+                dest_error,
+                source_error,
+                dest_refresh_seconds,
+                source_refresh_seconds,
+                total_refresh_seconds,
+            ) = await refresh_task
+            base_result["refreshDurationSeconds"] = round(total_refresh_seconds, 3)
+            base_result["destinationRefreshSeconds"] = round(dest_refresh_seconds, 3)
+            base_result["sourceCleanupRefreshSeconds"] = round(source_refresh_seconds, 3)
         except asyncio.CancelledError:
             refresh_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2121,10 +2649,15 @@ async def _apply_prepared_organization_inner(
             time.monotonic() - resume_started, 3
         )
         base_result["refreshDurationSeconds"] = 0.0
+        base_result["destinationRefreshSeconds"] = 0.0
+        base_result["sourceCleanupRefreshSeconds"] = 0.0
         if forced:
             seeded_base = context.get("started_mono")
             _seed_ref = float(seeded_base) if isinstance(seeded_base, (int, float)) else resume_started
             base_result["timeToSeedSeconds"] = round(time.monotonic() - _seed_ref, 3)
+            base_result["detectionToSeedSeconds"] = round(
+                time.monotonic() - _detection_ref(resume_started), 3
+            )
             if on_resume_confirmed is not None:
                 with contextlib.suppress(Exception):
                     on_resume_confirmed()
@@ -2138,6 +2671,7 @@ async def _apply_prepared_organization_inner(
         forced,
     )
     if not forced:
+        _finish_paused(False)
         if "pause_unconfirmed" in resume_reason:
             reason = (
                 "Torrent rangé mais partage forcé non confirmé et remise en pause "
@@ -2155,6 +2689,7 @@ async def _apply_prepared_organization_inner(
             **base_result,
         )
 
+    _finish_paused(bool(forced))
     return _result(
         "already_organized" if not moved else "organized",
         "Torrent déjà rangé — partage forcé activé."
@@ -2198,7 +2733,7 @@ async def _apply_prepared_organization(
     path) and nothing is acquired or released here.
     """
     if organize_lock is None:
-        return await _apply_prepared_organization_inner(
+        compat_result = await _apply_prepared_organization_inner(
             context,
             qbit,
             torrent_hash,
@@ -2217,18 +2752,29 @@ async def _apply_prepared_organization(
             inventory_semaphore=inventory_semaphore,
             rclone_semaphore=rclone_semaphore,
         )
+        if isinstance(compat_result, dict):
+            compat_result.setdefault("lockWaitSeconds", 0.0)
+            compat_result.setdefault("lockHeldSeconds", 0.0)
+            # preparationSeconds is setdefault-ed in the inner phase at
+            # entry from the context started_mono (compat path).
+        return compat_result
+    lock_emit_started = time.monotonic()
     await _emit_progress(progress_callback, torrent_hash, "waiting_lock")
     await organize_lock.acquire()
+    lock_acquired_at = time.monotonic()
     released = False
+    released_at: float | None = None
 
     def _release() -> None:
-        nonlocal released
+        nonlocal released, released_at
         if not released:
             released = True
+            released_at = time.monotonic()
             organize_lock.release()
 
+    locked_result: dict[str, Any] | None = None
     try:
-        return await _apply_prepared_organization_inner(
+        locked_result = await _apply_prepared_organization_inner(
             context,
             qbit,
             torrent_hash,
@@ -2250,6 +2796,22 @@ async def _apply_prepared_organization(
         )
     finally:
         _release()
+    if isinstance(locked_result, dict):
+        locked_result["lockWaitSeconds"] = round(lock_acquired_at - lock_emit_started, 3)
+        locked_result["lockHeldSeconds"] = round(
+            (released_at if released_at is not None else time.monotonic()) - lock_acquired_at,
+            3,
+        )
+        if "lockedRevalidationSeconds" not in locked_result:
+            # Early locked exits (before the pre-mutation stamp): the whole
+            # locked inner run up to this return was revalidation work.
+            locked_result["lockedRevalidationSeconds"] = locked_result["lockHeldSeconds"]
+        _started_ctx = context.get("started_mono")
+        if isinstance(_started_ctx, (int, float)) and not isinstance(_started_ctx, bool):
+            locked_result["preparationSeconds"] = round(
+                lock_emit_started - float(_started_ctx), 3
+            )
+    return locked_result  # type: ignore[return-value]
 
 
 async def _organize_locked(
@@ -2272,6 +2834,7 @@ async def _organize_locked(
     adaptive_poll_enabled: bool = True,
     inventory_semaphore: asyncio.Semaphore | None = None,
     rclone_semaphore: asyncio.Semaphore | None = None,
+    detection_mono: float | None = None,
 ) -> dict[str, Any]:
     """Backward-compatible entry: prepare (pre-lock) then apply (locked).
 
@@ -2296,6 +2859,7 @@ async def _organize_locked(
         adaptive_poll_enabled=adaptive_poll_enabled,
         inventory_semaphore=inventory_semaphore,
         rclone_semaphore=rclone_semaphore,
+        detection_mono=detection_mono,
     )
     if terminal is not None:
         return terminal
@@ -2341,6 +2905,7 @@ async def organize_completed_torrent(
     adaptive_poll_enabled: bool = True,
     inventory_semaphore: asyncio.Semaphore | None = None,
     rclone_semaphore: asyncio.Semaphore | None = None,
+    detection_mono: float | None = None,
 ) -> dict[str, Any]:
     """Organize one just-completed torrent, then force its sharing.
 
@@ -2353,59 +2918,130 @@ async def organize_completed_torrent(
     """
     normalized_hash = str(torrent_hash or "").lower()
     started_mono = time.monotonic()
+    # Preparation runs outside the organize lock: publish "preparing" (not
+    # "waiting_lock") here. waiting_lock is emitted only by the apply
+    # wrapper when actually acquiring the lock.
     await _emit_progress(
         progress_callback,
         normalized_hash,
-        "waiting_lock",
+        "preparing",
         name=str((snapshot_torrent or {}).get("name") or "") or None,
     )
+    result: dict[str, Any] | None = None
+    context_ref: dict[str, Any] | None = None
     try:
-        terminal, context = await _prepare_organization(
-            qbit,
-            normalized_hash,
-            snapshot_torrent=snapshot_torrent,
-            qbit_root=qbit_root,
-            mount_root=mount_root,
-            inventory_cache=inventory_cache,
-            metadata_resolver=metadata_resolver,
-            refresh_rclone=refresh_rclone,
-            verify_timeout_seconds=max(0.0, verify_timeout_seconds),
-            verify_poll_seconds=max(0.01, verify_poll_seconds),
-            inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
-            progress_callback=progress_callback,
-            targeted_inventory_enabled=targeted_inventory_enabled,
-            adaptive_poll_enabled=adaptive_poll_enabled,
-            inventory_semaphore=inventory_semaphore,
-            rclone_semaphore=rclone_semaphore,
-            started_mono=started_mono,
-        )
-        if terminal is not None:
-            result = terminal
-        else:
-            assert context is not None
-            # The apply wrapper acquires the lock itself and releases it as
-            # soon as the move + forced sharing are confirmed, without
-            # waiting for the parallel rclone refresh tail.
-            result = await _apply_prepared_organization(
-                context,
-                qbit,
-                normalized_hash,
-                snapshot_torrent=snapshot_torrent,
-                qbit_root=qbit_root,
-                mount_root=mount_root,
-                inventory_cache=inventory_cache,
-                metadata_resolver=metadata_resolver,
-                recheck=recheck,
-                refresh_rclone=refresh_rclone,
-                verify_timeout_seconds=max(0.0, verify_timeout_seconds),
-                verify_poll_seconds=max(0.01, verify_poll_seconds),
-                resume_timeout_seconds=max(0.0, resume_timeout_seconds),
-                progress_callback=progress_callback,
-                adaptive_poll_enabled=adaptive_poll_enabled,
-                inventory_semaphore=inventory_semaphore,
-                rclone_semaphore=rclone_semaphore,
-                organize_lock=organize_lock,
-            )
+        with request_stats_scope() as stats:
+            try:
+                terminal, context = await _prepare_organization(
+                    qbit,
+                    normalized_hash,
+                    snapshot_torrent=snapshot_torrent,
+                    qbit_root=qbit_root,
+                    mount_root=mount_root,
+                    inventory_cache=inventory_cache,
+                    metadata_resolver=metadata_resolver,
+                    refresh_rclone=refresh_rclone,
+                    verify_timeout_seconds=max(0.0, verify_timeout_seconds),
+                    verify_poll_seconds=max(0.01, verify_poll_seconds),
+                    inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
+                    progress_callback=progress_callback,
+                    targeted_inventory_enabled=targeted_inventory_enabled,
+                    adaptive_poll_enabled=adaptive_poll_enabled,
+                    inventory_semaphore=inventory_semaphore,
+                    rclone_semaphore=rclone_semaphore,
+                    started_mono=started_mono,
+                    detection_mono=detection_mono,
+                )
+                context_ref = context
+                if terminal is not None:
+                    result = terminal
+                else:
+                    assert context is not None
+                    # The apply wrapper acquires the lock itself and releases it as
+                    # soon as the move + forced sharing are confirmed, without
+                    # waiting for the parallel rclone refresh tail.
+                    result = await _apply_prepared_organization(
+                        context,
+                        qbit,
+                        normalized_hash,
+                        snapshot_torrent=snapshot_torrent,
+                        qbit_root=qbit_root,
+                        mount_root=mount_root,
+                        inventory_cache=inventory_cache,
+                        metadata_resolver=metadata_resolver,
+                        recheck=recheck,
+                        refresh_rclone=refresh_rclone,
+                        verify_timeout_seconds=max(0.0, verify_timeout_seconds),
+                        verify_poll_seconds=max(0.01, verify_poll_seconds),
+                        resume_timeout_seconds=max(0.0, resume_timeout_seconds),
+                        progress_callback=progress_callback,
+                        adaptive_poll_enabled=adaptive_poll_enabled,
+                        inventory_semaphore=inventory_semaphore,
+                        rclone_semaphore=rclone_semaphore,
+                        organize_lock=organize_lock,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # isolate: one torrent must never break the batch
+                logger.exception("auto-organize[%s] crashed", normalized_hash[:8])
+                detail = (
+                    exc.public_message
+                    if isinstance(exc, QbitError)
+                    else _sanitize_reason(str(exc))
+                )
+                result = _result(
+                    "failed",
+                    detail,
+                    torrent_hash=normalized_hash,
+                    name=str((snapshot_torrent or {}).get("name") or "Torrent"),
+                    code="unexpected_error",
+                )
+            # Snapshot request counts and timing aggregates before the
+            # terminal progress emit below. Measurement only: failures
+            # here must never break organization.
+            if isinstance(result, dict):
+                snapshot: dict[str, Any] = {}
+                with contextlib.suppress(Exception):
+                    snapshot = stats.snapshot()
+                    result["qbitRequestCounts"] = snapshot.get("qbit") or {}
+                    result["rcloneRequestCounts"] = snapshot.get("rclone") or {}
+                    result["rcloneCoalescedCalls"] = (
+                        snapshot.get("rcloneCoalescedCalls") or 0
+                    )
+                    result["rcloneFollowerWaitSeconds"] = (
+                        snapshot.get("rcloneFollowerWaitSeconds") or 0.0
+                    )
+                _ctx_metrics = (
+                    context_ref.get("timingMetrics")
+                    if isinstance(context_ref, dict)
+                    else None
+                )
+                if isinstance(_ctx_metrics, dict):
+                    with contextlib.suppress(Exception):
+                        _attach_timing_aggregates(
+                            result, _ctx_metrics, physical_snapshot=snapshot
+                        )
+                _physical = result.get("rclonePhysicalCalls")
+                if not isinstance(_physical, (int, float)) or isinstance(_physical, bool):
+                    _physical = sum(
+                        int(_v.get("calls") or 0)
+                        for _v in (snapshot.get("rclone") or {}).values()
+                        if isinstance(_v, dict)
+                    )
+                result["rcloneLogicalCalls"] = int(_physical or 0) + int(
+                    result.get("rcloneCoalescedCalls") or 0
+                )
+                for _field in (
+                    "pausedDurationSeconds",
+                    "pauseRequestSeconds",
+                    "pauseConfirmationWaitSeconds",
+                    "lockWaitSeconds",
+                    "lockHeldSeconds",
+                    "lockedRevalidationSeconds",
+                    "preparationSeconds",
+                ):
+                    result.setdefault(_field, 0.0)
+                result.setdefault("pausedDurationComplete", True)
     except asyncio.CancelledError:
         # Best effort: never leave a stuck "active" indicator behind. The
         # callback is synchronous in production; an awaitable outcome is
@@ -2423,37 +3059,65 @@ async def organize_completed_torrent(
             except Exception:
                 pass
         raise
-    except Exception as exc:  # isolate: one torrent must never break the batch
-        logger.exception("auto-organize[%s] crashed", normalized_hash[:8])
-        detail = (
-            exc.public_message
-            if isinstance(exc, QbitError)
-            else _sanitize_reason(str(exc))
-        )
-        await _emit_progress(
-            progress_callback,
-            normalized_hash,
-            "failed",
-            reason=detail,
-            code="unexpected_error",
-        )
-        return _result(
-            "failed",
-            detail,
-            torrent_hash=normalized_hash,
-            name=str((snapshot_torrent or {}).get("name") or "Torrent"),
-            code="unexpected_error",
-        )
+    assert result is not None
     result["totalDurationSeconds"] = round(time.monotonic() - started_mono, 3)
+    result["organizationDurationSeconds"] = result["totalDurationSeconds"]
+    if "detectionToSeedSeconds" not in result and isinstance(
+        result.get("timeToSeedSeconds"), (int, float)
+    ):
+        # Fallback semantics: when no detection timestamp was available
+        # (no processing record / no detection_mono), detection-to-seed
+        # is approximated by wrapper-start-to-seed (timeToSeedSeconds).
+        result["detectionToSeedSeconds"] = result["timeToSeedSeconds"]
+    # Compact INFO synthesis (one line per torrent): the principal
+    # durations/counts for immediate latency diagnosis. Per-call detail
+    # stays at DEBUG in _refresh_one_dir.
+    _rename_m = result.get("renameMetrics") if isinstance(result.get("renameMetrics"), dict) else {}
+    _qbit_calls = 0
+    for _entry in (result.get("qbitRequestCounts") or {}).values():
+        if isinstance(_entry, dict):
+            _qbit_calls += int(_entry.get("calls") or 0)
     logger.info(
-        "auto-organize[%s]: phase=completed status=%s duration_seconds=%.3f "
-        "time_to_seed_seconds=%s resume_seconds=%s refresh_seconds=%s",
+        "auto-organize[%s]: phase=completed status=%s "
+        "preparation_seconds=%s source_parent_seconds=%s source_child_seconds=%s "
+        "rclone_wait_seconds=%s "
+        "preparation_inventory_scan_seconds=%s preparation_metadata_seconds=%s "
+        "preparation_metadata_cache=%s preparation_plan_build_seconds=%s "
+        "revalidation_inventory_scan_seconds=%s revalidation_metadata_seconds=%s "
+        "revalidation_metadata_cache=%s revalidation_plan_build_seconds=%s "
+        "locked_revalidation_seconds=%s pause_seconds=%s "
+        "rename_files=%s rename_folders=%s rename_posts_seconds=%s "
+        "rename_wait_seconds=%s rename_polls=%s qbit_calls=%s rclone_calls=%s "
+        "resume_seconds=%s refresh_seconds=%s time_to_seed_seconds=%s "
+        "detection_to_seed_seconds=%s duration_seconds=%.3f",
         normalized_hash[:8],
         result.get("status") or "",
-        result["totalDurationSeconds"],
-        result.get("timeToSeedSeconds"),
+        result.get("preparationSeconds"),
+        result.get("sourceParentSeconds"),
+        result.get("sourceChildSeconds"),
+        result.get("rcloneSemaphoreWaitSeconds"),
+        result.get("preparationInventoryScanSeconds"),
+        result.get("preparationMetadataPrewarmSeconds"),
+        result.get("preparationMetadataCacheOutcome"),
+        result.get("preparationPlanBuildSeconds"),
+        result.get("revalidationInventoryScanSeconds"),
+        result.get("revalidationMetadataPrewarmSeconds"),
+        result.get("revalidationMetadataCacheOutcome"),
+        result.get("revalidationPlanBuildSeconds"),
+        result.get("lockedRevalidationSeconds"),
+        result.get("pausedDurationSeconds") if result.get("pausedDurationSeconds") is not None else "unknown",
+        _rename_m.get("fileOps"),
+        _rename_m.get("folderOps"),
+        _rename_m.get("postSeconds"),
+        _rename_m.get("waitSeconds"),
+        _rename_m.get("extraPolls"),
+        _qbit_calls,
+        result.get("rclonePhysicalCalls"),
         result.get("resumeDurationSeconds"),
         result.get("refreshDurationSeconds"),
+        result.get("timeToSeedSeconds"),
+        result.get("detectionToSeedSeconds"),
+        result["totalDurationSeconds"],
     )
     # Close the record with the outcome stage. A successful organization is
     # a sub-step of the wider media workflow: the manager reopens the record

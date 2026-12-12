@@ -4973,8 +4973,10 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("refreshing_source", record["stageDurations"])
         # Sequential stages keep their order; refreshing_destination and
         # resuming then run in parallel, so their relative order is free.
+        # Preparation is unlocked, so waiting_lock only appears when the
+        # locked phase actually waits to acquire the organize lock.
         expected_order = [
-            "waiting_lock",
+            "preparing",
             "refreshing_source",
             "inventory",
             "analyzing",
@@ -4985,6 +4987,11 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         ]
         positions = [record["stages"].index(stage) for stage in expected_order]
         self.assertEqual(positions, sorted(positions))
+        self.assertIn("waiting_lock", record["stages"])
+        self.assertGreater(
+            record["stages"].index("waiting_lock"),
+            record["stages"].index("analyzing"),
+        )
         self.assertIn("refreshing_destination", record["stages"])
         self.assertIn("resuming", record["stages"])
         self.assertGreater(

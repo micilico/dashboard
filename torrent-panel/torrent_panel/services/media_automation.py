@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -61,6 +62,7 @@ from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
 from .auto_organize import _REFRESH_ATTEMPTS, _mount_relative_dir, _refresh_with_ancestors, organize_completed_torrent
 from .processing_progress import ProcessingProgressRegistry
+from .request_stats import record_rclone_coalesced, record_rclone_request
 
 logger = logging.getLogger("torrent_panel.media_automation")
 
@@ -303,6 +305,23 @@ class MediaAutomationManager:
                     "reason": record.get("reason"),
                     "code": record.get("code"),
                 }
+                workflow_duration = record.get("durationSeconds")
+                entry["processing"]["workflowDurationSeconds"] = workflow_duration
+                organize_step = entry.get("organize")
+                if isinstance(organize_step, dict):
+                    organize_step["workflowDurationSeconds"] = workflow_duration
+                # Compact end-of-workflow synthesis (one INFO line/entry).
+                _org = organize_step if isinstance(organize_step, dict) else {}
+                logger.info(
+                    "media-workflow[%s]: phase=workflow-completed state=%s "
+                    "workflow_seconds=%s time_to_seed_seconds=%s "
+                    "detection_to_seed_seconds=%s",
+                    torrent_hash[:8],
+                    entry.get("state") or record.get("status"),
+                    workflow_duration,
+                    _org.get("timeToSeedSeconds"),
+                    _org.get("detectionToSeedSeconds"),
+                )
             if not record or record.get("status") != "active":
                 continue
             organize = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
@@ -732,6 +751,7 @@ class MediaAutomationManager:
                         ),
                         inventory_semaphore=self._inventory_semaphore,
                         rclone_semaphore=self._rclone_semaphore,
+                        detection_mono=self._processing.started_monotonic(torrent_hash),
                     )
                 except asyncio.CancelledError:
                     raise
@@ -758,9 +778,91 @@ class MediaAutomationManager:
                     "resumeDurationSeconds",
                     "refreshDurationSeconds",
                     "totalDurationSeconds",
+                    "detectionToSeedSeconds",
+                    "pausedDurationSeconds",
+                    "lockWaitSeconds",
+                    "lockHeldSeconds",
+                    "preparationSeconds",
+                    "lockedRevalidationSeconds",
+                    "organizationDurationSeconds",
+                    "workflowDurationSeconds",
+                    "sourceParentSeconds",
+                    "sourceChildSeconds",
+                    "destinationBeforeSeconds",
+                    "destinationAfterSeconds",
+                    "sourceCleanupSeconds",
+                    "destinationRefreshSeconds",
+                    "sourceCleanupRefreshSeconds",
+                    "destRefreshSeconds",
+                    "destinationRevalidationSeconds",
+                    "inventoryScanSeconds",
+                    "inventorySemaphoreWaitSeconds",
+                    "metadataPrewarmSeconds",
+                    "jellyfinMetadataSeconds",
+                    "tmdbMetadataSeconds",
+                    "metadataSemaphoreWaitSeconds",
+                    "planBuildSeconds",
+                    "auditSeconds",
+                    "rcloneCoalescedCalls",
+                    "rclonePhysicalCalls",
+                    "rclonePhysicalSeconds",
+                    "rcloneSemaphoreWaitSeconds",
+                    "rcloneRetrySleepSeconds",
+                    "rcloneFollowerWaitSeconds",
+                    "rcloneLogicalCalls",
+                    "scanSeconds",
+                    "prewarmSeconds",
+                    "pauseRequestSeconds",
+                    "pauseConfirmationWaitSeconds",
+                    "preparationInventoryScanSeconds",
+                    "preparationMetadataPrewarmSeconds",
+                    "preparationPlanBuildSeconds",
+                    "preparationInventorySemaphoreWaitSeconds",
+                    "preparationJellyfinMetadataSeconds",
+                    "preparationTmdbMetadataSeconds",
+                    "preparationMetadataSemaphoreWaitSeconds",
+                    "preparationDestinationRevalidationSeconds",
+                    "preparationRetryInventoryScanSeconds",
+                    "preparationRetryMetadataPrewarmSeconds",
+                    "preparationRetryPlanBuildSeconds",
+                    "preparationRetryInventorySemaphoreWaitSeconds",
+                    "preparationRetryJellyfinMetadataSeconds",
+                    "preparationRetryTmdbMetadataSeconds",
+                    "preparationRetryMetadataSemaphoreWaitSeconds",
+                    "revalidationInventoryScanSeconds",
+                    "revalidationMetadataPrewarmSeconds",
+                    "revalidationPlanBuildSeconds",
+                    "revalidationInventorySemaphoreWaitSeconds",
+                    "revalidationJellyfinMetadataSeconds",
+                    "revalidationTmdbMetadataSeconds",
+                    "revalidationMetadataSemaphoreWaitSeconds",
+                    "revalidationDestinationRevalidationSeconds",
                 ):
-                    if isinstance(result.get(timing_field), (int, float)):
-                        extra[timing_field] = result[timing_field]
+                    timing_value = result.get(timing_field)
+                    if (
+                        isinstance(timing_value, (int, float))
+                        and not isinstance(timing_value, bool)
+                        and math.isfinite(float(timing_value))
+                    ):
+                        extra[timing_field] = timing_value
+                if isinstance(result.get("metadataCacheOutcome"), str):
+                    extra["metadataCacheOutcome"] = result["metadataCacheOutcome"]
+                for outcome_field in (
+                    "preparationMetadataCacheOutcome",
+                    "preparationRetryMetadataCacheOutcome",
+                    "revalidationMetadataCacheOutcome",
+                ):
+                    if isinstance(result.get(outcome_field), str):
+                        extra[outcome_field] = result[outcome_field]
+                if isinstance(result.get("pausedDurationComplete"), bool):
+                    extra["pausedDurationComplete"] = result["pausedDurationComplete"]
+                for dict_field in (
+                    "renameMetrics",
+                    "qbitRequestCounts",
+                    "rcloneRequestCounts",
+                ):
+                    if isinstance(result.get(dict_field), dict):
+                        extra[dict_field] = dict(result[dict_field])
                 message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
                 self._mark_step(entry, "organize", step_status, message, **extra)
                 if status == "skipped":
@@ -1199,20 +1301,43 @@ class MediaAutomationManager:
             self._rclone_inflight.pop(key, None)
             inflight = None
         if inflight is not None:
+            follower_started = time.monotonic()
             try:
                 await asyncio.shield(inflight)
-            finally:
+            except asyncio.CancelledError:
                 if inflight.done() and self._rclone_inflight.get(key) is inflight:
                     self._rclone_inflight.pop(key, None)
+                raise
+            except Exception:
+                # A follower of a failed leader still consumed a coalesced
+                # logical call: count it (and its wait) before propagating.
+                record_rclone_coalesced(time.monotonic() - follower_started)
+                if inflight.done() and self._rclone_inflight.get(key) is inflight:
+                    self._rclone_inflight.pop(key, None)
+                raise
+            record_rclone_coalesced(time.monotonic() - follower_started)
+            if inflight.done() and self._rclone_inflight.get(key) is inflight:
+                self._rclone_inflight.pop(key, None)
             return
-        task: asyncio.Task[None] = asyncio.ensure_future(
-            self._refresh_rclone_inner(
-                dirs=dirs,
-                recursive=recursive,
-                async_run=async_run,
-                timeout_seconds=timeout_seconds,
+
+        async def _leader_refresh() -> None:
+            endpoint = (
+                "rc"
+                if self._config.rclone_refresh_mode in {"auto", "rc"}
+                else "systemd"
             )
-        )
+            leader_started = time.monotonic()
+            try:
+                await self._refresh_rclone_inner(
+                    dirs=dirs,
+                    recursive=recursive,
+                    async_run=async_run,
+                    timeout_seconds=timeout_seconds,
+                )
+            finally:
+                record_rclone_request(endpoint, time.monotonic() - leader_started)
+
+        task: asyncio.Task[None] = asyncio.ensure_future(_leader_refresh())
         self._rclone_inflight[key] = task
         try:
             await asyncio.shield(task)

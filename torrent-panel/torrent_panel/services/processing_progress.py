@@ -21,6 +21,7 @@ logger = logging.getLogger("torrent_panel.processing_progress")
 
 STAGE_LABELS: dict[str, str] = {
     "queued": "En attente de traitement",
+    "preparing": "Préparation du traitement",
     "waiting_lock": "En attente du rangement précédent",
     "refreshing_source": "Actualisation du stockage",
     "inventory": "Recherche des fichiers",
@@ -45,6 +46,7 @@ STAGE_LABELS: dict[str, str] = {
 # inside the organizer before the forced resume.
 PROCESSING_STAGES: tuple[str, ...] = (
     "queued",
+    "preparing",
     "waiting_lock",
     "refreshing_source",
     "inventory",
@@ -133,12 +135,78 @@ class ProcessingProgressRegistry:
                 "stageDurations": {},
                 "_startedMono": now_mono,
                 "_stageStartedMono": now_mono,
+                "_activeStageStartedMono": {},
             }
             self._records[torrent_hash] = record
 
         previous_stage = str(record.get("stage") or "")
         is_terminal = stage in TERMINAL_STAGES
         was_terminal = previous_stage in TERMINAL_STAGES
+
+        # Parallel-safe active-stage segments (display durations only;
+        # operation durations are measured separately by callers). The
+        # desired active set preserves parallelism when a branch emits its
+        # own primary stage without an explicit active_stages list.
+        previous_active = [str(item) for item in (record.get("activeStages") or [])]
+        active_started: dict[str, float] = record.setdefault("_activeStageStartedMono", {})
+        if not isinstance(active_started, dict):
+            active_started = {}
+            record["_activeStageStartedMono"] = active_started
+        for active_stage in previous_active:
+            if active_stage not in active_started:
+                try:
+                    seeded = float(record.get("_stageStartedMono") or now_mono)
+                except (TypeError, ValueError):
+                    seeded = now_mono
+                active_started[active_stage] = seeded
+
+        if is_terminal:
+            desired_active: list[str] = []
+        elif active_stages is not None:
+            candidates = (
+                [active_stages] if isinstance(active_stages, str) else active_stages
+            )
+            sanitized: list[str] = []
+            for candidate in candidates:
+                value = str(candidate or "").strip()
+                if (
+                    value
+                    and value in STAGE_LABELS
+                    and value not in TERMINAL_STAGES
+                    and value not in sanitized
+                ):
+                    sanitized.append(value)
+                if len(sanitized) >= 4:
+                    break
+            desired_active = sanitized
+        elif previous_active and stage in previous_active:
+            desired_active = list(previous_active)
+        else:
+            desired_active = [stage]
+
+        # Close segments for stages leaving the active set (accumulating
+        # into stageDurations exactly like the previous primary-only logic)
+        # and open segments for newly active stages. Stages that stay
+        # active keep their original segment start, so a same-stage
+        # republish or a parallel branch publish never resets them;
+        # terminal closes all.
+        durations = record.setdefault("stageDurations", {})
+        desired_set = set(desired_active)
+        for leaving_stage in list(active_started):
+            if leaving_stage not in desired_set:
+                try:
+                    started_mono = float(active_started.pop(leaving_stage))
+                except (TypeError, ValueError):
+                    started_mono = now_mono
+                if leaving_stage in PROCESSING_STAGES:
+                    durations[leaving_stage] = round(
+                        float(durations.get(leaving_stage, 0.0) or 0.0)
+                        + max(0.0, now_mono - started_mono),
+                        3,
+                    )
+        for joining_stage in desired_active:
+            if joining_stage not in active_started:
+                active_started[joining_stage] = now_mono
 
         if stage != previous_stage:
             # Attempt counters belong to the stage that produced them: a new
@@ -147,15 +215,11 @@ class ProcessingProgressRegistry:
                 record["attempt"] = None
             if max_attempts is None:
                 record["maxAttempts"] = None
-            if previous_stage in PROCESSING_STAGES:
-                elapsed = now_mono - float(record.get("_stageStartedMono") or now_mono)
-                durations = record.setdefault("stageDurations", {})
-                durations[previous_stage] = round(
-                    float(durations.get(previous_stage, 0.0) or 0.0)
-                    + max(0.0, elapsed),
-                    3,
-                )
-            record["_stageStartedMono"] = now_mono
+            # Keep _stageStartedMono updated to the primary stage's segment
+            # start for compat (now for a terminal or non-active primary).
+            record["_stageStartedMono"] = (
+                float(active_started[stage]) if stage in active_started else now_mono
+            )
             record["stageStartedAt"] = _now_iso()
             if not is_terminal and stage not in record["stages"]:
                 record["stages"].append(stage)
@@ -165,6 +229,8 @@ class ProcessingProgressRegistry:
                 previous_stage or "-",
                 stage,
             )
+        elif stage in active_started:
+            record["_stageStartedMono"] = float(active_started[stage])
 
         if was_terminal and not is_terminal:
             # A later workflow step (destination refresh, Jellyfin, manual
@@ -184,27 +250,7 @@ class ProcessingProgressRegistry:
         record["stage"] = stage
         record["stageLabel"] = STAGE_LABELS[stage]
         record["status"] = stage if is_terminal else "active"
-        if is_terminal:
-            record["activeStages"] = []
-        elif active_stages is not None:
-            candidates = (
-                [active_stages] if isinstance(active_stages, str) else active_stages
-            )
-            sanitized: list[str] = []
-            for candidate in candidates:
-                value = str(candidate or "").strip()
-                if (
-                    value
-                    and value in STAGE_LABELS
-                    and value not in TERMINAL_STAGES
-                    and value not in sanitized
-                ):
-                    sanitized.append(value)
-                if len(sanitized) >= 4:
-                    break
-            record["activeStages"] = sanitized
-        else:
-            record["activeStages"] = [stage]
+        record["activeStages"] = list(desired_active)
         record["updatedAt"] = _now_iso()
         if is_terminal:
             if not record.get("finishedAt") or not was_terminal:
@@ -272,6 +318,20 @@ class ProcessingProgressRegistry:
                 )
                 interrupted += 1
         return interrupted
+
+    def started_monotonic(self, torrent_hash: str) -> float | None:
+        """Return the record's monotonic start (for callers measuring
+        detection-to-seed time); not exposed in the public payload."""
+        record = self._records.get(str(torrent_hash or "").strip().lower())
+        if record is None:
+            return None
+        value = record.get("_startedMono")
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
 
     def get(self, torrent_hash: str) -> dict[str, Any] | None:
         record = self._records.get(str(torrent_hash or "").strip().lower())

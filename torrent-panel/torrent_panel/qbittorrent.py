@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -10,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import QBIT_TORRENTS_CACHE_TTL_SECONDS
+from .services.request_stats import record_qbit_request
 
 logger = logging.getLogger("torrent_panel.qbittorrent")
 
@@ -317,49 +319,60 @@ class QBittorrentClient:
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         retry_auth: bool = True,
+        _top_level: bool = True,
     ) -> httpx.Response:
-        if not self._authenticated:
-            await self._login()
-
+        # Only the top-level call records, so the auth-retry recursion below
+        # counts as one logical request. The finally records success and
+        # failure alike; ``path`` is an endpoint template, never params.
+        started_at = time.monotonic()
         try:
-            response = await self._client.request(method, path, params=params, data=data)
-        except httpx.TimeoutException as exc:
-            logger.warning("qBittorrent request timed out on %s %s", method, path)
-            raise QbitError(
-                504,
-                "qBittorrent ne répond pas assez vite.",
-                code="qbit_timeout",
-                recovery="Réessayer",
-            ) from exc
-        except httpx.RequestError as exc:
-            raise self._request_error(exc) from exc
+            if not self._authenticated:
+                await self._login()
 
-        if response.status_code in {401, 403} and retry_auth:
-            self._authenticated = False
-            await self._login()
-            return await self._request(method, path, params=params, data=data, retry_auth=False)
+            try:
+                response = await self._client.request(method, path, params=params, data=data)
+            except httpx.TimeoutException as exc:
+                logger.warning("qBittorrent request timed out on %s %s", method, path)
+                raise QbitError(
+                    504,
+                    "qBittorrent ne répond pas assez vite.",
+                    code="qbit_timeout",
+                    recovery="Réessayer",
+                ) from exc
+            except httpx.RequestError as exc:
+                raise self._request_error(exc) from exc
 
-        if response.status_code == 404:
-            logger.warning("qBittorrent 404 on %s %s", method, path)
-            raise QbitError(
-                404,
-                "Torrent inconnu ou action qBittorrent indisponible.",
-                code="qbit_action_unavailable",
-                recovery="Réessayer",
-            )
+            if response.status_code in {401, 403} and retry_auth:
+                self._authenticated = False
+                await self._login()
+                return await self._request(
+                    method, path, params=params, data=data, retry_auth=False, _top_level=False
+                )
 
-        if response.status_code >= 400:
-            logger.warning("qBittorrent returned %s on %s %s", response.status_code, method, path)
-            raise QbitError(
-                502,
-                "qBittorrent a refusé l'action demandée.",
-                code="qbit_action_refused",
-                recovery="Réessayer",
-            )
+            if response.status_code == 404:
+                logger.warning("qBittorrent 404 on %s %s", method, path)
+                raise QbitError(
+                    404,
+                    "Torrent inconnu ou action qBittorrent indisponible.",
+                    code="qbit_action_unavailable",
+                    recovery="Réessayer",
+                )
 
-        if method.upper() != "GET":
-            self.invalidate_torrents()
-        return response
+            if response.status_code >= 400:
+                logger.warning("qBittorrent returned %s on %s %s", response.status_code, method, path)
+                raise QbitError(
+                    502,
+                    "qBittorrent a refusé l'action demandée.",
+                    code="qbit_action_refused",
+                    recovery="Réessayer",
+                )
+
+            if method.upper() != "GET":
+                self.invalidate_torrents()
+            return response
+        finally:
+            if _top_level:
+                record_qbit_request(path, time.monotonic() - started_at)
 
     async def _fetch_torrents_incremental(self) -> _TorrentSnapshot:
         """Read the torrents delta that follows the snapshot currently cached."""
