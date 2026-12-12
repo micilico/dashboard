@@ -4064,6 +4064,82 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(qbit.force_calls, 0)
         self.assertEqual(torrent["state"], "forcedUP")
 
+    async def test_preplan_refresh_retries_a_transient_failure(self):
+        mount, qbit, torrent, _refresh_calls, _fake_refresh = self.build()
+        attempts = []
+
+        async def flaky_refresh(**kwargs):
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                raise Exception("Endpoint RC rclone inaccessible — montage non modifié.")
+
+        result = await self.run_wrapper(qbit, torrent, flaky_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "organized")
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertTrue(all(call.get("timeout_seconds", 0) >= 20 for call in attempts))
+
+    async def test_source_refresh_targets_the_content_folder_for_multi_file(self):
+        # Real qBittorrent content_path for a multi-file torrent points at
+        # the torrent root folder itself; the manifest confirms it.
+        mount, qbit, torrent, refresh_calls, fake_refresh = self.build(
+            torrent_overrides={
+                "name": "Dune.2021.1080p.MULTi",
+                "contentPath": f"{self.QBIT_ROOT}/Dune.2021.1080p.MULTi",
+                "size": 15,
+            },
+            mount_files={
+                "Dune.2021.1080p.MULTi/Dune.2021.1080p.MULTi.mkv": b"0123456789",
+                "Dune.2021.1080p.MULTi/Dune.2021.1080p.srt": b"12345",
+            },
+        )
+        qbit.files_payload = {VALID_HASH: [
+            {"name": "Dune.2021.1080p.MULTi/Dune.2021.1080p.MULTi.mkv", "size": 10},
+            {"name": "Dune.2021.1080p.MULTi/Dune.2021.1080p.srt", "size": 5},
+        ]}
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "organized")
+        self.assertEqual(refresh_calls[0]["dirs"], ["qbittorrent/Dune.2021.1080p.MULTi"])
+        self.assertTrue(refresh_calls[0]["recursive"])
+        self.assertEqual(result["sourceDirs"], ["qbittorrent/Dune.2021.1080p.MULTi"])
+
+    async def test_source_refresh_single_file_at_root_is_non_recursive(self):
+        # content_path points at the file itself: refresh its parent (the
+        # save root) without recursing into the whole library.
+        mount, qbit, torrent, refresh_calls, fake_refresh = self.build(
+            torrent_overrides={
+                "contentPath": f"{self.QBIT_ROOT}/Dune.2021.1080p.MULTi.mkv"
+            }
+        )
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "organized")
+        self.assertEqual(refresh_calls[0]["dirs"], ["qbittorrent"])
+        self.assertFalse(refresh_calls[0]["recursive"])
+
+    async def test_preplan_refresh_logs_failure_kind_and_attempt_duration(self):
+        import httpx
+
+        mount, qbit, torrent, _refresh_calls, _fake_refresh = self.build()
+        request = httpx.Request("POST", "http://127.0.0.1:5572/vfs/refresh")
+        failures = [
+            httpx.ReadTimeout("timed out", request=request),
+            httpx.ConnectError("connection refused", request=request),
+        ]
+        attempts = []
+
+        async def flaky_refresh(**kwargs):
+            attempts.append(kwargs)
+            if failures:
+                raise failures.pop(0)
+
+        with self.assertLogs("torrent_panel.auto_organize", level="WARNING") as captured:
+            result = await self.run_wrapper(qbit, torrent, flaky_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "organized")
+        self.assertEqual(len(attempts), 3)
+        output = "\n".join(captured.output)
+        self.assertIn("kind=timeout", output)
+        self.assertIn("kind=connection_error", output)
+        self.assertIn("duration_seconds=", output)
+
     async def test_already_organized_recheck_failure_never_claims_a_pause(self):
         mount, qbit, torrent, _refresh_calls, fake_refresh = self.build(
             torrent_overrides={"savePath": f"{self.QBIT_ROOT}/Films"},

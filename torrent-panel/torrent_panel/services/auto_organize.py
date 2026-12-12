@@ -28,9 +28,13 @@ import re
 import time
 from typing import Any, Awaitable, Callable
 
+import httpx
+
+from ..config import RCLONE_RC_TIMEOUT_SECONDS
 from ..qbittorrent import QbitError
 from .organizer import (
     _CHECKING_STATES,
+    _common_root,
     _is_complete,
     _normalized_paths,
     _normalize_qbit_root,
@@ -49,7 +53,12 @@ _COMPLETE_PAUSED_STATES = {"pausedUP", "stoppedUP"}
 _ABNORMAL_STATES = {"missingFiles", "error"}
 _SETTLED_STATES = _COMPLETE_PAUSED_STATES | _ACTIVE_SEED_STATES
 
-_REFRESH_TIMEOUT_SECONDS = 10.0
+# The pre-plan source refresh must not be stricter than the media workflow's
+# own rclone step: a recursive refresh of the qbittorrent root routinely
+# takes longer than a few seconds on the FUSE mount, and a 10 s cap turned
+# slow-but-successful refreshes into spurious auto-organize skips.
+_REFRESH_TIMEOUT_SECONDS = max(20.0, float(RCLONE_RC_TIMEOUT_SECONDS))
+_REFRESH_ATTEMPTS = 3
 
 
 def _sanitize_reason(message: str) -> str:
@@ -153,6 +162,75 @@ def _mount_relative_dir(path_value: str, qbit_root: str, mount_root: str) -> str
             return path
         return posixpath.join(anchor, path)
     return anchor
+
+
+def _refresh_error_kind(exc: BaseException) -> str:
+    """Classify a failed rclone refresh: timeout, connection, http or other.
+
+    The media automation wraps httpx failures in its own exception type, so
+    walk the cause chain looking for the original httpx failure first.
+    """
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, httpx.TimeoutException):
+            return "timeout"
+        if isinstance(current, httpx.HTTPError):
+            return "connection_error"
+        current = current.__cause__
+    message = str(getattr(exc, "public_message", "") or exc).casefold()
+    name = type(exc).__name__.casefold()
+    if "timeout" in name or "timed out" in message or "timeout" in message:
+        return "timeout"
+    if "refusé" in message:
+        return "http_error"
+    if "inaccessible" in message:
+        return "connection_error"
+    return "error"
+
+
+async def _source_refresh_target(
+    qbit: Any,
+    torrent: dict[str, Any],
+    torrent_hash: str,
+    qbit_root: str,
+    mount_root: str,
+) -> tuple[str, bool]:
+    """Mount-relative (dir, recursive) to refresh before planning a torrent.
+
+    qBittorrent's ``content_path`` points straight at the torrent root
+    folder for multi-file torrents and at the file itself for single-file
+    ones, so it cannot be trusted blindly as a directory. The files
+    manifest decides instead:
+
+    - single file: refresh its parent directory, non-recursively (a file
+      directly at the save root therefore refreshes just that root);
+    - multi-file with a common root folder: refresh that folder,
+      recursively;
+    - multi-file without a common root: refresh the save path recursively;
+    - manifest unavailable/empty: fall back to the save path, recursively.
+    """
+    save_path = _save_path(torrent)
+    fallback = (_mount_relative_dir(save_path, qbit_root, mount_root), True)
+    if not callable(getattr(qbit, "files", None)):
+        return fallback
+    try:
+        payload = await qbit.files(torrent_hash)
+    except Exception:
+        return fallback
+    paths = sorted(_normalized_paths(payload))
+    if not paths:
+        return fallback
+    if len(paths) == 1:
+        parent = posixpath.dirname(paths[0])
+        target = f"{save_path}/{parent}" if parent and save_path else save_path
+        return _mount_relative_dir(target, qbit_root, mount_root), False
+    common_root = _common_root(paths)
+    if common_root and save_path:
+        target = f"{save_path}/{common_root}"
+        return _mount_relative_dir(target, qbit_root, mount_root), True
+    return fallback
 
 
 async def _wait_until_settled(
@@ -453,22 +531,65 @@ async def _organize_locked(
             "incomplete",
         )
 
-    source_dir = _mount_relative_dir(_save_path(fresh), qbit_root, mount_root)
-    try:
-        await refresh_rclone(
-            dirs=[source_dir],
-            recursive=True,
-            async_run=False,
-            timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
-        )
-    except Exception as exc:
+    source_dir, source_recursive = await _source_refresh_target(
+        qbit, fresh, torrent_hash, qbit_root, mount_root
+    )
+    # Slow or transiently failing rc refreshes are retried (the media
+    # workflow's own rclone step uses the same policy); only a persistent
+    # failure skips the automatic organization. Every attempt is logged
+    # with its duration and failure kind (timeout vs connection vs http)
+    # so a slow recursive refresh is distinguishable from a dead endpoint.
+    refresh_error: Exception | None = None
+    for attempt in range(1, _REFRESH_ATTEMPTS + 1):
+        attempt_started = time.monotonic()
+        try:
+            await refresh_rclone(
+                dirs=[source_dir],
+                recursive=source_recursive,
+                async_run=False,
+                timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
+            )
+            refresh_error = None
+            if attempt > 1:
+                logger.info(
+                    "auto-organize[%s]: source refresh succeeded on attempt %d "
+                    "kind=ok duration_seconds=%.3f dir=%s recursive=%s",
+                    torrent_hash[:8],
+                    attempt,
+                    time.monotonic() - attempt_started,
+                    source_dir,
+                    source_recursive,
+                )
+            break
+        except Exception as exc:
+            refresh_error = exc
+            logger.warning(
+                "auto-organize[%s]: source refresh attempt %d/%d failed "
+                "kind=%s duration_seconds=%.3f dir=%s recursive=%s error=%s",
+                torrent_hash[:8],
+                attempt,
+                _REFRESH_ATTEMPTS,
+                _refresh_error_kind(exc),
+                time.monotonic() - attempt_started,
+                source_dir,
+                source_recursive,
+                _sanitize_reason(
+                    exc.public_message if isinstance(exc, QbitError) else str(exc)
+                ),
+            )
+            if attempt < _REFRESH_ATTEMPTS:
+                await asyncio.sleep(0.5 * attempt)
+    if refresh_error is not None:
         detail = (
-            exc.public_message
-            if isinstance(exc, QbitError)
-            else _sanitize_reason(str(exc))
+            refresh_error.public_message
+            if isinstance(refresh_error, QbitError)
+            else _sanitize_reason(str(refresh_error))
         )
         logger.warning(
-            "auto-organize[%s]: source refresh failed: %s", torrent_hash[:8], detail
+            "auto-organize[%s]: source refresh failed after %d attempts: %s",
+            torrent_hash[:8],
+            _REFRESH_ATTEMPTS,
+            detail,
         )
         return skipped(
             "Actualisation rclone du dossier source impossible — rangement automatique ignoré.",
