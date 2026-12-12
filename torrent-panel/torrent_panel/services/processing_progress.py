@@ -1,0 +1,293 @@
+"""Live per-torrent processing progress for the media workflow.
+
+The media automation manager (and, through it, the automatic organizer)
+publishes the current stage of every torrent being processed: queued at
+download completion, then each organization / refresh / Jellyfin step, with
+retry attempts and a terminal stage guaranteed on every outcome. The
+frontend renders these records under the torrent name and in the details
+dialog; they are carried by the existing ``torrents`` SSE topic.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+logger = logging.getLogger("torrent_panel.processing_progress")
+
+STAGE_LABELS: dict[str, str] = {
+    "queued": "En attente de traitement",
+    "waiting_lock": "En attente du rangement précédent",
+    "refreshing_source": "Actualisation du stockage",
+    "inventory": "Recherche des fichiers",
+    "analyzing": "Identification du contenu",
+    "pausing": "Mise en pause",
+    "renaming": "Renommage des fichiers",
+    "moving": "Déplacement",
+    "verifying": "Vérification du déplacement",
+    "rechecking": "Revérification des fichiers",
+    "resuming": "Activation du partage forcé",
+    "refreshing_destination": "Actualisation de la bibliothèque",
+    "jellyfin": "Lancement du scan Jellyfin",
+    "completed": "Rangement terminé",
+    "skipped": "Rangement ignoré",
+    "partial_failure": "Intervention nécessaire",
+    "failed": "Échec du traitement",
+}
+
+# Chronological order of the non-terminal stages, as listed in the product
+# specification. The frontend timeline relies on the visited ``stages`` set,
+# not only on this order, because the post-move destination refresh happens
+# inside the organizer before the forced resume.
+PROCESSING_STAGES: tuple[str, ...] = (
+    "queued",
+    "waiting_lock",
+    "refreshing_source",
+    "inventory",
+    "analyzing",
+    "pausing",
+    "renaming",
+    "moving",
+    "verifying",
+    "rechecking",
+    "resuming",
+    "refreshing_destination",
+    "jellyfin",
+)
+
+TERMINAL_STAGES = frozenset({"completed", "skipped", "partial_failure", "failed"})
+WAITING_STAGES = frozenset({"queued", "waiting_lock"})
+
+_URL_RE = re.compile(r"https?://\S+")
+_LONG_HEX_RE = re.compile(r"[A-Fa-f0-9]{32,}")
+
+
+def _sanitize(text: str, limit: int = 240) -> str:
+    cleaned = _URL_RE.sub("[url masquée]", str(text or ""))
+    cleaned = _LONG_HEX_RE.sub("[identifiant masqué]", cleaned)
+    return cleaned.strip()[:limit]
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class ProcessingProgressRegistry:
+    """In-memory, hash-keyed registry of processing records.
+
+    Records are created on first publication, reopened when a new
+    non-terminal stage is published after a terminal one (the organizer is a
+    sub-step of the wider media workflow), and always end in a terminal
+    stage on success, skip or failure so no indicator can stay stuck.
+    """
+
+    def __init__(self, *, max_records: int = 50) -> None:
+        self._max_records = max(10, int(max_records))
+        self._records: dict[str, dict[str, Any]] = {}
+
+    def publish(
+        self,
+        torrent_hash: str,
+        stage: str,
+        *,
+        attempt: int | None = None,
+        max_attempts: int | None = None,
+        destination_label: str | None = None,
+        reason: str | None = None,
+        code: str | None = None,
+        name: str | None = None,
+        failed_stage: str | None = None,
+    ) -> dict[str, Any] | None:
+        torrent_hash = str(torrent_hash or "").strip().lower()
+        stage = str(stage or "").strip()
+        if not torrent_hash or stage not in STAGE_LABELS:
+            return None
+        now_mono = time.monotonic()
+        record = self._records.get(torrent_hash)
+        if record is None:
+            record = {
+                "hash": torrent_hash,
+                "name": "",
+                "stage": "",
+                "stageLabel": "",
+                "status": "active",
+                "startedAt": _now_iso(),
+                "updatedAt": _now_iso(),
+                "finishedAt": None,
+                "durationSeconds": None,
+                "attempt": None,
+                "maxAttempts": None,
+                "destinationLabel": "",
+                "reason": "",
+                "code": "",
+                "failedStage": None,
+                "stages": [],
+                "stageDurations": {},
+                "_startedMono": now_mono,
+                "_stageStartedMono": now_mono,
+            }
+            self._records[torrent_hash] = record
+
+        previous_stage = str(record.get("stage") or "")
+        is_terminal = stage in TERMINAL_STAGES
+        was_terminal = previous_stage in TERMINAL_STAGES
+
+        if stage != previous_stage:
+            # Attempt counters belong to the stage that produced them: a new
+            # stage must never inherit a stale "Essai 2/3" counter.
+            if attempt is None:
+                record["attempt"] = None
+            if max_attempts is None:
+                record["maxAttempts"] = None
+            if previous_stage in PROCESSING_STAGES:
+                elapsed = now_mono - float(record.get("_stageStartedMono") or now_mono)
+                durations = record.setdefault("stageDurations", {})
+                durations[previous_stage] = round(max(0.0, elapsed), 3)
+            record["_stageStartedMono"] = now_mono
+            if not is_terminal and stage not in record["stages"]:
+                record["stages"].append(stage)
+            logger.debug(
+                "processing[%s]: %s -> %s",
+                torrent_hash[:8],
+                previous_stage or "-",
+                stage,
+            )
+
+        if was_terminal and not is_terminal:
+            # A later workflow step (destination refresh, Jellyfin, manual
+            # retry) reopens a record the organizer already closed.
+            record["finishedAt"] = None
+            record["durationSeconds"] = None
+            record["failedStage"] = None
+            record["code"] = ""
+
+        if is_terminal and stage in {"failed", "partial_failure", "skipped"}:
+            record["failedStage"] = (
+                failed_stage
+                or (previous_stage if previous_stage in PROCESSING_STAGES else None)
+                or record.get("failedStage")
+            )
+
+        record["stage"] = stage
+        record["stageLabel"] = STAGE_LABELS[stage]
+        record["status"] = stage if is_terminal else "active"
+        record["updatedAt"] = _now_iso()
+        if is_terminal:
+            if not record.get("finishedAt") or not was_terminal:
+                record["finishedAt"] = record["updatedAt"]
+            total = now_mono - float(record.get("_startedMono") or now_mono)
+            record["durationSeconds"] = round(max(0.0, total), 3)
+            durations = record.setdefault("stageDurations", {})
+            if (
+                previous_stage in PROCESSING_STAGES
+                and durations.get(previous_stage) is None
+            ):
+                stage_elapsed = now_mono - float(
+                    record.get("_stageStartedMono") or now_mono
+                )
+                durations[previous_stage] = round(max(0.0, stage_elapsed), 3)
+        if attempt is not None:
+            try:
+                record["attempt"] = max(1, int(attempt))
+            except (TypeError, ValueError):
+                pass
+        if max_attempts is not None:
+            try:
+                record["maxAttempts"] = max(1, int(max_attempts))
+            except (TypeError, ValueError):
+                pass
+        if destination_label is not None:
+            label = _sanitize(str(destination_label).split("/")[0], limit=40)
+            if label:
+                record["destinationLabel"] = label
+        if reason is not None:
+            record["reason"] = _sanitize(str(reason))
+        if code is not None:
+            record["code"] = _sanitize(str(code), limit=120)
+        if name:
+            record["name"] = _sanitize(str(name), limit=160)
+
+        self._prune()
+        return self._public(record)
+
+    def fail(
+        self,
+        torrent_hash: str,
+        reason: str,
+        *,
+        code: str = "",
+        failed_stage: str | None = None,
+    ) -> dict[str, Any] | None:
+        return self.publish(
+            torrent_hash, "failed", reason=reason, code=code, failed_stage=failed_stage
+        )
+
+    def interrupt_active(
+        self, reason: str = "Traitement interrompu.", *, code: str = "interrupted"
+    ) -> int:
+        """Close every active record (service shutdown) so none stays stuck."""
+        interrupted = 0
+        for torrent_hash, record in list(self._records.items()):
+            if record.get("stage") in PROCESSING_STAGES:
+                self.publish(
+                    torrent_hash,
+                    "failed",
+                    reason=reason,
+                    code=code,
+                    failed_stage=str(record.get("stage") or ""),
+                )
+                interrupted += 1
+        return interrupted
+
+    def get(self, torrent_hash: str) -> dict[str, Any] | None:
+        record = self._records.get(str(torrent_hash or "").strip().lower())
+        return self._public(record) if record is not None else None
+
+    def snapshot(self) -> dict[str, Any]:
+        records = {
+            torrent_hash: self._public(record)
+            for torrent_hash, record in self._records.items()
+        }
+        active = 0
+        waiting = 0
+        for record in records.values():
+            if record["status"] != "active":
+                continue
+            if record["stage"] in WAITING_STAGES:
+                waiting += 1
+            else:
+                active += 1
+        return {
+            "records": records,
+            "activeCount": active,
+            "waitingCount": waiting,
+            "totalActive": active + waiting,
+        }
+
+    def _prune(self) -> None:
+        while len(self._records) > self._max_records:
+            oldest_terminal = None
+            for torrent_hash, record in self._records.items():
+                if record.get("stage") in TERMINAL_STAGES:
+                    oldest_terminal = torrent_hash
+                    break
+            if oldest_terminal is None:
+                return
+            del self._records[oldest_terminal]
+
+    @staticmethod
+    def _public(record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: (
+                list(value)
+                if isinstance(value, list)
+                else dict(value)
+                if isinstance(value, dict)
+                else value
+            )
+            for key, value in record.items()
+            if not key.startswith("_")
+        }

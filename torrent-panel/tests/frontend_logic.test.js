@@ -126,6 +126,14 @@ assert.match(overviewHtml, /id="organizeMediaButton"/);
 assert.match(overviewHtml, /id="organizeMediaDialog"/);
 assert.match(overviewHtml, /id="jobStatusBar"/);
 assert.match(overviewHtml, /id="jobStatusBarProgress"/);
+assert.match(overviewHtml, /id="processingIndicator"/);
+assert.match(overviewHtml, /id="processingIndicatorText"/);
+assert.match(source, /function processingFor/);
+assert.match(source, /function renderProcessingLine/);
+assert.match(source, /function renderProcessingIndicator/);
+assert.match(source, /function renderProcessingDetail/);
+assert.match(source, /Traitement automatique/);
+assert.match(source, /visibleProcessingRecord/);
 assert.match(source, /function renderJobStatusBar/);
 assert.match(source, /renderJobStatusBar\(job\)/);
 assert.match(source, /submitJob\("library-preview"/);
@@ -183,6 +191,10 @@ assert.ok(source.includes('className: "search-hit"'), "search highlight must be 
 assert.ok(source.includes("showUndoToast("), "pause must offer an undo action");
 const torrentsCss = fs.readFileSync("torrent-panel/torrent_panel/static/css/torrents.css", "utf8");
 assert.ok(torrentsCss.includes(".filters.is-stuck"), "sticky filter bar needs a stuck state");
+assert.ok(torrentsCss.includes(".processing-line.is-active"), "processing line active style required");
+assert.ok(torrentsCss.includes(".processing-line.is-success"), "processing line success style required");
+assert.ok(torrentsCss.includes(".processing-line.is-error"), "processing line error style required");
+assert.ok(torrentsCss.includes("@media (prefers-reduced-motion: reduce)"), "reduced motion required for processing animation");
 assert.ok(torrentsCss.includes(".torrents-panel.compact"), "compact density styles required");
 assert.ok(torrentsCss.includes(".toast-action"), "undo toast button styles required");
 assert.ok(torrentsCss.includes("mark.search-hit"), "search highlight styles required");
@@ -225,7 +237,7 @@ assert.match(overviewCss, /\.metric-card\.unavailable/);
 vm.runInNewContext(
   `${commonApiSource}
 ${source}
-globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, state, els };`,
+globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail };`,
   context,
 );
 
@@ -306,6 +318,164 @@ assert.equal(rowCells.get("download-speed").textContent, "1.5 Ko/s");
 assert.equal(rowCells.get("upload-speed").textContent, "2.0 Ko/s");
 assert.equal(progressTrack.attrs["aria-valuenow"], "50.0");
 assert.equal(progressBar.style.width, "50%");
+
+// ————— Traitement automatique en temps réel —————
+const processingStartedAt = new Date(Date.now() - 4000).toISOString();
+const movingRecord = {
+  hash: "a",
+  stage: "moving",
+  status: "active",
+  stageLabel: "Déplacement",
+  destinationLabel: "Series",
+  startedAt: processingStartedAt,
+  updatedAt: processingStartedAt,
+  attempt: 1,
+  maxAttempts: 3,
+  stages: ["queued", "waiting_lock", "refreshing_source", "inventory", "analyzing", "pausing", "renaming", "moving"],
+};
+api.applyProcessingPayload({
+  records: {
+    a: movingRecord,
+    b: { hash: "b", stage: "queued", status: "active", startedAt: processingStartedAt, stages: ["queued"] },
+  },
+  activeCount: 1,
+  waitingCount: 1,
+});
+assert.equal(api.processingFor("a").stage, "moving");
+assert.equal(api.processingStageLabel(api.processingFor("a")), "Déplacement vers Series");
+assert.equal(api.processingCounts().active, 1);
+assert.equal(api.processingCounts().waiting, 1);
+assert.equal(api.formatProcessingDuration(4), "4 s");
+assert.equal(api.formatProcessingDuration(65), "1 min 05 s");
+assert.match(api.processingLineLabel(api.processingFor("a")), /^Déplacement vers Series · \d+ s$/);
+assert.match(
+  api.processingLineLabel({ ...movingRecord, stage: "refreshing_source", stageLabel: "Actualisation du stockage", attempt: 2 }),
+  /Actualisation du stockage · \d+ s · Essai 2\/3/,
+);
+assert.equal(
+  api.processingLineLabel({ ...movingRecord, stage: "completed", status: "completed", durationSeconds: 12, finishedAt: processingStartedAt }),
+  "Rangement terminé en 12 s",
+);
+assert.equal(api.visibleProcessingRecord("a")?.stage, "moving");
+assert.equal(api.visibleProcessingRecord("missing"), null);
+api.applyProcessingPayload({
+  records: {
+    a: { ...movingRecord, stage: "completed", status: "completed", durationSeconds: 12, finishedAt: new Date(Date.now() - 20000).toISOString() },
+  },
+});
+assert.equal(api.visibleProcessingRecord("a"), null, "a completed line disappears after 15 s");
+api.applyProcessingPayload({ records: { a: movingRecord } });
+assert.notEqual(
+  api.torrentRowSignature(rowTemplate),
+  initialRowSignature,
+  "a processing stage change must rebuild the row",
+);
+const processingLine = api.renderProcessingLine("a");
+assert.ok(processingLine.className.includes("is-active"));
+assert.equal(processingLine.children[1].textContent, "Déplacement vers Series");
+const processingDetail = api.renderProcessingDetail(api.processingFor("a"));
+const detailSteps = processingDetail.children[1];
+assert.equal(detailSteps.children.length, 8);
+assert.equal(detailSteps.children[0].dataset.state, "done");
+assert.equal(detailSteps.children[4].dataset.state, "active");
+assert.equal(detailSteps.children[4].children[1].textContent, "Déplacement vers Series");
+assert.equal(detailSteps.children[5].dataset.state, "pending");
+const failedDetail = api.renderProcessingDetail({
+  hash: "a",
+  stage: "failed",
+  status: "failed",
+  failedStage: "moving",
+  reason: "Fichiers introuvables — rangement ignoré",
+  stages: ["queued", "refreshing_source", "analyzing", "pausing", "renaming", "moving"],
+  startedAt: processingStartedAt,
+  durationSeconds: 9,
+});
+const failedSteps = failedDetail.children[1];
+assert.equal(failedSteps.children[4].dataset.state, "error");
+assert.ok(failedDetail.children.some((child) => String(child.textContent || "").includes("Fichiers introuvables")));
+api.state.torrents = [
+  { hash: "a", name: "Show", state: "pausedUP", progress: 1 },
+  { hash: "b", name: "Other", state: "pausedUP", progress: 1 },
+  { hash: "c", name: "Third", state: "pausedUP", progress: 1 },
+];
+api.state.prefs.search = "";
+api.state.prefs.status = "all";
+api.state.prefs.category = "all";
+api.state.prefs.tag = "all";
+api.state.prefs.tracker = "all";
+api.state.prefs.sort = "default";
+api.applyProcessingPayload({
+  records: {
+    a: movingRecord,
+    b: { hash: "b", stage: "queued", status: "active", startedAt: processingStartedAt, stages: ["queued"] },
+  },
+});
+api.state.processingFilter = true;
+assert.equal(api.filteredTorrents().map((torrent) => torrent.hash).join(","), "a,b");
+api.state.processingFilter = false;
+api.tickProcessingClock();
+api.applyProcessingPayload({ records: {} });
+
+// Timeline : completed ne valide que les étapes réellement exécutées.
+const completedDetail = api.renderProcessingDetail({
+  hash: "a",
+  stage: "completed",
+  status: "completed",
+  startedAt: processingStartedAt,
+  durationSeconds: 5,
+  stages: ["queued", "refreshing_source", "jellyfin"],
+});
+const completedSteps = completedDetail.children[1];
+assert.equal(completedSteps.children[0].dataset.state, "done");
+assert.equal(completedSteps.children[1].dataset.state, "done");
+assert.equal(completedSteps.children[2].dataset.state, "pending");
+assert.equal(completedSteps.children[3].dataset.state, "pending");
+assert.equal(completedSteps.children[4].dataset.state, "pending");
+assert.equal(completedSteps.children[5].dataset.state, "pending");
+assert.equal(completedSteps.children[6].dataset.state, "pending");
+assert.equal(completedSteps.children[7].dataset.state, "done");
+
+// Filtre processing indépendant du statut qBittorrent + auto-désactivation.
+assert.equal(
+  api.processingLineLabel({
+    stage: "inventory",
+    status: "active",
+    stageLabel: "Recherche des fichiers",
+    attempt: 3,
+    maxAttempts: 3,
+    startedAt: processingStartedAt,
+  }).includes("Essai"),
+  false,
+  "attempt counters must not leak into non-retry stages",
+);
+api.applyProcessingPayload({ records: { a: movingRecord } });
+api.state.prefs.search = "";
+api.state.prefs.status = "downloading";
+api.state.prefs.category = "all";
+api.state.prefs.tag = "all";
+api.state.prefs.tracker = "all";
+api.state.prefs.sort = "default";
+api.state.processingFilter = true;
+assert.equal(
+  api.filteredTorrents().map((torrent) => torrent.hash).join(","),
+  "a",
+  "the processing filter must ignore incompatible qBittorrent status filters",
+);
+api.applyProcessingPayload({
+  records: {
+    a: {
+      ...movingRecord,
+      stage: "completed",
+      status: "completed",
+      durationSeconds: 12,
+      finishedAt: new Date().toISOString(),
+    },
+  },
+});
+assert.equal(api.state.processingFilter, false, "filter disables itself once nothing is active");
+api.state.prefs.status = "all";
+api.state.processingFilter = false;
+api.applyProcessingPayload({ records: {} });
 
 const stressTorrents = Array.from({ length: 650 }, (_, index) => ({
   hash: `stress-${index}`,

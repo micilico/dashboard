@@ -736,7 +736,11 @@
   .torrents-panel .torrent-table td[data-cell="eta"]::before { content: "ETA"; }
 }
 
+/* Traitement automatique : ligne lisible sur toutes les largeurs de carte */
+.processing-line { max-width: 100%; }
 @media (max-width: 767px) {
+  .processing-line { font-size: 0.8rem; }
+  .processing-indicator { max-width: 100%; }
   /* The header button opens the magnet form; the collapsed summary is redundant. */
   #addPanel:not([open]) > summary {
     display: none;

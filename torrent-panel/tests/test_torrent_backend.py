@@ -55,6 +55,7 @@ from torrent_panel.services.notifications import NotificationCenter  # noqa: E40
 from torrent_panel.services.automations import AutomationRuleStore  # noqa: E402
 from torrent_panel.services import metadata as metadata_service  # noqa: E402
 from torrent_panel.services.live import VALID_TOPICS, _stable_fingerprint, parse_topics  # noqa: E402
+from torrent_panel.services.processing_progress import ProcessingProgressRegistry  # noqa: E402
 from torrent_panel.routes.jobs import JobRequest, _runner  # noqa: E402
 
 
@@ -423,6 +424,22 @@ class BackendTests(unittest.TestCase):
         second["torrents"][0]["progress"] = 0.5
         second["torrents"][0]["date"] = "2026-10-27"
         self.assertNotEqual(_stable_fingerprint(first), _stable_fingerprint(second))
+
+    def test_torrents_payload_includes_processing_snapshot(self):
+        app.state.qbit.torrents_payload = [
+            {"hash": VALID_HASH, "name": "Movie", "state": "uploading", "progress": 1}
+        ]
+        app.state.media_automation._processing.publish(
+            VALID_HASH, "moving", destination_label="Series"
+        )
+        response = self.client.get("/torrent-panel/api/torrents")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["torrents"][0]["hash"], VALID_HASH)
+        record = payload["processing"]["records"][VALID_HASH]
+        self.assertEqual(record["stage"], "moving")
+        self.assertEqual(record["destinationLabel"], "Series")
+        self.assertEqual(payload["processing"]["activeCount"], 1)
 
     def test_library_apply_job_preserves_run_id_validation(self):
         request = mock.Mock(app=app)
@@ -4111,6 +4128,258 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(dirs, ["films/Movie"])
 
+    def test_fast_processing_defaults(self):
+        self.assertEqual(panel_config.MEDIA_AUTOMATION_POLL_SECONDS, 2)
+        self.assertEqual(panel_config.MEDIA_AUTOMATION_DEBOUNCE_SECONDS, 3)
+        self.assertEqual(panel_config.MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS, 0)
+        self.assertLessEqual(panel_config.AUTO_ORGANIZE_VERIFY_POLL_SECONDS, 0.5)
+        self.assertEqual(panel_config.AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS, 2)
+        config = media_automation_service.build_media_automation_config()
+        self.assertLessEqual(config.poll_seconds, 2)
+        self.assertLessEqual(config.debounce_seconds, 3)
+        self.assertEqual(config.jellyfin_delay_seconds, 0)
+        self.assertLessEqual(config.auto_organize_verify_poll_seconds, 0.5)
+        self.assertEqual(config.auto_organize_inventory_retry_delay_seconds, 2)
+
+    async def test_processing_record_appears_at_detection_and_completes(self):
+        _qbit, manager = self.build_manager()
+        manager.observe_torrents(
+            [{"hash": VALID_HASH, "name": "Movie", "progress": 0.5, "completionOn": 0, "category": "films"}],
+            allow_enqueue=False,
+        )
+        completed = manager.observe_torrents(
+            [{"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"}],
+            allow_enqueue=True,
+        )
+        self.assertEqual(completed, [VALID_HASH])
+        snapshot = manager.processing_snapshot()
+        record = snapshot["records"][VALID_HASH]
+        self.assertEqual(record["stage"], "queued")
+        self.assertEqual(record["status"], "active")
+        self.assertEqual(snapshot["waitingCount"], 1)
+        self.assertEqual(snapshot["activeCount"], 0)
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        entries = await manager.process_pending_batch()
+        self.assertEqual(entries[0]["state"], "completed")
+        snapshot = manager.processing_snapshot()
+        record = snapshot["records"][VALID_HASH]
+        self.assertEqual(record["stage"], "completed")
+        self.assertEqual(record["status"], "completed")
+        self.assertIsNotNone(record["finishedAt"])
+        self.assertIsNotNone(record["durationSeconds"])
+        self.assertGreaterEqual(record["durationSeconds"], 0)
+        self.assertIn("refreshing_source", record["stages"])
+        self.assertIn("jellyfin", record["stages"])
+        self.assertEqual(record["stages"][-1], "jellyfin")
+        self.assertEqual(snapshot["activeCount"], 0)
+        self.assertEqual(snapshot["waitingCount"], 0)
+
+    async def test_processing_tracks_multiple_completions_independently(self):
+        _qbit, manager = self.build_manager()
+        other_hash = "b" * 40
+        manager.observe_torrents(
+            [
+                {"hash": VALID_HASH, "name": "Movie", "progress": 0.5, "completionOn": 0, "category": "films"},
+                {"hash": other_hash, "name": "Show", "progress": 0.5, "completionOn": 0, "category": "series"},
+            ],
+            allow_enqueue=False,
+        )
+        manager.observe_torrents(
+            [
+                {"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"},
+                {"hash": other_hash, "name": "Show", "progress": 1, "completionOn": 10, "category": "series"},
+            ],
+            allow_enqueue=True,
+        )
+        snapshot = manager.processing_snapshot()
+        self.assertEqual(set(snapshot["records"]), {VALID_HASH, other_hash})
+        self.assertEqual(snapshot["waitingCount"], 2)
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        await manager.process_pending_batch()
+        snapshot = manager.processing_snapshot()
+        self.assertEqual(snapshot["records"][VALID_HASH]["stage"], "completed")
+        self.assertEqual(snapshot["records"][other_hash]["stage"], "completed")
+        self.assertEqual(snapshot["totalActive"], 0)
+
+    async def test_processing_interrupted_on_stop_is_not_stuck(self):
+        _qbit, manager = self.build_manager()
+        manager.observe_torrents(
+            [{"hash": VALID_HASH, "name": "Movie", "progress": 0.5, "completionOn": 0, "category": "films"}],
+            allow_enqueue=False,
+        )
+        manager.observe_torrents(
+            [{"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"}],
+            allow_enqueue=True,
+        )
+        await manager.stop()
+        record = manager.processing_snapshot()["records"][VALID_HASH]
+        self.assertEqual(record["stage"], "failed")
+        self.assertEqual(record["code"], "interrupted")
+        self.assertIsNotNone(record["finishedAt"])
+        self.assertEqual(manager.processing_snapshot()["totalActive"], 0)
+
+    def test_processing_attempt_counters_reset_on_stage_change(self):
+        registry = ProcessingProgressRegistry()
+        registry.publish(VALID_HASH, "refreshing_source", attempt=3, max_attempts=3)
+        self.assertEqual(registry.get(VALID_HASH)["attempt"], 3)
+        registry.publish(VALID_HASH, "refreshing_source", attempt=2, max_attempts=3)
+        self.assertEqual(registry.get(VALID_HASH)["attempt"], 2)
+        registry.publish(VALID_HASH, "inventory")
+        record = registry.get(VALID_HASH)
+        self.assertIsNone(record["attempt"])
+        self.assertIsNone(record["maxAttempts"])
+        registry.publish(VALID_HASH, "refreshing_source", attempt=2, max_attempts=3)
+        registry.publish(VALID_HASH, "analyzing")
+        record = registry.get(VALID_HASH)
+        self.assertIsNone(record["attempt"])
+        self.assertIsNone(record["maxAttempts"])
+
+    async def test_skipped_organize_status_preserved_after_jellyfin_success(self):
+        mount = Path(tempfile.mkdtemp())
+        library = mount / "qbittorrent"
+        library.mkdir(parents=True)
+        (library / "Unknown.Release.mkv").write_bytes(b"0123456789")
+        _qbit, manager = self.build_manager(mount_path=str(mount))
+        qbit = AutoOrganizeFakeQbit()
+        self._enable_auto_organize(manager, qbit)
+        torrent = {
+            "hash": VALID_HASH,
+            "name": "Unknown.Release",
+            "state": "downloading",
+            "progress": 0.5,
+            "completionOn": 0,
+            "size": 10,
+            "remaining": 5,
+            "category": "films",
+            "savePath": "/home/micilico/downloads/qbittorrent",
+        }
+        qbit.torrents_payload = [torrent]
+        qbit.files_payload = {VALID_HASH: [{"name": "Unknown.Release.mkv", "size": 10}]}
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=False)
+        torrent.update({"state": "uploading", "progress": 1, "completionOn": 10, "remaining": 0})
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=True)
+        entries = await manager.process_pending_batch()
+        self.assertEqual(entries[0]["organize"]["organizeStatus"], "skipped")
+        self.assertEqual(entries[0]["organize"]["code"], "unclassified")
+        self.assertEqual(entries[0]["jellyfin"]["status"], "success")
+        self.assertEqual(entries[0]["state"], "completed")
+        record = manager.processing_snapshot()["records"][VALID_HASH]
+        self.assertEqual(record["stage"], "skipped")
+        self.assertEqual(record["status"], "skipped")
+        self.assertEqual(record["reason"], entries[0]["organize"]["result"])
+        self.assertEqual(record["code"], "unclassified")
+        self.assertEqual(record["failedStage"], "analyzing")
+        self.assertIn("jellyfin", record["stages"])
+        self.assertEqual(manager.processing_snapshot()["totalActive"], 0)
+
+    async def test_partial_rclone_failure_is_isolated_per_torrent(self):
+        _qbit, manager = self.build_manager()
+        manager._config = MediaAutomationConfig(
+            **{
+                **manager._config.__dict__,
+                "auto_organize_enabled": True,
+                "auto_organize_qbit_root": "/home/micilico/downloads/qbittorrent",
+            }
+        )
+        other_hash = "b" * 40
+        entries = [
+            manager._create_history_entry(
+                {"hash": VALID_HASH, "name": "Movie", "category": "films", "completionOn": 10}
+            ),
+            manager._create_history_entry(
+                {"hash": other_hash, "name": "Show", "category": "series", "completionOn": 10}
+            ),
+        ]
+        for torrent_hash in (VALID_HASH, other_hash):
+            manager._processing.publish(torrent_hash, "queued")
+
+        async def fake_organize(qbit, torrent_hash, **kwargs):
+            destination = "qbittorrent/Films" if torrent_hash == VALID_HASH else "qbittorrent/Series"
+            return {
+                "status": "organized",
+                "reason": "Torrent rangé — partage forcé activé.",
+                "code": "",
+                "moveConfirmed": True,
+                "postRefreshOk": False,
+                "sourceDirs": ["qbittorrent"],
+                "destinationDirs": [destination],
+                "targetPath": "/home/micilico/downloads/qbittorrent/Films"
+                if torrent_hash == VALID_HASH
+                else "/home/micilico/downloads/qbittorrent/Series",
+                "kind": "film" if torrent_hash == VALID_HASH else "series",
+            }
+
+        async def fake_refresh(**kwargs):
+            if kwargs.get("dirs") == ["qbittorrent/Films"] and kwargs.get("recursive") is True:
+                raise MediaAutomationError("Rclone RC a refusé l'actualisation (500).")
+
+        async def fake_mount(**kwargs):
+            return None
+
+        scan_calls = []
+
+        async def fake_scan(library_ids):
+            scan_calls.append(list(library_ids))
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        with mock.patch(
+            "torrent_panel.services.media_automation.organize_completed_torrent",
+            side_effect=fake_organize,
+        ):
+            await manager._run_full_workflow(entries, [])
+        failed_entry, completed_entry = entries
+        self.assertEqual(failed_entry["state"], "failed")
+        self.assertEqual(failed_entry["rclone"]["status"], "failed")
+        self.assertEqual(failed_entry["jellyfin"]["status"], "skipped")
+        self.assertEqual(completed_entry["state"], "completed")
+        self.assertEqual(completed_entry["jellyfin"]["status"], "success")
+        self.assertEqual(scan_calls, [["lib-series"]])
+        snapshot = manager.processing_snapshot()
+        self.assertEqual(snapshot["records"][VALID_HASH]["stage"], "failed")
+        self.assertEqual(snapshot["records"][VALID_HASH]["failedStage"], "refreshing_destination")
+        self.assertEqual(snapshot["records"][other_hash]["stage"], "completed")
+        self.assertEqual(snapshot["totalActive"], 0)
+
 
 class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
     QBIT_ROOT = "/home/micilico/downloads/qbittorrent"
@@ -4146,7 +4415,7 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
 
         return mount, qbit, torrent, refresh_calls, fake_refresh
 
-    async def run_wrapper(self, qbit, torrent, fake_refresh, *, snapshot=None, mount_root="", recheck=False, metadata_resolver=None, verify_timeout=2.0, inventory_cache=None):
+    async def run_wrapper(self, qbit, torrent, fake_refresh, *, snapshot=None, mount_root="", recheck=False, metadata_resolver=None, verify_timeout=2.0, inventory_cache=None, progress_callback=None):
         return await organize_completed_torrent(
             qbit,
             VALID_HASH,
@@ -4162,6 +4431,7 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
             verify_poll_seconds=0.01,
             resume_timeout_seconds=1.0,
             inventory_retry_delay_seconds=0.01,
+            progress_callback=progress_callback,
         )
 
     def test_sanitized_torrent_exposes_force_start(self):
@@ -4643,6 +4913,133 @@ class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
         call_kinds = [call[0] for call in qbit.calls]
         self.assertNotIn("resume", call_kinds)
         self.assertNotIn("force_start", call_kinds)
+
+    async def test_progress_stages_published_in_order_with_destination(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        registry = ProcessingProgressRegistry()
+        result = await self.run_wrapper(
+            qbit,
+            torrent,
+            fake_refresh,
+            snapshot=dict(torrent),
+            mount_root=str(mount),
+            progress_callback=registry.publish,
+        )
+        self.assertEqual(result["status"], "organized")
+        record = registry.get(VALID_HASH)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["stage"], "completed")
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["destinationLabel"], "Films")
+        self.assertIsNotNone(record["finishedAt"])
+        self.assertIsNotNone(record["durationSeconds"])
+        self.assertIn("refreshing_source", record["stageDurations"])
+        expected_order = [
+            "waiting_lock",
+            "refreshing_source",
+            "inventory",
+            "analyzing",
+            "pausing",
+            "renaming",
+            "moving",
+            "verifying",
+            "refreshing_destination",
+            "resuming",
+        ]
+        positions = [record["stages"].index(stage) for stage in expected_order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(registry.snapshot()["totalActive"], 0)
+
+    async def test_progress_publishes_rclone_retry_attempts(self):
+        mount, qbit, torrent, refresh_calls, _fake_refresh = self.build()
+        calls = 0
+
+        async def flaky_refresh(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError("request timed out")
+            refresh_calls.append(kwargs)
+
+        registry = ProcessingProgressRegistry()
+        events = []
+
+        def callback(torrent_hash, stage, **extra):
+            events.append((stage, extra.get("attempt"), extra.get("max_attempts")))
+            return registry.publish(torrent_hash, stage, **extra)
+
+        result = await self.run_wrapper(
+            qbit,
+            torrent,
+            flaky_refresh,
+            snapshot=dict(torrent),
+            mount_root=str(mount),
+            progress_callback=callback,
+        )
+        self.assertEqual(result["status"], "organized")
+        self.assertIn(("refreshing_source", 2, 3), events)
+        self.assertIn(("refreshing_source", 3, 3), events)
+        record = registry.get(VALID_HASH)
+        self.assertEqual(record["stage"], "completed")
+
+    async def test_progress_failed_move_ends_in_failed_terminal_stage(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.fail_rename_old_paths = {"Dune.2021.1080p.MULTi.mkv"}
+        registry = ProcessingProgressRegistry()
+        result = await self.run_wrapper(
+            qbit,
+            torrent,
+            fake_refresh,
+            snapshot=dict(torrent),
+            mount_root=str(mount),
+            progress_callback=registry.publish,
+        )
+        self.assertEqual(result["status"], "failed")
+        record = registry.get(VALID_HASH)
+        self.assertEqual(record["stage"], "failed")
+        self.assertEqual(record["status"], "failed")
+        self.assertIn(record["failedStage"], {"renaming", "moving", "pausing"})
+        self.assertIsNotNone(record["finishedAt"])
+        self.assertEqual(registry.snapshot()["totalActive"], 0)
+
+    async def test_moving_stage_is_published_before_set_location(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        registry = ProcessingProgressRegistry()
+        events = []
+
+        def callback(torrent_hash, stage, **extra):
+            events.append((stage, [call[0] for call in qbit.calls]))
+            return registry.publish(torrent_hash, stage, **extra)
+
+        result = await self.run_wrapper(
+            qbit,
+            torrent,
+            fake_refresh,
+            snapshot=dict(torrent),
+            mount_root=str(mount),
+            progress_callback=callback,
+        )
+        self.assertEqual(result["status"], "organized")
+        stage_names = [stage for stage, _kinds in events]
+        renaming_at = stage_names.index("renaming")
+        moving_at = stage_names.index("moving")
+        verifying_at = stage_names.index("verifying")
+        self.assertLess(renaming_at, moving_at)
+        self.assertLess(moving_at, verifying_at)
+        # Neither renaming nor moving may be published after setLocation has
+        # already been issued to qBittorrent.
+        self.assertNotIn("set_location", events[renaming_at][1])
+        self.assertNotIn("set_location", events[moving_at][1])
+        self.assertIn("rename_file", events[moving_at][1])
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertLess(call_kinds.index("rename_file"), call_kinds.index("set_location"))
+        record = registry.get(VALID_HASH)
+        self.assertLess(
+            record["stages"].index("renaming"), record["stages"].index("moving")
+        )
+        self.assertLess(
+            record["stages"].index("moving"), record["stages"].index("verifying")
+        )
 
 
 class StorageSnapshotTests(unittest.IsolatedAsyncioTestCase):

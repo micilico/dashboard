@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Dashboard · Centre de contrôle</title>
-    <link rel="stylesheet" href="./static/dist/app.min.css?v=ac6cd88dacd5">
+    <link rel="stylesheet" href="./static/dist/app.min.css?v=4c6bf8833744">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -215,6 +215,10 @@
             <p class="eyebrow">Téléchargements</p>
             <h2 id="list-title">Torrents</h2>
             <p id="summary" class="page-subtitle">Chargement de la liste...</p>
+            <button id="processingIndicator" type="button" class="processing-indicator" aria-pressed="false" hidden>
+              <span class="processing-icon" aria-hidden="true">◌</span>
+              <span id="processingIndicatorText"></span>
+            </button>
           </div>
           <div class="page-header-actions">
             <details class="header-actions-menu">
@@ -547,7 +551,7 @@
     </aside>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="./config.js?v=ac6cd88dacd5"></script>
-    <script src="./static/dist/app.min.js?v=ac6cd88dacd5" defer></script>
+    <script src="./config.js?v=4c6bf8833744"></script>
+    <script src="./static/dist/app.min.js?v=4c6bf8833744" defer></script>
   </body>
 </html>

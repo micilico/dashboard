@@ -104,7 +104,14 @@ def qbit_error_response(exc: QbitError) -> HTTPException:
 @router.get("/torrents")
 async def torrents(request: Request) -> dict[str, object]:
     try:
-        return {"torrents": await request.app.state.qbit.torrents()}
+        media_automation = getattr(request.app.state, "media_automation", None)
+        processing_snapshot = getattr(media_automation, "processing_snapshot", None)
+        processing = (
+            processing_snapshot()
+            if callable(processing_snapshot)
+            else {"records": {}, "activeCount": 0, "waitingCount": 0, "totalActive": 0}
+        )
+        return {"torrents": await request.app.state.qbit.torrents(), "processing": processing}
     except QbitError as exc:
         raise qbit_error_response(exc) from exc
 

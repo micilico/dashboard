@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import posixpath
 import re
@@ -59,6 +60,63 @@ _SETTLED_STATES = _COMPLETE_PAUSED_STATES | _ACTIVE_SEED_STATES
 # slow-but-successful refreshes into spurious auto-organize skips.
 _REFRESH_TIMEOUT_SECONDS = max(20.0, float(RCLONE_RC_TIMEOUT_SECONDS))
 _REFRESH_ATTEMPTS = 3
+
+
+async def _emit_progress(
+    progress_callback: Callable[..., Any] | None,
+    torrent_hash: str,
+    stage: str,
+    **extra: Any,
+) -> None:
+    """Publish a processing stage; a broken callback never breaks organizing."""
+    if progress_callback is None:
+        return
+    try:
+        outcome = progress_callback(torrent_hash, stage, **extra)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception:
+        logger.debug("auto-organize[%s]: progress callback failed", torrent_hash[:8])
+
+
+def _progress_stage_for_phase(phase: str) -> str:
+    if str(phase).startswith("post-move"):
+        return "refreshing_destination"
+    return "refreshing_source"
+
+
+class _SetLocationProgressQbit:
+    """Delegate to the real qBittorrent client, publishing ``moving`` first.
+
+    ``apply_organization_plan`` only reports one combined phase before the
+    renames and the location change, so there is no hook between them.
+    Intercepting ``set_location_many`` lets the progress record say
+    ``renaming`` while files are renamed and ``moving`` *before* the real
+    ``setLocation`` call — without changing the organizer's contract for the
+    manual path.
+    """
+
+    def __init__(self, real_qbit: Any, on_set_location: Callable[..., Awaitable[Any]]) -> None:
+        self._real_qbit = real_qbit
+        self._on_set_location = on_set_location
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real_qbit, name)
+
+    async def set_location_many(self, hashes: Any, path: Any) -> Any:
+        await self._on_set_location(hashes, path)
+        return await self._real_qbit.set_location_many(hashes, path)
+
+
+def _destination_label(target_path: str, qbit_root: str) -> str:
+    root = _normalize_qbit_root(qbit_root)
+    target = posixpath.normpath(str(target_path or "").replace("\\", "/"))
+    relative = ""
+    if root and (target == root or target.startswith(root + "/")):
+        relative = target[len(root):].lstrip("/")
+    elif target:
+        relative = target.lstrip("/")
+    return relative.split("/", 1)[0] if relative else ""
 
 
 def _sanitize_reason(message: str) -> str:
@@ -252,10 +310,17 @@ async def _refresh_one_dir(
     recursive: bool,
     torrent_hash: str,
     phase: str,
+    *,
+    progress_callback: Callable[..., Any] | None = None,
+    progress_stage: str | None = None,
 ) -> Exception | None:
     """Refresh one dir with the bounded retry policy; log every attempt."""
     last_error: Exception | None = None
+    stage = progress_stage or _progress_stage_for_phase(phase)
     for attempt in range(1, _REFRESH_ATTEMPTS + 1):
+        await _emit_progress(
+            progress_callback, torrent_hash, stage, attempt=attempt, max_attempts=_REFRESH_ATTEMPTS
+        )
         started = time.monotonic()
         try:
             await refresh_rclone(
@@ -306,6 +371,8 @@ async def _refresh_with_ancestors(
     phase: str,
     *,
     include_target: bool = True,
+    progress_callback: Callable[..., Any] | None = None,
+    progress_stage: str | None = None,
 ) -> Exception | None:
     """Refresh ancestors root-first (confirmed each), then the target dir.
 
@@ -318,7 +385,13 @@ async def _refresh_with_ancestors(
         steps.append((target_dir, target_recursive))
     for directory, recursive in steps:
         error = await _refresh_one_dir(
-            refresh_rclone, directory, recursive, torrent_hash, phase
+            refresh_rclone,
+            directory,
+            recursive,
+            torrent_hash,
+            phase,
+            progress_callback=progress_callback,
+            progress_stage=progress_stage,
         )
         if error is not None:
             return error
@@ -550,7 +623,8 @@ async def _organize_locked(
     verify_timeout_seconds: float,
     verify_poll_seconds: float,
     resume_timeout_seconds: float,
-    inventory_retry_delay_seconds: float = 3.0,
+    inventory_retry_delay_seconds: float = 2.0,
+    progress_callback: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     if not qbit_root or not mount_root:
         return _result(
@@ -626,6 +700,7 @@ async def _organize_locked(
             "incomplete",
         )
 
+    await _emit_progress(progress_callback, torrent_hash, "refreshing_source")
     source_dir, source_recursive = await _source_refresh_target(
         qbit, fresh, torrent_hash, qbit_root, mount_root
     )
@@ -634,7 +709,13 @@ async def _organize_locked(
     # refresh of the child alone. Slow or transiently failing rc refreshes
     # are retried per dir; only a persistent failure skips the organization.
     refresh_error = await _refresh_with_ancestors(
-        refresh_rclone, source_dir, source_recursive, torrent_hash, "source"
+        refresh_rclone,
+        source_dir,
+        source_recursive,
+        torrent_hash,
+        "source",
+        progress_callback=progress_callback,
+        progress_stage="refreshing_source",
     )
     if refresh_error is not None:
         detail = (
@@ -712,6 +793,7 @@ async def _organize_locked(
             inventory=inventory_obj,
         )
 
+    await _emit_progress(progress_callback, torrent_hash, "inventory")
     inventory = await load_inventory()
     if inventory is None:
         return skipped(
@@ -720,6 +802,7 @@ async def _organize_locked(
             source_dirs=[source_dir],
         )
 
+    await _emit_progress(progress_callback, torrent_hash, "analyzing")
     try:
         plan = await build_plan(inventory)
     except QbitError as exc:
@@ -748,11 +831,19 @@ async def _organize_locked(
         )
         await asyncio.sleep(max(0.0, inventory_retry_delay_seconds))
         retry_error = await _refresh_with_ancestors(
-            refresh_rclone, source_dir, source_recursive, torrent_hash, "source-retry"
+            refresh_rclone,
+            source_dir,
+            source_recursive,
+            torrent_hash,
+            "source-retry",
+            progress_callback=progress_callback,
+            progress_stage="refreshing_source",
         )
         if retry_error is None:
+            await _emit_progress(progress_callback, torrent_hash, "inventory")
             refreshed_inventory = await load_inventory()
             if refreshed_inventory is not None:
+                await _emit_progress(progress_callback, torrent_hash, "analyzing")
                 try:
                     plan = await build_plan(refreshed_inventory)
                     inventory = refreshed_inventory
@@ -826,6 +917,13 @@ async def _organize_locked(
         "moveConfirmed": False,
         "postRefreshOk": False,
     }
+    destination_label = _destination_label(target_path, qbit_root)
+    await _emit_progress(
+        progress_callback,
+        torrent_hash,
+        "analyzing",
+        destination_label=destination_label or None,
+    )
 
     def unconfirmed_reason(phase: str) -> str:
         # Only a torrent we actually moved was paused (apply confirms the
@@ -839,6 +937,12 @@ async def _organize_locked(
     # a while: re-read the torrent state right before applying anything. A
     # manual stop (or a location change) during plan construction must abort
     # the automatic path instead of mutating files under the user's pause.
+    await _emit_progress(
+        progress_callback,
+        torrent_hash,
+        "analyzing",
+        destination_label=destination_label or None,
+    )
     latest = await _fetch_torrent(qbit, torrent_hash)
     if latest is None:
         return skipped(
@@ -877,7 +981,50 @@ async def _organize_locked(
         # this wrapper after the move is confirmed, instead of relying on
         # apply_organization_plan reporting it as merely requested.
         filtered_plan = {"entries": [entry], "warnings": plan.get("warnings", [])}
-        apply_result = await apply_organization_plan(qbit, filtered_plan, recheck=False)
+
+        async def _apply_progress(event: dict[str, Any]) -> None:
+            stage_by_event = {
+                "pausing": "pausing",
+                # The organizer reports one "moving" phase covering the
+                # renames and the location change: renames come first, the
+                # location change itself is published by _on_set_location.
+                "moving": "renaming",
+                "rechecking": "rechecking",
+                "verification": "verifying",
+            }
+            mapped = stage_by_event.get(str(event.get("stage") or ""))
+            if mapped:
+                await _emit_progress(
+                    progress_callback,
+                    torrent_hash,
+                    mapped,
+                    destination_label=destination_label or None,
+                )
+
+        moving_published = False
+
+        async def _on_set_location(hashes: Any, path: Any) -> None:
+            nonlocal moving_published
+            moving_published = True
+            await _emit_progress(
+                progress_callback,
+                torrent_hash,
+                "moving",
+                destination_label=destination_label or None,
+            )
+
+        await _emit_progress(
+            progress_callback,
+            torrent_hash,
+            "pausing",
+            destination_label=destination_label or None,
+        )
+        apply_result = await apply_organization_plan(
+            _SetLocationProgressQbit(qbit, _on_set_location),
+            filtered_plan,
+            progress=_apply_progress,
+            recheck=False,
+        )
         if int(apply_result.get("organized") or 0) != 1 or int(
             apply_result.get("failed") or 0
         ):
@@ -898,12 +1045,27 @@ async def _organize_locked(
                 code="apply_failed",
                 **base_result,
             )
+        if not moving_published:
+            # Rename-only plan (currentPath == targetPath): no setLocation
+            # call happens, publish "moving" once the renames are done.
+            await _emit_progress(
+                progress_callback,
+                torrent_hash,
+                "moving",
+                destination_label=destination_label or None,
+            )
 
     # No post-move rclone refresh here: the caller (media workflow) refreshes
     # the returned source + destination dirs right after this step, with its
     # own retries. Refreshing twice from here was a redundant third rc call.
     # For an already-organized torrent nothing paused it on our behalf, so a
     # manual stop observed during verification must still abort everything.
+    await _emit_progress(
+        progress_callback,
+        torrent_hash,
+        "verifying",
+        destination_label=destination_label or None,
+    )
     verified, verify_reason = await _verify_moved(
         qbit,
         torrent_hash,
@@ -938,8 +1100,20 @@ async def _organize_locked(
         # postRefreshOk=False so the media workflow performs its own
         # targeted refresh instead of assuming success from the move.
         base_result["moveConfirmed"] = True
+        await _emit_progress(
+            progress_callback,
+            torrent_hash,
+            "refreshing_destination",
+            destination_label=destination_label or None,
+        )
         dest_error = await _refresh_with_ancestors(
-            refresh_rclone, destination_dir, True, torrent_hash, "post-move-destination"
+            refresh_rclone,
+            destination_dir,
+            True,
+            torrent_hash,
+            "post-move-destination",
+            progress_callback=progress_callback,
+            progress_stage="refreshing_destination",
         )
         if dest_error is not None:
             logger.warning(
@@ -953,6 +1127,8 @@ async def _organize_locked(
             torrent_hash,
             "post-move-source",
             include_target=False,
+            progress_callback=progress_callback,
+            progress_stage="refreshing_destination",
         )
         if source_error is not None:
             logger.warning(
@@ -973,6 +1149,12 @@ async def _organize_locked(
         base_result["postRefreshOk"] = True
 
     if recheck:
+        await _emit_progress(
+            progress_callback,
+            torrent_hash,
+            "rechecking",
+            destination_label=destination_label or None,
+        )
         try:
             await qbit.recheck_many([torrent_hash])
         except Exception as exc:
@@ -1009,6 +1191,12 @@ async def _organize_locked(
                 **base_result,
             )
 
+    await _emit_progress(
+        progress_callback,
+        torrent_hash,
+        "resuming",
+        destination_label=destination_label or None,
+    )
     forced, resume_reason = await _resume_and_confirm_forced(
         qbit,
         torrent_hash,
@@ -1058,7 +1246,8 @@ async def organize_completed_torrent(
     verify_timeout_seconds: float = 180.0,
     verify_poll_seconds: float = 2.0,
     resume_timeout_seconds: float = 30.0,
-    inventory_retry_delay_seconds: float = 3.0,
+    inventory_retry_delay_seconds: float = 2.0,
+    progress_callback: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Organize one just-completed torrent, then force its sharing.
 
@@ -1069,9 +1258,15 @@ async def organize_completed_torrent(
     lock_context = (
         organize_lock if organize_lock is not None else contextlib.nullcontext()
     )
+    await _emit_progress(
+        progress_callback,
+        normalized_hash,
+        "waiting_lock",
+        name=str((snapshot_torrent or {}).get("name") or "") or None,
+    )
     try:
         async with lock_context:
-            return await _organize_locked(
+            result = await _organize_locked(
                 qbit,
                 normalized_hash,
                 snapshot_torrent=snapshot_torrent,
@@ -1085,8 +1280,24 @@ async def organize_completed_torrent(
                 verify_poll_seconds=max(0.01, verify_poll_seconds),
                 resume_timeout_seconds=max(0.0, resume_timeout_seconds),
                 inventory_retry_delay_seconds=max(0.0, inventory_retry_delay_seconds),
+                progress_callback=progress_callback,
             )
     except asyncio.CancelledError:
+        # Best effort: never leave a stuck "active" indicator behind. The
+        # callback is synchronous in production; an awaitable outcome is
+        # closed rather than awaited while cancellation is in flight.
+        if progress_callback is not None:
+            try:
+                outcome = progress_callback(
+                    normalized_hash,
+                    "failed",
+                    reason="Traitement interrompu.",
+                    code="interrupted",
+                )
+                if inspect.isawaitable(outcome):
+                    outcome.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
         raise
     except Exception as exc:  # isolate: one torrent must never break the batch
         logger.exception("auto-organize[%s] crashed", normalized_hash[:8])
@@ -1095,6 +1306,13 @@ async def organize_completed_torrent(
             if isinstance(exc, QbitError)
             else _sanitize_reason(str(exc))
         )
+        await _emit_progress(
+            progress_callback,
+            normalized_hash,
+            "failed",
+            reason=detail,
+            code="unexpected_error",
+        )
         return _result(
             "failed",
             detail,
@@ -1102,3 +1320,23 @@ async def organize_completed_torrent(
             name=str((snapshot_torrent or {}).get("name") or "Torrent"),
             code="unexpected_error",
         )
+    # Close the record with the outcome stage. A successful organization is
+    # a sub-step of the wider media workflow: the manager reopens the record
+    # with the destination-refresh / Jellyfin stages that follow.
+    terminal_by_status = {
+        "organized": "completed",
+        "already_organized": "completed",
+        "skipped": "skipped",
+        "failed": "failed",
+        "partial_failure": "partial_failure",
+    }
+    terminal_stage = terminal_by_status.get(str(result.get("status") or ""))
+    if terminal_stage:
+        await _emit_progress(
+            progress_callback,
+            normalized_hash,
+            terminal_stage,
+            reason=str(result.get("reason") or ""),
+            code=str(result.get("code") or ""),
+        )
+    return result

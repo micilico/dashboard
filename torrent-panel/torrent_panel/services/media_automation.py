@@ -21,6 +21,7 @@ from fastapi import HTTPException
 
 from ..config import (
     AUTO_ORGANIZE_ENABLED,
+    AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS,
     AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS,
     AUTO_ORGANIZE_VERIFY_POLL_SECONDS,
     AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS,
@@ -51,6 +52,7 @@ from ..config import (
 from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
 from .auto_organize import _REFRESH_ATTEMPTS, _mount_relative_dir, _refresh_with_ancestors, organize_completed_torrent
+from .processing_progress import ProcessingProgressRegistry
 
 logger = logging.getLogger("torrent_panel.media_automation")
 
@@ -138,13 +140,14 @@ class MediaAutomationConfig:
     auto_organize_verify_timeout_seconds: float = 180.0
     auto_organize_verify_poll_seconds: float = 2.0
     auto_organize_resume_timeout_seconds: float = 30.0
+    auto_organize_inventory_retry_delay_seconds: float = 2.0
 
 
 def build_media_automation_config() -> MediaAutomationConfig:
     return MediaAutomationConfig(
         enabled=MEDIA_AUTOMATION_ENABLED,
-        poll_seconds=max(2.0, MEDIA_AUTOMATION_POLL_SECONDS),
-        debounce_seconds=max(5.0, MEDIA_AUTOMATION_DEBOUNCE_SECONDS),
+        poll_seconds=max(1.0, MEDIA_AUTOMATION_POLL_SECONDS),
+        debounce_seconds=max(1.0, MEDIA_AUTOMATION_DEBOUNCE_SECONDS),
         jellyfin_delay_seconds=max(0.0, MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS),
         max_rclone_retries=max(1, MEDIA_AUTOMATION_MAX_RCLONE_RETRIES),
         max_mount_retries=max(1, MEDIA_AUTOMATION_MAX_MOUNT_RETRIES),
@@ -166,8 +169,11 @@ def build_media_automation_config() -> MediaAutomationConfig:
         auto_organize_qbit_root=QBIT_SAVE_PATH,
         auto_organize_recheck=ORGANIZER_RECHECK_ENABLED,
         auto_organize_verify_timeout_seconds=max(0.0, AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS),
-        auto_organize_verify_poll_seconds=max(0.5, AUTO_ORGANIZE_VERIFY_POLL_SECONDS),
+        auto_organize_verify_poll_seconds=max(0.1, AUTO_ORGANIZE_VERIFY_POLL_SECONDS),
         auto_organize_resume_timeout_seconds=max(0.0, AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS),
+        auto_organize_inventory_retry_delay_seconds=max(
+            0.0, AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS
+        ),
     )
 
 
@@ -186,9 +192,11 @@ class MediaAutomationManager:
         organize_lock: asyncio.Lock | None = None,
         metadata_resolver: Any | None = None,
         inventory_cache: Any | None = None,
+        processing: ProcessingProgressRegistry | None = None,
     ) -> None:
         self._qbit = qbit
         self._config = config
+        self._processing = processing if processing is not None else ProcessingProgressRegistry()
         # Shared with the manual organizer so an automatic run can never race
         # a manual « Ranger la bibliothèque ». Optional for older callers.
         self._organize_lock = organize_lock if organize_lock is not None else asyncio.Lock()
@@ -215,6 +223,60 @@ class MediaAutomationManager:
         self._bootstrapped = False
         self._latest_notification: dict[str, Any] | None = None
 
+    def _publish_progress(self, torrent_hash: str, stage: str, **extra: Any) -> None:
+        """Publish a processing stage; telemetry must never break the workflow."""
+        try:
+            self._processing.publish(str(torrent_hash or "").lower(), stage, **extra)
+        except Exception:
+            logger.debug("media automation: processing publish failed", exc_info=True)
+
+    def processing_snapshot(self) -> dict[str, Any]:
+        return self._processing.snapshot()
+
+    def _close_processing_records(self, entries: list[dict[str, Any]]) -> None:
+        """Guarantee no record stays active when a workflow exits.
+
+        Terminal entries keep their outcome; an entry whose automatic
+        organization was skipped keeps that skipped status and reason even
+        when later workflow steps (refresh, Jellyfin…) succeeded.
+        """
+        for entry in entries:
+            torrent_hash = str(entry.get("torrentHash") or "").lower()
+            record = self._processing.get(torrent_hash)
+            if not record or record.get("status") != "active":
+                continue
+            organize = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
+            state = str(entry.get("state") or "")
+            if organize.get("organizeStatus") == "skipped" and state not in {"failed", "partial_failure"}:
+                skipped_stage = organize.get("failedStage")
+                self._publish_progress(
+                    torrent_hash,
+                    "skipped",
+                    reason=str(organize.get("result") or record.get("reason") or ""),
+                    code=str(organize.get("code") or ""),
+                    failed_stage=str(skipped_stage) if skipped_stage else None,
+                )
+            elif state == "failed":
+                self._publish_progress(
+                    torrent_hash,
+                    "failed",
+                    reason=str(entry.get("errorMessage") or record.get("reason") or ""),
+                    code=str(record.get("code") or ""),
+                )
+            elif state == "partial_failure":
+                self._publish_progress(
+                    torrent_hash,
+                    "partial_failure",
+                    reason=str(entry.get("errorMessage") or record.get("reason") or ""),
+                    code=str(record.get("code") or ""),
+                )
+            else:
+                self._publish_progress(
+                    torrent_hash,
+                    "completed",
+                    reason="Traitement terminé.",
+                )
+
     async def start(self) -> None:
         self._load_state()
         if not self._config.enabled:
@@ -236,6 +298,9 @@ class MediaAutomationManager:
                     await task
         self._monitor_task = None
         self._worker_task = None
+        # No stuck indicator after a restart: restored pending torrents are
+        # republished as queued when the manager starts again.
+        self._processing.interrupt_active("Traitement interrompu par l'arrêt du service.")
         self._save_state()
 
     async def bootstrap(self) -> None:
@@ -279,6 +344,12 @@ class MediaAutomationManager:
                     for key, value in pending.items()
                     if isinstance(value, dict) and str(key)
                 }
+                for pending_hash, pending_torrent in self._pending_torrents.items():
+                    self._publish_progress(
+                        pending_hash,
+                        "queued",
+                        name=str(pending_torrent.get("name") or "") or None,
+                    )
 
     def _save_state(self) -> None:
         payload = {
@@ -349,6 +420,12 @@ class MediaAutomationManager:
                 }
                 self._pending_hashes.add(torrent_hash)
                 self._pending_torrents[torrent_hash] = dict(torrent)
+                # Visible from the detection instant, debounce included.
+                self._publish_progress(
+                    torrent_hash,
+                    "queued",
+                    name=str(torrent.get("name") or "") or None,
+                )
         for stale_hash in list(self._known_completion.keys()):
             if stale_hash not in current_hashes:
                 del self._known_completion[stale_hash]
@@ -370,6 +447,8 @@ class MediaAutomationManager:
                     logger.info("Media automation: %d torrent(s) terminé(s) mis en file.", len(completed))
             except QbitError as exc:
                 logger.warning("Media automation poll failed: %s", exc.code)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Media automation poll crashed")
             await asyncio.sleep(self._config.poll_seconds)
@@ -381,6 +460,8 @@ class MediaAutomationManager:
             await asyncio.sleep(self._config.debounce_seconds)
             try:
                 await self.process_pending_batch()
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.exception("Media automation worker crashed")
 
@@ -397,7 +478,29 @@ class MediaAutomationManager:
             }
             refresh_dirs = self._refresh_dirs_for_torrents(batch_torrents)
             logger.info("Media automation: workflow lancé pour %d torrent(s), refresh dirs=%s", len(entries), refresh_dirs or ["(racine)"])
-            await self._run_full_workflow(entries, refresh_dirs, snapshots_by_hash=snapshots_by_hash)
+            try:
+                await self._run_full_workflow(entries, refresh_dirs, snapshots_by_hash=snapshots_by_hash)
+            except asyncio.CancelledError:
+                for entry in entries:
+                    if entry.get("state") not in {"completed", "failed", "partial_failure"}:
+                        entry["errorMessage"] = "Traitement interrompu."
+                        entry["retry"] = {"full": True, "jellyfin": False}
+                        self._update_entry_state(entry, "failed", "Échec définitif")
+                self._close_processing_records(entries)
+                raise
+            except Exception as exc:
+                # A workflow crash must never leave a stuck processing
+                # indicator (or an eternally "pending" history entry), but
+                # entries that already reached a terminal outcome keep it.
+                logger.exception("Media automation: workflow crashed")
+                message = sanitize_error_message(str(exc))
+                for entry in entries:
+                    if entry.get("state") in {"completed", "failed", "partial_failure"}:
+                        continue
+                    entry["errorMessage"] = message
+                    entry["retry"] = {"full": True, "jellyfin": False}
+                    self._update_entry_state(entry, "failed", "Échec définitif")
+                self._close_processing_records(entries)
             self._save_state()
             return entries
 
@@ -499,10 +602,12 @@ class MediaAutomationManager:
                     "skipped",
                     "Rangement automatique non relancé lors d'un retry manuel.",
                 )
+                self._publish_progress(str(entry.get("torrentHash") or ""), "refreshing_source")
             return results_by_entry
         if not self._config.auto_organize_enabled:
             for entry in entries:
                 self._mark_step(entry, "organize", "skipped", "Rangement automatique désactivé.")
+                self._publish_progress(str(entry.get("torrentHash") or ""), "refreshing_source")
             return results_by_entry
 
         organize_failed = False
@@ -524,7 +629,13 @@ class MediaAutomationManager:
                     verify_timeout_seconds=self._config.auto_organize_verify_timeout_seconds,
                     verify_poll_seconds=self._config.auto_organize_verify_poll_seconds,
                     resume_timeout_seconds=self._config.auto_organize_resume_timeout_seconds,
+                    inventory_retry_delay_seconds=getattr(
+                        self._config, "auto_organize_inventory_retry_delay_seconds", 2.0
+                    ),
+                    progress_callback=self._processing.publish,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:  # isolate: one torrent never breaks the batch
                 logger.exception("Media automation: auto-organize crashed for %s", torrent_hash[:8])
                 result = {
@@ -545,6 +656,15 @@ class MediaAutomationManager:
             }
             message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
             self._mark_step(entry, "organize", step_status, message, **extra)
+            if status == "skipped":
+                # Remember where the skip happened so the final processing
+                # record (published after the Jellyfin scan) can preserve
+                # both the skipped status and its exact reason.
+                skipped_record = self._processing.get(torrent_hash)
+                if skipped_record and skipped_record.get("failedStage"):
+                    organize_step = entry.get("organize")
+                    if isinstance(organize_step, dict):
+                        organize_step["failedStage"] = skipped_record["failedStage"]
             kind = str(result.get("kind") or "")
             category_by_kind = {"film": "Films", "series": "Series", "game": "Jeux", "book": "Livres"}
             if category_by_kind.get(kind):
@@ -557,6 +677,14 @@ class MediaAutomationManager:
                     entry["jellyfin"] = jellyfin_step
                 jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
             results_by_entry[str(entry.get("id") or "")] = result
+            if status in {"organized", "already_organized"}:
+                # The wrapper closed its sub-steps; the wider workflow
+                # continues with the destination refresh (when not already
+                # confirmed) and then the Jellyfin scan.
+                self._publish_progress(
+                    torrent_hash,
+                    "jellyfin" if result.get("postRefreshOk") is True else "refreshing_destination",
+                )
             if status in {"failed", "partial_failure"}:
                 organize_failed = True
                 entry["errorMessage"] = message
@@ -665,7 +793,10 @@ class MediaAutomationManager:
                     parent_dirs.update(
                         self._parent_refresh_dirs([entry], snapshots_by_hash)
                     )
-        for dest_index, entry in enumerate(dest_retry_entries):
+        # Per-torrent isolation: a failure closes only the affected entry;
+        # the remaining entries continue through mount and Jellyfin.
+        failed_entry_ids: set[str] = set()
+        for entry in dest_retry_entries:
             dest_result = organize_results.get(str(entry.get("id") or "")) or {}
             dest_dirs = [
                 str(directory)
@@ -687,6 +818,8 @@ class MediaAutomationManager:
                     True,
                     str(entry.get("torrentHash") or ""),
                     "post-move-destination-retry",
+                    progress_callback=self._processing.publish,
+                    progress_stage="refreshing_destination",
                 )
                 if dest_error is not None:
                     break
@@ -694,37 +827,58 @@ class MediaAutomationManager:
                 detail = sanitize_error_message(
                     str(getattr(dest_error, "public_message", "") or dest_error)
                 )
-                self._mark_rclone_failed(
-                    dest_retry_entries[dest_index:], detail, _REFRESH_ATTEMPTS
-                )
-                return
+                self._mark_rclone_failed([entry], detail, _REFRESH_ATTEMPTS)
+                failed_entry_ids.add(str(entry.get("id") or ""))
+                continue
             self._mark_step(entry, "rclone", "success", "Actualisation rclone effectuée.", attempts=1)
             self._update_entry_state(entry, "mount_wait", "Attente du montage")
-        if recursive_entries:
+        live_recursive = [
+            entry for entry in recursive_entries
+            if str(entry.get("id") or "") not in failed_entry_ids
+        ]
+        if live_recursive:
             if recursive_dirs:
-                if not await self._attempt_rclone(recursive_entries, sorted(recursive_dirs)):
-                    return
+                if not await self._attempt_rclone(live_recursive, sorted(recursive_dirs)):
+                    failed_entry_ids.update(
+                        str(entry.get("id") or "") for entry in live_recursive
+                    )
             else:
                 # No targeted dir known for these entries: parents only.
-                for pending_entry in recursive_entries:
+                for pending_entry in live_recursive:
                     if pending_entry not in parent_entries:
                         parent_entries.append(pending_entry)
-        if parent_entries:
+        live_parent = [
+            entry for entry in parent_entries
+            if str(entry.get("id") or "") not in failed_entry_ids
+        ]
+        if live_parent:
             if parent_dirs:
                 if not await self._attempt_rclone(
-                    parent_entries, sorted(parent_dirs), recursive=False
+                    live_parent, sorted(parent_dirs), recursive=False
                 ):
-                    return
+                    failed_entry_ids.update(
+                        str(entry.get("id") or "") for entry in live_parent
+                    )
             elif not recursive_entries:
                 # Last resort (no path information at all): legacy behavior.
-                if not await self._attempt_rclone(parent_entries, None):
-                    return
-        mount_ok = await self._attempt_mount(entries)
-        if not mount_ok:
+                if not await self._attempt_rclone(live_parent, None):
+                    failed_entry_ids.update(
+                        str(entry.get("id") or "") for entry in live_parent
+                    )
+        survivors = [
+            entry for entry in entries
+            if str(entry.get("id") or "") not in failed_entry_ids
+        ]
+        if not survivors:
+            self._close_processing_records(entries)
+            return
+        if not await self._attempt_mount(survivors):
+            self._close_processing_records(entries)
             return
         if self._config.jellyfin_delay_seconds:
             await asyncio.sleep(self._config.jellyfin_delay_seconds)
-        await self._attempt_jellyfin(entries)
+        await self._attempt_jellyfin(survivors)
+        self._close_processing_records(entries)
 
     def _mark_rclone_failed(
         self, entries: list[dict[str, Any]], last_error: str, attempts: int
@@ -736,6 +890,13 @@ class MediaAutomationManager:
             entry["errorMessage"] = last_error
             entry["retry"] = {"full": True, "jellyfin": False}
             self._update_entry_state(entry, "failed", "Échec définitif")
+            self._publish_progress(
+                str(entry.get("torrentHash") or ""),
+                "failed",
+                reason=last_error,
+                code="rclone_refresh_failed",
+                attempt=attempts,
+            )
         if entries:
             self._set_notification(
                 "Actualisation impossible — intervention requise",
@@ -749,9 +910,17 @@ class MediaAutomationManager:
         refresh_dirs: list[str] | None = None,
         *,
         recursive: bool = True,
+        progress_stage: str = "refreshing_source",
     ) -> bool:
         last_error = "Actualisation rclone impossible."
         for attempt in range(1, self._config.max_rclone_retries + 1):
+            for entry in entries:
+                self._publish_progress(
+                    str(entry.get("torrentHash") or ""),
+                    progress_stage,
+                    attempt=attempt,
+                    max_attempts=self._config.max_rclone_retries,
+                )
             try:
                 await self.refresh_rclone(dirs=refresh_dirs, recursive=recursive)
                 logger.info("Media automation: refresh rclone réussi (essai %d).", attempt)
@@ -786,12 +955,27 @@ class MediaAutomationManager:
             entry["errorMessage"] = last_error
             entry["retry"] = {"full": True, "jellyfin": False}
             self._update_entry_state(entry, "failed", "Échec définitif")
+            self._publish_progress(
+                str(entry.get("torrentHash") or ""),
+                "failed",
+                reason=last_error,
+                code="mount_unavailable",
+                attempt=self._config.max_mount_retries,
+                max_attempts=self._config.max_mount_retries,
+            )
         self._set_notification("Actualisation impossible — intervention requise", "critical", entry_id=entries[0]["id"])
         return False
 
     async def _attempt_jellyfin(self, entries: list[dict[str, Any]]) -> bool:
         last_error = "Scan Jellyfin impossible."
         for attempt in range(1, self._config.max_jellyfin_retries + 1):
+            for entry in entries:
+                self._publish_progress(
+                    str(entry.get("torrentHash") or ""),
+                    "jellyfin",
+                    attempt=attempt,
+                    max_attempts=self._config.max_jellyfin_retries,
+                )
             try:
                 targets = sorted({entry["jellyfin"]["library"] for entry in entries if entry["jellyfin"]["library"]})
                 scan_result = await self.trigger_jellyfin_scan(targets)
@@ -815,8 +999,34 @@ class MediaAutomationManager:
                         organize_failed = True
                         entry["errorMessage"] = organize_error
                         self._update_entry_state(entry, "partial_failure", "Échec partiel")
+                        self._publish_progress(
+                            str(entry.get("torrentHash") or ""),
+                            "partial_failure",
+                            reason=organize_error,
+                            code="organize_failed",
+                        )
                     else:
                         self._update_entry_state(entry, "completed", "Terminé")
+                        organize_step = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
+                        if organize_step.get("organizeStatus") == "skipped":
+                            # A successful Jellyfin scan must not mask an
+                            # ignored automatic organization: the processing
+                            # record keeps the skipped status and its reason.
+                            self._publish_progress(
+                                str(entry.get("torrentHash") or ""),
+                                "skipped",
+                                reason=str(organize_step.get("result") or ""),
+                                code=str(organize_step.get("code") or ""),
+                                failed_stage=str(organize_step.get("failedStage"))
+                                if organize_step.get("failedStage")
+                                else None,
+                            )
+                        else:
+                            self._publish_progress(
+                                str(entry.get("torrentHash") or ""),
+                                "completed",
+                                reason="Traitement terminé — scan Jellyfin lancé.",
+                            )
                 if organize_failed:
                     self._set_notification(
                         "Scan Jellyfin lancé — rangement automatique en échec",
@@ -837,6 +1047,24 @@ class MediaAutomationManager:
             )
             entry["retry"] = {"full": False, "jellyfin": True}
             self._update_entry_state(entry, "partial_failure", "Échec partiel")
+            organize_step = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
+            skipped_reason = (
+                str(organize_step.get("result") or "")
+                if organize_step.get("organizeStatus") == "skipped"
+                else ""
+            )
+            self._publish_progress(
+                str(entry.get("torrentHash") or ""),
+                "partial_failure",
+                reason=(
+                    sanitize_error_message(f"{skipped_reason} ; {entry['errorMessage']}")
+                    if skipped_reason
+                    else entry["errorMessage"]
+                ),
+                code="jellyfin_failed",
+                attempt=self._config.max_jellyfin_retries,
+                max_attempts=self._config.max_jellyfin_retries,
+            )
         self._set_notification("Actualisation impossible — intervention requise", "warning", entry_id=entries[0]["id"])
         return False
 
@@ -999,6 +1227,7 @@ class MediaAutomationManager:
             "enabled": self._config.enabled,
             "entries": entries,
             "notification": dict(self._latest_notification) if self._latest_notification else None,
+            "processing": self.processing_snapshot(),
         }
 
     def dashboard_alerts(self) -> list[dict[str, Any]]:
@@ -1039,10 +1268,28 @@ class MediaAutomationManager:
                 # hash was also already persisted in _processed_hashes when
                 # the completion was first enqueued, so it cannot re-enter
                 # the pending queue either.
-                await self._run_full_workflow([entry], allow_auto_organize=False)
+                try:
+                    await self._run_full_workflow([entry], allow_auto_organize=False)
+                except BaseException as exc:
+                    self._publish_progress(
+                        str(entry.get("torrentHash") or ""),
+                        "failed",
+                        reason="Traitement interrompu." if isinstance(exc, asyncio.CancelledError) else sanitize_error_message(str(exc)),
+                        code="interrupted" if isinstance(exc, asyncio.CancelledError) else "unexpected_error",
+                    )
+                    raise
             else:
                 self._update_entry_state(entry, "jellyfin_requested", "Scan Jellyfin demandé")
-                await self._attempt_jellyfin([entry])
+                try:
+                    await self._attempt_jellyfin([entry])
+                except BaseException as exc:
+                    self._publish_progress(
+                        str(entry.get("torrentHash") or ""),
+                        "failed",
+                        reason="Traitement interrompu." if isinstance(exc, asyncio.CancelledError) else sanitize_error_message(str(exc)),
+                        code="interrupted" if isinstance(exc, asyncio.CancelledError) else "unexpected_error",
+                    )
+                    raise
             self._save_state()
             return dict(entry)
 

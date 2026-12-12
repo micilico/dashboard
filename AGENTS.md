@@ -386,8 +386,10 @@ La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
 | `TORRENT_PANEL_ORGANIZER_RECHECK_ENABLED` | Revérification qBittorrent après « ranger la bibliothèque » (défaut `false` ; `true` pour la réactiver) |
 | `TORRENT_PANEL_AUTO_ORGANIZE_ENABLED` | Rangement automatique des torrents qui viennent de se terminer (défaut `false`). Nouveaux téléchargements uniquement (aucun rattrapage), aucune suppression/corbeille, inventaire du montage obligatoire, déplacement confirmé par qBittorrent (et fin de recheck éventuelle) avant reprise en partage forcé vérifié (`forceStart`) ; en cas de doute le torrent reste en pause. Jamais relancé depuis un retry manuel du workflow média. Le rangement manuel reste inchangé (pause conservée) |
 | `TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS` | Délai max de confirmation du déplacement qBittorrent / fin de recheck avant reprise (défaut 180) |
-| `TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_POLL_SECONDS` | Cadence de vérification du déplacement et de la reprise forcée (défaut 2, min 0.5) |
+| `TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_POLL_SECONDS` | Cadence de vérification du déplacement et de la reprise forcée (défaut 0.5, min 0.1) |
 | `TORRENT_PANEL_AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS` | Délai max de confirmation du partage forcé après reprise (défaut 30) |
+| `TORRENT_PANEL_AUTO_ORGANIZE_INVENTORY_RETRY_DELAY_SECONDS` | Attente avant l'unique retry borné (refresh + inventaire forcé) quand les fichiers restent invisibles dans le plan (défaut 2) |
+| `TORRENT_PANEL_MEDIA_AUTOMATION_POLL_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_DEBOUNCE_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS` | Détection des fins de téléchargement (défauts 2 / 3 / 0) : le suivi de traitement est publié dès la détection dans le topic SSE `torrents` (`processing`, par hash) et dans `GET /api/torrents` |
 
 ### Relink des torrents (réparation sans re-téléchargement)
 

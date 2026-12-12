@@ -81,8 +81,11 @@ def build_live_hub(app: FastAPI, job_manager: JobManager) -> SharedSectionHub:
     fingerprints: dict[str, Any] = {}
 
     async def torrents() -> dict[str, Any]:
+        media_automation = getattr(app.state, "media_automation", None)
+        processing_snapshot = getattr(media_automation, "processing_snapshot", None)
         result = {
             "torrents": await app.state.qbit.torrents(),
+            "processing": processing_snapshot() if callable(processing_snapshot) else {"records": {}, "activeCount": 0, "waitingCount": 0, "totalActive": 0},
             "observedAt": now_iso(),
         }
         fingerprints["torrents"] = _stable_fingerprint(result)

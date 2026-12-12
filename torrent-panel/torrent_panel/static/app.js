@@ -113,6 +113,10 @@ const state = {
   sourceHint: "",
   autoTr4kerAttempted: false,
   trackerIndex: { index: {}, domains: {} },
+  processing: { records: {}, activeCount: 0, waitingCount: 0, totalActive: 0 },
+  processingFilter: false,
+  processingTimer: null,
+  processingExpiredNotified: new Set(),
   rowNodes: new Map(),
   rowSignatures: new Map(),
   prefs: loadPrefs(),
@@ -152,6 +156,8 @@ const els = {
   loadMoreRows: document.querySelector("#loadMoreRows"),
   showPreviousRows: document.querySelector("#showPreviousRows"),
   summary: document.querySelector("#summary"),
+  processingIndicator: document.querySelector("#processingIndicator"),
+  processingIndicatorText: document.querySelector("#processingIndicatorText"),
   summaryGrid: document.querySelector("#summaryGrid"),
   alert: document.querySelector("#alert"),
   alertText: document.querySelector("#alertText"),
@@ -418,6 +424,260 @@ const COMPLETE_TORRENT_STATES = new Set([
 function isComplete(torrent) {
   const progress = Number(torrent.progress) || 0;
   return progress >= 1 || (COMPLETE_TORRENT_STATES.has(String(torrent.state || "")) && progress >= 0.999);
+}
+
+const PROCESSING_STAGE_LABELS = Object.freeze({
+  queued: "En attente de traitement",
+  waiting_lock: "En attente du rangement précédent",
+  refreshing_source: "Actualisation du stockage",
+  inventory: "Recherche des fichiers",
+  analyzing: "Identification du contenu",
+  pausing: "Mise en pause",
+  renaming: "Renommage des fichiers",
+  moving: "Déplacement",
+  verifying: "Vérification du déplacement",
+  rechecking: "Revérification des fichiers",
+  resuming: "Activation du partage forcé",
+  refreshing_destination: "Actualisation de la bibliothèque",
+  jellyfin: "Lancement du scan Jellyfin",
+  completed: "Rangement terminé",
+  skipped: "Rangement ignoré",
+  partial_failure: "Intervention nécessaire",
+  failed: "Échec du traitement",
+});
+
+const PROCESSING_ATTEMPT_STAGES = new Set([
+  "refreshing_source",
+  "refreshing_destination",
+  "jellyfin",
+]);
+
+const PROCESSING_CRITICAL_STAGES = new Set([
+  "pausing",
+  "renaming",
+  "moving",
+  "verifying",
+  "rechecking",
+  "resuming",
+]);
+
+function processingFor(hash) {
+  const records = state.processing?.records || {};
+  return records[String(hash || "").toLowerCase()] || null;
+}
+
+function processingStageLabel(record) {
+  if (!record) return "Traitement en cours";
+  if (record.stage === "moving" && record.destinationLabel) {
+    return `Déplacement vers ${record.destinationLabel}`;
+  }
+  if (record.stageLabel && record.stage !== "moving") return String(record.stageLabel);
+  return PROCESSING_STAGE_LABELS[record.stage] || "Traitement en cours";
+}
+
+function formatProcessingDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total} s`;
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest ? `${minutes} min ${String(rest).padStart(2, "0")} s` : `${minutes} min`;
+}
+
+function processingElapsedSeconds(record, now = Date.now()) {
+  if (!record) return 0;
+  const duration = Number(record.durationSeconds);
+  if (record.status !== "active" && Number.isFinite(duration)) return Math.max(0, duration);
+  const started = Date.parse(record.startedAt || "");
+  const finished = Date.parse(record.finishedAt || "");
+  if (Number.isFinite(finished) && record.status !== "active") {
+    return Math.max(0, (finished - started) / 1000);
+  }
+  if (!Number.isFinite(started)) return 0;
+  return Math.max(0, (now - started) / 1000);
+}
+
+function visibleProcessingRecord(hash, now = Date.now()) {
+  const record = processingFor(hash);
+  if (!record) return null;
+  if (record.status === "active") return record;
+  if (record.stage === "completed") {
+    const finished = Date.parse(record.finishedAt || "");
+    if (!Number.isFinite(finished) || now - finished < 15000) return record;
+    return null;
+  }
+  if (["skipped", "failed", "partial_failure"].includes(record.stage)) return record;
+  return null;
+}
+
+function processingShortReason(record) {
+  let text = String(record?.reason || record?.stageLabel || "Traitement").trim();
+  text = text.split(" — ")[0].split(" ; ")[0].trim();
+  if (text.length > 90) text = `${text.slice(0, 87)}…`;
+  return text || "Traitement";
+}
+
+function processingLineLabel(record, now = Date.now()) {
+  if (!record) return "";
+  if (record.stage === "completed" && record.status !== "active") {
+    const stages = Array.isArray(record.stages) ? record.stages : [];
+    const organized = stages.some((stage) => PROCESSING_CRITICAL_STAGES.has(stage));
+    const verb = organized ? "Rangement terminé" : "Traitement terminé";
+    return `${verb} en ${formatProcessingDuration(processingElapsedSeconds(record, now))}`;
+  }
+  if (["skipped", "failed", "partial_failure"].includes(record.stage)) {
+    return `${processingShortReason(record)} · Voir les détails`;
+  }
+  const attempt = Number(record.attempt) || 0;
+  const maxAttempts = Number(record.maxAttempts) || 0;
+  const attemptText = attempt > 1 && maxAttempts > 0 && PROCESSING_ATTEMPT_STAGES.has(record.stage)
+    ? ` · Essai ${attempt}/${maxAttempts}`
+    : "";
+  return `${processingStageLabel(record)} · ${formatProcessingDuration(processingElapsedSeconds(record, now))}${attemptText}`;
+}
+
+function processingBlocksTransfers(record) {
+  return Boolean(record && PROCESSING_CRITICAL_STAGES.has(String(record.stage || "")));
+}
+
+function processingBlocksAction(hash, action) {
+  const record = processingFor(hash);
+  if (!record || record.status !== "active") return false;
+  if (action === "delete" || action === "force-start") return true;
+  if ((action === "pause" || action === "resume") && processingBlocksTransfers(record)) return true;
+  return false;
+}
+
+function processingCounts() {
+  let active = 0;
+  let waiting = 0;
+  for (const record of Object.values(state.processing?.records || {})) {
+    if (!record || record.status !== "active") continue;
+    if (record.stage === "queued" || record.stage === "waiting_lock") waiting += 1;
+    else active += 1;
+  }
+  return { active, waiting };
+}
+
+function applyProcessingPayload(payload) {
+  const records = payload && typeof payload.records === "object" && payload.records !== null
+    ? payload.records
+    : {};
+  state.processing = { ...state.processing, records };
+  if (state.processingFilter) {
+    const counts = processingCounts();
+    if (counts.active + counts.waiting === 0) state.processingFilter = false;
+  }
+  if (state.processingTimer === null
+    && Object.keys(records).some((hash) => visibleProcessingRecord(hash))) {
+    ensureProcessingTimer();
+  }
+}
+
+function ensureProcessingTimer() {
+  if (state.processingTimer !== null || typeof window.setInterval !== "function") return;
+  state.processingTimer = window.setInterval(tickProcessingClock, 1000);
+}
+
+function tickProcessingClock() {
+  const now = Date.now();
+  let hasVisible = false;
+  let expired = false;
+  for (const record of Object.values(state.processing?.records || {})) {
+    if (!record) continue;
+    if (record.status === "active") {
+      hasVisible = true;
+    } else if (record.stage === "completed") {
+      const finished = Date.parse(record.finishedAt || "");
+      if (!Number.isFinite(finished) || now - finished < 15000) {
+        hasVisible = true;
+      } else {
+        const key = `${record.hash}:${record.finishedAt}`;
+        if (!state.processingExpiredNotified.has(key)) {
+          state.processingExpiredNotified.add(key);
+          expired = true;
+        }
+      }
+    } else {
+      hasVisible = true;
+    }
+  }
+  document.querySelectorAll?.("[data-processing-hash]")?.forEach?.((element) => {
+    const record = processingFor(element.dataset?.processingHash);
+    if (!record) return;
+    const elapsed = element.querySelector?.(".processing-elapsed")
+      || element.querySelector?.(".processing-total-elapsed");
+    if (elapsed) {
+      elapsed.textContent = record.status === "active"
+        ? `· ${formatProcessingDuration(processingElapsedSeconds(record, now))}`
+        : formatProcessingDuration(processingElapsedSeconds(record, now));
+    }
+  });
+  if (expired) scheduleRender();
+  if (!hasVisible && state.processingTimer !== null) {
+    window.clearInterval?.(state.processingTimer);
+    state.processingTimer = null;
+  }
+}
+
+function renderProcessingIndicator() {
+  if (!els.processingIndicator) return;
+  const { active, waiting } = processingCounts();
+  els.processingIndicator.hidden = active + waiting === 0;
+  els.processingIndicator.setAttribute?.("aria-pressed", String(state.processingFilter));
+  if (els.processingIndicatorText) {
+    els.processingIndicatorText.textContent = active > 0
+      ? `${active} traitement${active > 1 ? "s" : ""} en cours${waiting ? ` · ${waiting} en attente` : ""}`
+      : `${waiting} en attente de traitement`;
+  }
+}
+
+function renderProcessingLine(hash) {
+  const record = visibleProcessingRecord(hash);
+  if (!record) return null;
+  const isActive = record.status === "active";
+  const isCompleted = record.stage === "completed" && !isActive;
+  const isSkipped = record.stage === "skipped";
+  const isError = record.stage === "failed" || record.stage === "partial_failure";
+  const attempt = Number(record.attempt) || 0;
+  const maxAttempts = Number(record.maxAttempts) || 0;
+  const tone = isCompleted
+    ? "is-success"
+    : isError
+      ? "is-error"
+      : isSkipped
+        ? "is-warning"
+        : attempt > 1 && maxAttempts > 0 && PROCESSING_ATTEMPT_STAGES.has(record.stage)
+          ? "is-warning"
+          : "is-active";
+  const element = document.createElement(isSkipped || isError ? "button" : "div");
+  element.className = `processing-line ${tone}`;
+  element.dataset.hash = String(hash);
+  element.dataset.processingHash = String(hash);
+  if (element.tagName === "BUTTON" || element.type === "button") element.type = "button";
+  if (!isSkipped && !isError) element.setAttribute?.("aria-live", "polite");
+  const icon = document.createElement("span");
+  icon.className = "processing-icon";
+  icon.setAttribute?.("aria-hidden", "true");
+  icon.textContent = isActive ? "◌" : isCompleted ? "✓" : isError ? "⚠" : "!";
+  const label = document.createElement("span");
+  label.className = "processing-label";
+  if (isActive) {
+    const attemptText = attempt > 1 && maxAttempts > 0 && PROCESSING_ATTEMPT_STAGES.has(record.stage)
+      ? ` · Essai ${attempt}/${maxAttempts}`
+      : "";
+    label.textContent = `${processingStageLabel(record)}${attemptText}`;
+    const elapsed = document.createElement("span");
+    elapsed.className = "processing-elapsed";
+    elapsed.textContent = `· ${formatProcessingDuration(processingElapsedSeconds(record))}`;
+    element.append(icon, label, elapsed);
+  } else {
+    label.textContent = processingLineLabel(record);
+    element.append(icon, label);
+  }
+  if (isSkipped || isError) {
+    element.addEventListener("click", (event) => openDetails(hash, event.currentTarget));
+  }
+  return element;
 }
 
 function clearError() {
@@ -702,6 +962,7 @@ function activeFilterLabels() {
     labels.push(`État : ${quick?.label || STATUS_GROUPS[state.prefs.status] || state.prefs.status}`);
   }
   if (state.prefs.search.trim()) labels.push(`Recherche : ${state.prefs.search.trim()}`);
+  if (state.processingFilter) labels.push("Traitement automatique");
   if (state.prefs.category !== "all") labels.push(`Catégorie : ${state.prefs.category}`);
   if (state.prefs.tag !== "all") labels.push(`Tag : ${state.prefs.tag}`);
   if (state.prefs.tracker !== "all") {
@@ -816,9 +1077,13 @@ function filteredTorrents() {
   const filtered = state.torrents.filter((torrent) => {
     const meta = stateMeta(torrent);
     if (search && !String(torrent.name || "").toLocaleLowerCase("fr").includes(search)) return false;
-    if (state.prefs.status === "complete" && !isComplete(torrent)) return false;
-    if (state.prefs.status === "active" && !["downloading", "waiting", "checking", "sharing"].includes(meta.group)) return false;
-    if (!["all", "complete", "active"].includes(state.prefs.status) && meta.group !== state.prefs.status) return false;
+    // Le filtre « traitement automatique » fonctionne indépendamment des
+    // filtres de statut qBittorrent, qui excluraient les torrents en pause
+    // pendant leur rangement.
+    if (!state.processingFilter && state.prefs.status === "complete" && !isComplete(torrent)) return false;
+    if (!state.processingFilter && state.prefs.status === "active" && !["downloading", "waiting", "checking", "sharing"].includes(meta.group)) return false;
+    if (!state.processingFilter && !["all", "complete", "active"].includes(state.prefs.status) && meta.group !== state.prefs.status) return false;
+    if (state.processingFilter && !visibleProcessingRecord(torrent.hash)) return false;
     if (state.prefs.category !== "all" && String(torrent.category || "") !== state.prefs.category) return false;
     if (state.prefs.tag !== "all" && !normalizeTags(torrent.tags).includes(state.prefs.tag)) return false;
     if (state.prefs.tracker === "__none__") {
@@ -975,6 +1240,8 @@ function renderRow(torrent) {
   const meta = stateMeta(torrent);
   const hash = torrent.hash;
   const busyText = state.rowBusy.get(hash);
+  const processingRecord = processingFor(hash);
+  const processingActive = processingRecord?.status === "active";
   const tr = document.createElement("tr");
   tr.dataset.hash = hash;
   if (busyText) tr.classList.add("is-busy");
@@ -985,7 +1252,7 @@ function renderRow(torrent) {
   const checkbox = document.createElement("input");
   checkbox.type = "checkbox";
   checkbox.checked = state.selected.has(hash);
-  checkbox.disabled = Boolean(busyText);
+  checkbox.disabled = Boolean(busyText) || Boolean(processingActive);
   checkbox.dataset.focusKey = "select";
   checkbox.setAttribute("aria-label", `Sélectionner ${torrent.name}`);
   checkbox.addEventListener("change", () => {
@@ -1019,6 +1286,8 @@ function renderRow(torrent) {
   }
   nameButton.addEventListener("click", (event) => openDetails(torrent.hash, event.currentTarget));
   nameTd.append(nameButton);
+  const processingLine = renderProcessingLine(hash);
+  if (processingLine) nameTd.append(processingLine);
 
   const stateTd = document.createElement("td");
   stateTd.dataset.label = "État";
@@ -1062,7 +1331,15 @@ function renderRow(torrent) {
   if (organize) organize.dataset.focusKey = "organize";
   if (forceShare) forceShare.dataset.focusKey = "force-share";
   remove.dataset.focusKey = "delete";
-  for (const control of [pauseOrResume, detail, organize, forceShare, remove].filter(Boolean)) control.disabled = Boolean(busyText);
+  // Pendant un traitement automatique, les mutations incompatibles sont
+  // désactivées ; les détails restent accessibles et la pause manuelle
+  // reste possible tant que le rangement n'a pas commencé à muter.
+  pauseOrResume.disabled = Boolean(busyText)
+    || (Boolean(processingActive) && processingBlocksTransfers(processingRecord));
+  detail.disabled = Boolean(busyText);
+  if (organize) organize.disabled = Boolean(busyText) || Boolean(processingActive);
+  if (forceShare) forceShare.disabled = Boolean(busyText) || Boolean(processingActive);
+  remove.disabled = Boolean(busyText) || Boolean(processingActive);
   actions.append(...[pauseOrResume, detail, organize, forceShare, remove].filter(Boolean));
   const inline = document.createElement("div");
   inline.className = "row-status";
@@ -1095,6 +1372,7 @@ function restoreTorrentRowFocus(record) {
 
 function torrentRowSignature(torrent) {
   const meta = stateMeta(torrent);
+  const processing = visibleProcessingRecord(torrent.hash);
   return JSON.stringify([
     String(torrent.hash || ""),
     String(torrent.name || ""),
@@ -1104,6 +1382,17 @@ function torrentRowSignature(torrent) {
     state.rowBusy.get(torrent.hash) || "",
     state.rowErrors.get(torrent.hash) || "",
     state.prefs.search,
+    processing
+      ? [
+          processing.stage,
+          processing.status,
+          processing.attempt || "",
+          processing.destinationLabel || "",
+          processing.startedAt || "",
+          processing.finishedAt || "",
+          processing.reason || "",
+        ]
+      : "",
   ]);
 }
 
@@ -1111,7 +1400,7 @@ function syncTorrentRowSelection(row, hash) {
   const checkbox = row.querySelector?.('input[type="checkbox"]');
   if (!checkbox) return;
   checkbox.checked = state.selected.has(hash);
-  checkbox.disabled = state.rowBusy.has(hash);
+  checkbox.disabled = state.rowBusy.has(hash) || processingFor(hash)?.status === "active";
 }
 
 function updateTorrentRowValues(row, torrent) {
@@ -1691,6 +1980,7 @@ function render() {
     : `${visible.length} affiché${visible.length > 1 ? "s" : ""} sur ${state.torrents.length}`;
   renderTrackerStats();
   renderSelection(rendered);
+  renderProcessingIndicator();
   renderRelinkButton();
   renderSortHeaders();
   updateDetails();
@@ -1814,6 +2104,7 @@ function applyDashboardPayload(payload) {
 }
 
 function applyTorrentPayload(payload) {
+  if (payload?.processing) applyProcessingPayload(payload.processing);
   const torrents = Array.isArray(payload?.torrents) ? payload.torrents : [];
   const signature = JSON.stringify(torrents);
   if (signature !== state.lastSignature) {
@@ -2204,6 +2495,10 @@ function endGlobalAction() {
 }
 
 async function runTorrentAction(hashes, action, options = {}) {
+  if (hashes.some((hash) => processingBlocksAction(hash, action))) {
+    showToast("Traitement automatique en cours — action indisponible pour ce torrent.");
+    return;
+  }
   state.actionRevision += 1;
   const busy = actionText(action);
   hashes.forEach((hash) => {
@@ -2340,6 +2635,94 @@ function openDetails(hash, trigger) {
   els.detailDialog.showModal();
 }
 
+const PROCESSING_DETAIL_STEPS = Object.freeze([
+  { key: "download", label: "Téléchargement terminé", stages: ["queued", "waiting_lock"] },
+  { key: "refresh", label: "Stockage actualisé", stages: ["refreshing_source"] },
+  { key: "identify", label: "Contenu identifié", stages: ["inventory", "analyzing"] },
+  { key: "rename", label: "Renommage effectué", stages: ["pausing", "renaming"] },
+  { key: "move", label: "Déplacement", stages: ["moving"] },
+  { key: "verify", label: "Vérification", stages: ["verifying", "rechecking"] },
+  { key: "force", label: "Partage forcé", stages: ["resuming"] },
+  { key: "jellyfin", label: "Actualisation Jellyfin", stages: ["refreshing_destination", "jellyfin"] },
+]);
+
+function renderProcessingDetail(record) {
+  if (!record) return null;
+  const section = document.createElement("section");
+  section.className = "detail-advanced processing-detail";
+  section.dataset.processingHash = String(record.hash || "");
+  const head = document.createElement("div");
+  head.className = "processing-detail-head";
+  const title = document.createElement("h3");
+  title.textContent = "Traitement automatique";
+  const total = document.createElement("span");
+  total.className = "processing-total-elapsed";
+  total.textContent = formatProcessingDuration(processingElapsedSeconds(record));
+  head.append(title, total);
+
+  const visited = new Set(Array.isArray(record.stages) ? record.stages : []);
+  if (record.status === "active" && record.stage) visited.add(record.stage);
+  const isTerminalFailure = ["failed", "partial_failure"].includes(record.stage);
+  const isSkipped = record.stage === "skipped";
+  const steps = document.createElement("ol");
+  steps.className = "processing-steps";
+  for (const step of PROCESSING_DETAIL_STEPS) {
+    let stepState = "pending";
+    if ((isTerminalFailure || isSkipped) && record.failedStage
+      && step.stages.includes(record.failedStage)) {
+      stepState = isSkipped ? "warning" : "error";
+    } else if (record.status === "active" && step.stages.includes(record.stage)) {
+      stepState = "active";
+    } else if (step.stages.some((stage) => visited.has(stage))) {
+      stepState = "done";
+    }
+    const item = document.createElement("li");
+    item.dataset.state = stepState;
+    const mark = document.createElement("span");
+    mark.className = "processing-step-mark";
+    mark.setAttribute?.("aria-hidden", "true");
+    mark.textContent = stepState === "done" ? "✓"
+      : stepState === "active" ? "◌"
+        : stepState === "error" ? "⚠"
+          : stepState === "warning" ? "!"
+            : "○";
+    const text = document.createElement("span");
+    text.textContent = step.key === "move" && record.destinationLabel
+      ? `Déplacement vers ${record.destinationLabel}`
+      : step.label;
+    item.append(mark, text);
+    steps.append(item);
+  }
+  section.append(head, steps);
+
+  const attempt = Number(record.attempt) || 0;
+  const maxAttempts = Number(record.maxAttempts) || 0;
+  if (attempt > 1 && maxAttempts > 0 && record.status === "active"
+    && PROCESSING_ATTEMPT_STAGES.has(record.stage)) {
+    const attemptLine = document.createElement("p");
+    attemptLine.className = "processing-reason";
+    attemptLine.textContent = `Essai ${attempt}/${maxAttempts} sur l’étape « ${processingStageLabel(record)} ».`;
+    section.append(attemptLine);
+  }
+  if ((isTerminalFailure || isSkipped) && record.reason) {
+    const reason = document.createElement("p");
+    reason.className = "processing-reason";
+    reason.textContent = String(record.reason);
+    section.append(reason);
+    const hint = document.createElement("p");
+    hint.className = "processing-reason";
+    if (isSkipped) {
+      hint.textContent = "Aucun rangement automatique n’a été effectué sur ce torrent. Vous pouvez le ranger manuellement depuis la liste.";
+    } else if (processingBlocksTransfers({ stage: record.failedStage })) {
+      hint.textContent = "Le torrent doit rester en pause — vérifiez son état avant de le reprendre manuellement.";
+    } else {
+      hint.textContent = "Vérifiez le montage et le stockage, corrigez le problème, puis relancez le traitement depuis le panneau Média ou la liste des torrents.";
+    }
+    section.append(hint);
+  }
+  return section;
+}
+
 function updateDetails() {
   if (!state.detailHash) return;
   const torrent = state.torrents.find((item) => item.hash === state.detailHash);
@@ -2456,6 +2839,16 @@ function updateDetails() {
       "Limite d'envoi mise à jour.",
     );
   });
+  const processingRecord = processingFor(torrent.hash);
+  const processingSection = renderProcessingDetail(processingRecord);
+  if (processingRecord?.status === "active") {
+    for (const control of actions.children || []) {
+      if (control.dataset?.focusKey === "toggle" && !processingBlocksTransfers(processingRecord)) continue;
+      control.disabled = true;
+    }
+    submit.disabled = true;
+    for (const input of form.querySelectorAll?.("input") || []) input.disabled = true;
+  }
   advanced.append(title, actions, form);
 
   const trackerSection = document.createElement("section");
@@ -2467,7 +2860,7 @@ function updateDetails() {
   tBody.textContent = "Chargement…";
   trackerSection.append(tTitle, tBody);
 
-  els.detailBody.replaceChildren(dl, trackerSection, advanced);
+  els.detailBody.replaceChildren(dl, ...(processingSection ? [processingSection] : []), trackerSection, advanced);
 
   const currentHash = torrent.hash;
   api(route(`/api/torrents/${currentHash}/trackers`), { cache: "no-store" }).then((data) => {
@@ -3561,6 +3954,7 @@ function scheduleSearchPreference(value) {
 function resetFilters() {
   window.clearTimeout(state.searchTimer);
   state.searchTimer = null;
+  state.processingFilter = false;
   state.prefs = { ...state.prefs, search: "", status: "all", category: "all", tag: "all", tracker: "all", sort: "default", direction: "asc" };
   resetTorrentWindow();
   savePrefs();
@@ -3599,6 +3993,11 @@ function bindEvents() {
   els.sortDirectionSelect?.addEventListener("change", () => updatePreference("direction", els.sortDirectionSelect.value));
   els.resetFilters.addEventListener("click", resetFilters);
   els.clearActiveFilters.addEventListener("click", resetFilters);
+  els.processingIndicator?.addEventListener("click", () => {
+    state.processingFilter = !state.processingFilter;
+    resetTorrentWindow();
+    render();
+  });
   els.autoRefreshToggle.addEventListener("change", () => {
     state.prefs.autoRefresh = els.autoRefreshToggle.checked;
     savePrefs();
