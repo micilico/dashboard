@@ -1109,10 +1109,31 @@ def organization_categories(plan: dict[str, Any]) -> list[str]:
     return sorted(categories)
 
 
+async def _torrents_fresh(qbit: Any) -> list[dict[str, Any]]:
+    """Read torrents bypassing the client TTL cache when it supports it.
+
+    Organization decisions (plan, revalidation, automatic verification) must
+    never be made on a snapshot up to a cache TTL old: a pause, resume or
+    location change performed moments earlier has to be visible. Clients
+    without a ``force`` parameter (older doubles) are called plainly.
+    """
+    torrents_method = qbit.torrents
+    try:
+        parameters = inspect.signature(torrents_method).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_force = "force" in parameters or any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+    if accepts_force:
+        return list(await torrents_method(force=True))
+    return list(await torrents_method())
+
+
 async def _load_organization_snapshot(
     qbit: Any,
 ) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
-    torrents = list(await qbit.torrents())
+    torrents = await _torrents_fresh(qbit)
     file_limit = asyncio.Semaphore(6)
 
     async def fetch_files(torrent_hash: str) -> list[dict[str, Any]]:
@@ -1582,7 +1603,7 @@ async def _wait_until_paused(qbit: Any, torrent_hash: str, timeout_seconds: floa
     """Wait for qBittorrent to finish stopping before path mutations."""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        torrents = await qbit.torrents()
+        torrents = await _torrents_fresh(qbit)
         torrent = next((item for item in torrents if str(item.get("hash") or "").lower() == torrent_hash), None)
         if torrent is None:
             raise QbitError(404, "Torrent introuvable après sa mise en pause.")

@@ -4,6 +4,7 @@ import os
 import tempfile
 import sys
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -24,7 +25,8 @@ from torrent_panel.main import (  # noqa: E402
     validate_hash,
     validate_magnet,
 )
-from torrent_panel.qbittorrent import AsyncTTLCache, QBittorrentClient, QbitConfig, QbitError  # noqa: E402
+from torrent_panel.qbittorrent import AsyncTTLCache, QBittorrentClient, QbitConfig, QbitError, _sanitize_torrent  # noqa: E402
+from torrent_panel.services.auto_organize import organize_completed_torrent  # noqa: E402
 from torrent_panel.routes import dashboard as dashboard_routes  # noqa: E402
 from torrent_panel.routes import torrents as torrent_routes  # noqa: E402
 from torrent_panel.services.monitoring import (
@@ -71,6 +73,7 @@ class FakeResponse:
 class FakeQbit:
     def __init__(self):
         self.calls = []
+        self.torrents_force_calls = 0
         self.torrents_payload = []
         self.trackers_payload = []
         self.categories_payload = {}
@@ -87,7 +90,9 @@ class FakeQbit:
             "uploadLimitBytes": 0,
         }
 
-    async def torrents(self):
+    async def torrents(self, *, force=False):
+        if force:
+            self.torrents_force_calls += 1
         return list(self.torrents_payload)
 
     async def transfer_info(self):
@@ -179,6 +184,95 @@ class FakeQbit:
 
     async def close(self):
         return None
+
+
+class AutoOrganizeFakeQbit(FakeQbit):
+    """FakeQbit that simulates qBittorrent confirmations for auto-organize.
+
+    ``set_location`` updates the effective save path, ``set_force_start``
+    flips ``forceStart`` and ``resume`` lands in ``forcedUP`` when forced,
+    ``recheck`` parks the torrent in ``checkingUP`` for a few polls.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.update_location = True
+        self.force_is_effective = True
+        self.recheck_start_delay_polls = 0
+        self.resume_response_lost = False
+        self.pause_fails_after_resume_loss = False
+        self.pause_requests_fail = False
+        self._checking_polls = 0
+        self._pending_recheck_polls = None
+
+    async def torrents(self, *, force=False):
+        if force:
+            self.torrents_force_calls += 1
+        payload = list(self.torrents_payload)
+        if self._pending_recheck_polls is not None:
+            self._pending_recheck_polls -= 1
+            if self._pending_recheck_polls <= 0:
+                self._pending_recheck_polls = None
+                self._checking_polls = 0
+                for torrent in payload:
+                    if torrent.get("state") in {"pausedUP", "stoppedUP"}:
+                        torrent["state"] = "checkingUP"
+        for torrent in payload:
+            if torrent.get("state") == "checkingUP":
+                self._checking_polls += 1
+                if self._checking_polls >= 3:
+                    torrent["state"] = "stoppedUP"
+        return payload
+
+    async def pause_many(self, hashes):
+        if self.pause_requests_fail:
+            self.calls.append(("pause", list(hashes)))
+            raise QbitError(502, "Réponse qBittorrent perdue.")
+        await super().pause_many(hashes)
+
+    async def set_location_many(self, hashes, location):
+        await super().set_location_many(hashes, location)
+        if self.update_location:
+            for torrent in self.torrents_payload:
+                if torrent.get("hash") in hashes:
+                    torrent["savePath"] = location
+
+    async def set_force_start_many(self, hashes, enabled):
+        await super().set_force_start_many(hashes, enabled)
+        if not self.force_is_effective:
+            return
+        for torrent in self.torrents_payload:
+            if torrent.get("hash") in hashes:
+                torrent["forceStart"] = enabled
+                torrent["force_start"] = enabled
+
+    async def resume_many(self, hashes):
+        await super().resume_many(hashes)
+        for torrent in self.torrents_payload:
+            if torrent.get("hash") not in hashes:
+                continue
+            if torrent.get("forceStart") is True:
+                torrent["state"] = "forcedUP"
+            elif float(torrent.get("progress") or 0) >= 1:
+                torrent["state"] = "uploading"
+            else:
+                torrent["state"] = "downloading"
+        if self.resume_response_lost:
+            if self.pause_fails_after_resume_loss:
+                self.pause_requests_fail = True
+            raise QbitError(502, "Réponse qBittorrent perdue après reprise.")
+
+    async def recheck_many(self, hashes):
+        await super().recheck_many(hashes)
+        if self.recheck_start_delay_polls:
+            # Accepted but not started yet: the torrent keeps its settled
+            # state for a while before entering checkingUP.
+            self._pending_recheck_polls = self.recheck_start_delay_polls
+            return
+        self._checking_polls = 0
+        for torrent in self.torrents_payload:
+            if torrent.get("hash") in hashes:
+                torrent["state"] = "checkingUP"
 
 
 class BackendTests(unittest.TestCase):
@@ -3310,6 +3404,269 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
         completed_again = manager.observe_torrents([{"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"}], allow_enqueue=True)
         self.assertEqual(completed_again, [])
 
+    async def test_processed_hash_is_persisted_at_enqueue_time(self):
+        _qbit, manager = self.build_manager()
+        manager.observe_torrents([{"hash": VALID_HASH, "name": "Movie", "progress": 0.5, "completionOn": 0, "category": "films"}], allow_enqueue=False)
+        manager.observe_torrents([{"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"}], allow_enqueue=True)
+        # The hash is already persisted before any workflow processing: it
+        # can never be re-enqueued, and a retry must not re-organize it.
+        persisted = json.loads(manager._config.state_path.read_text(encoding="utf-8"))
+        self.assertIn(VALID_HASH, persisted["processed"])
+        self.assertEqual(manager._pending_hashes, {VALID_HASH})
+
+    async def test_manual_retry_never_relaunches_automatic_organization(self):
+        _qbit, manager = self.build_manager()
+        manager._config = MediaAutomationConfig(
+            **{**manager._config.__dict__, "auto_organize_enabled": True, "auto_organize_qbit_root": "/home/micilico/downloads/qbittorrent"}
+        )
+        entry = manager._create_history_entry(
+            {"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films"}
+        )
+        entry["retry"] = {"full": True, "jellyfin": False}
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "global"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        with mock.patch(
+            "torrent_panel.services.media_automation.organize_completed_torrent",
+            new=mock.AsyncMock(return_value={"status": "organized", "reason": "should not run"}),
+        ) as organize_mock:
+            retried = await manager.retry(entry["id"], "full")
+        organize_mock.assert_not_called()
+        self.assertEqual(retried["organize"]["status"], "skipped")
+        self.assertIn("retry", retried["organize"]["result"])
+        self.assertEqual(retried["state"], "completed")
+
+    def _enable_auto_organize(self, manager, qbit):
+        manager._qbit = qbit
+        manager._config = MediaAutomationConfig(
+            **{
+                **manager._config.__dict__,
+                "auto_organize_enabled": True,
+                "auto_organize_qbit_root": "/home/micilico/downloads/qbittorrent",
+                "auto_organize_verify_timeout_seconds": 2.0,
+                "auto_organize_verify_poll_seconds": 0.01,
+                "auto_organize_resume_timeout_seconds": 1.0,
+            }
+        )
+
+    async def test_auto_organize_runs_before_rclone_and_jellyfin(self):
+        mount = Path(tempfile.mkdtemp())
+        library = mount / "qbittorrent"
+        library.mkdir(parents=True)
+        (library / "Dune.2021.1080p.MULTi.mkv").write_bytes(b"0123456789")
+        qbit, manager = self.build_manager(mount_path=str(mount))
+        qbit = AutoOrganizeFakeQbit()
+        self._enable_auto_organize(manager, qbit)
+        torrent = {
+            "hash": VALID_HASH,
+            "name": "Dune.2021.1080p.MULTi",
+            "state": "downloading",
+            "progress": 0.5,
+            "completionOn": 0,
+            "size": 10,
+            "remaining": 5,
+            "category": "films",
+            "savePath": "/home/micilico/downloads/qbittorrent",
+        }
+        qbit.torrents_payload = [torrent]
+        qbit.files_payload = {VALID_HASH: [{"name": "Dune.2021.1080p.MULTi.mkv", "size": 10}]}
+        calls = []
+
+        async def fake_refresh(**kwargs):
+            calls.append(("rclone", tuple(kwargs.get("dirs") or [])))
+
+        async def fake_mount(**kwargs):
+            calls.append(("mount",))
+
+        async def fake_scan(library_ids):
+            calls.append(("jellyfin", tuple(library_ids)))
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=False)
+        torrent.update({"state": "uploading", "progress": 1, "completionOn": 10, "remaining": 0})
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=True)
+        entries = await manager.process_pending_batch()
+        self.assertEqual(entries[0]["organize"]["status"], "success")
+        self.assertEqual(entries[0]["organize"]["organizeStatus"], "organized")
+        self.assertEqual(entries[0]["state"], "completed")
+        self.assertEqual(torrent["state"], "forcedUP")
+        self.assertEqual(torrent["savePath"], "/home/micilico/downloads/qbittorrent/Films")
+        # Source refresh happens before the plan, destination is refreshed
+        # after the move, and Jellyfin only runs after both.
+        self.assertEqual(calls[0], ("rclone", ("qbittorrent",)))
+        self.assertIn(("rclone", ("qbittorrent", "qbittorrent/Films")), calls)
+        self.assertEqual(calls[-1], ("jellyfin", ("lib-films",)))
+
+    async def test_organize_failure_is_not_masked_by_jellyfin_success(self):
+        mount = Path(tempfile.mkdtemp())
+        library = mount / "qbittorrent"
+        library.mkdir(parents=True)
+        (library / "Dune.2021.1080p.MULTi.mkv").write_bytes(b"0123456789")
+        _qbit, manager = self.build_manager(mount_path=str(mount))
+        qbit = AutoOrganizeFakeQbit()
+        qbit.fail_rename_old_paths = {"Dune.2021.1080p.MULTi.mkv"}
+        self._enable_auto_organize(manager, qbit)
+        torrent = {
+            "hash": VALID_HASH,
+            "name": "Dune.2021.1080p.MULTi",
+            "state": "downloading",
+            "progress": 0.5,
+            "completionOn": 0,
+            "size": 10,
+            "remaining": 5,
+            "category": "films",
+            "savePath": "/home/micilico/downloads/qbittorrent",
+        }
+        qbit.torrents_payload = [torrent]
+        qbit.files_payload = {VALID_HASH: [{"name": "Dune.2021.1080p.MULTi.mkv", "size": 10}]}
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=False)
+        torrent.update({"state": "uploading", "progress": 1, "completionOn": 10, "remaining": 0})
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=True)
+        entries = await manager.process_pending_batch()
+        self.assertEqual(entries[0]["organize"]["status"], "failed")
+        self.assertEqual(entries[0]["jellyfin"]["status"], "success")
+        self.assertEqual(entries[0]["state"], "partial_failure")
+        self.assertIn("Renommage", entries[0]["errorMessage"])
+        self.assertNotIn("resume", [call[0] for call in qbit.calls])
+        self.assertNotIn("force_start", [call[0] for call in qbit.calls])
+        alerts = manager.dashboard_alerts()
+        self.assertTrue(any(alert["code"] == f"media_{entries[0]['id']}" for alert in alerts))
+
+    async def test_pending_batch_survives_restart(self):
+        qbit, manager = self.build_manager()
+        manager.observe_torrents([{"hash": VALID_HASH, "name": "Movie", "progress": 0.5, "completionOn": 0, "category": "films"}], allow_enqueue=False)
+        manager.observe_torrents([{"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films", "state": "uploading"}], allow_enqueue=True)
+        persisted = json.loads(manager._config.state_path.read_text(encoding="utf-8"))
+        self.assertIn(VALID_HASH, persisted["pending"])
+
+        restarted = MediaAutomationManager(qbit, manager._config)
+        restarted._load_state()
+        self.assertEqual(restarted._pending_hashes, {VALID_HASH})
+        qbit.torrents_payload = [
+            {"hash": VALID_HASH, "name": "Movie", "progress": 1, "completionOn": 10, "category": "films", "state": "uploading"}
+        ]
+        await restarted.bootstrap()
+        self.assertEqual(restarted._pending_hashes, {VALID_HASH})
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            return {"scope": "global"}
+
+        restarted.refresh_rclone = fake_refresh
+        restarted.wait_for_mount = fake_mount
+        restarted.trigger_jellyfin_scan = fake_scan
+        entries = await restarted.process_pending_batch()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["state"], "completed")
+        persisted_after = json.loads(manager._config.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted_after["pending"], {})
+
+    async def test_fast_completion_between_polls_is_detected(self):
+        qbit, manager = self.build_manager()
+        existing = {"hash": "b" * 40, "name": "Backlog", "progress": 1, "completionOn": 5, "category": "films"}
+        qbit.torrents_payload = [existing]
+        await manager.bootstrap()
+        # Backlog completed before startup stays ignored after bootstrap.
+        self.assertEqual(manager.observe_torrents([existing], allow_enqueue=True), [])
+        # A torrent added and finished entirely between two polls is new.
+        fresh = {"hash": VALID_HASH, "name": "Fast", "progress": 1, "completionOn": int(time.time()), "category": "films"}
+        self.assertEqual(manager.observe_torrents([existing, fresh], allow_enqueue=True), [VALID_HASH])
+        self.assertEqual(manager.observe_torrents([existing, fresh], allow_enqueue=True), [])
+
+    async def test_absent_then_reappearing_old_torrent_is_not_a_new_completion(self):
+        qbit, manager = self.build_manager()
+        old_completion = int(manager._started_at) - 3600
+        old = {"hash": "b" * 40, "name": "Old", "progress": 1, "completionOn": old_completion, "category": "films"}
+        qbit.torrents_payload = [old]
+        await manager.bootstrap()
+        self.assertEqual(manager.observe_torrents([old], allow_enqueue=True), [])
+        # Temporarily absent from one poll: its known-completion entry is
+        # pruned, but that must not make its reappearance look like a brand
+        # new download — it was already seen, and it completed long before
+        # this manager started.
+        self.assertEqual(manager.observe_torrents([], allow_enqueue=True), [])
+        self.assertEqual(manager.observe_torrents([old], allow_enqueue=True), [])
+        # A never-seen torrent discovered already completed, but with a
+        # completionOn predating the manager start, is backlog too.
+        ancient = {"hash": VALID_HASH, "name": "Ancient", "progress": 1, "completionOn": old_completion, "category": "films"}
+        self.assertEqual(manager.observe_torrents([old, ancient], allow_enqueue=True), [])
+
+    async def test_auto_organize_updates_jellyfin_library_after_reclassification(self):
+        mount = Path(tempfile.mkdtemp())
+        release = mount / "qbittorrent" / "The.Show.S01.1080p"
+        release.mkdir(parents=True)
+        (release / "The.Show.S01E01.mkv").write_bytes(b"0123456789")
+        _qbit, manager = self.build_manager(mount_path=str(mount))
+        qbit = AutoOrganizeFakeQbit()
+        self._enable_auto_organize(manager, qbit)
+        torrent = {
+            "hash": VALID_HASH,
+            "name": "The.Show.S01.1080p",
+            "state": "downloading",
+            "progress": 0.5,
+            "completionOn": 0,
+            "size": 10,
+            "remaining": 5,
+            "category": "",  # no initial category: no Jellyfin library mapped
+            "savePath": "/home/micilico/downloads/qbittorrent",
+        }
+        qbit.torrents_payload = [torrent]
+        qbit.files_payload = {VALID_HASH: [{"name": "The.Show.S01.1080p/The.Show.S01E01.mkv", "size": 10}]}
+        scanned = []
+
+        async def fake_refresh(**kwargs):
+            return None
+
+        async def fake_mount(**kwargs):
+            return None
+
+        async def fake_scan(library_ids):
+            scanned.append(tuple(library_ids))
+            return {"scope": "targeted"}
+
+        manager.refresh_rclone = fake_refresh
+        manager.wait_for_mount = fake_mount
+        manager.trigger_jellyfin_scan = fake_scan
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=False)
+        torrent.update({"state": "uploading", "progress": 1, "completionOn": 10, "remaining": 0})
+        manager.observe_torrents(qbit.torrents_payload, allow_enqueue=True)
+        entries = await manager.process_pending_batch()
+        self.assertEqual(entries[0]["organize"]["organizeStatus"], "organized")
+        self.assertEqual(entries[0]["jellyfin"]["library"], "lib-series")
+        self.assertEqual(scanned, [("lib-series",)])
+        self.assertEqual(torrent["savePath"], "/home/micilico/downloads/qbittorrent/Series")
+
     async def test_groups_multiple_completions_into_single_batch(self):
         mount = str(Path(tempfile.mkdtemp()))
         _qbit, manager = self.build_manager(mount_path=mount)
@@ -3409,6 +3766,336 @@ class MediaAutomationTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         self.assertEqual(dirs, ["films/Movie"])
+
+
+class AutoOrganizeTests(unittest.IsolatedAsyncioTestCase):
+    QBIT_ROOT = "/home/micilico/downloads/qbittorrent"
+
+    def build(self, *, torrent_overrides=None, mount_files=None):
+        mount = Path(tempfile.mkdtemp())
+        library = mount / "qbittorrent"
+        library.mkdir(parents=True)
+        qbit = AutoOrganizeFakeQbit()
+        torrent = {
+            "hash": VALID_HASH,
+            "name": "Dune.2021.1080p.MULTi",
+            "state": "uploading",
+            "progress": 1,
+            "size": 10,
+            "remaining": 0,
+            "category": "",
+            "savePath": self.QBIT_ROOT,
+        }
+        torrent.update(torrent_overrides or {})
+        qbit.torrents_payload = [torrent]
+        qbit.files_payload = {VALID_HASH: [{"name": "Dune.2021.1080p.MULTi.mkv", "size": 10}]}
+        for relative, content in (mount_files or {}).items():
+            path = library / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        if mount_files is None:
+            (library / "Dune.2021.1080p.MULTi.mkv").write_bytes(b"0123456789")
+        refresh_calls = []
+
+        async def fake_refresh(**kwargs):
+            refresh_calls.append(kwargs)
+
+        return mount, qbit, torrent, refresh_calls, fake_refresh
+
+    async def run_wrapper(self, qbit, torrent, fake_refresh, *, snapshot=None, mount_root="", recheck=False, metadata_resolver=None, verify_timeout=2.0):
+        return await organize_completed_torrent(
+            qbit,
+            VALID_HASH,
+            snapshot_torrent=snapshot,
+            organize_lock=asyncio.Lock(),
+            qbit_root=self.QBIT_ROOT,
+            mount_root=mount_root,
+            metadata_resolver=metadata_resolver,
+            recheck=recheck,
+            refresh_rclone=fake_refresh,
+            verify_timeout_seconds=verify_timeout,
+            verify_poll_seconds=0.01,
+            resume_timeout_seconds=1.0,
+        )
+
+    def test_sanitized_torrent_exposes_force_start(self):
+        sanitized = _sanitize_torrent(
+            {"hash": VALID_HASH, "name": "Movie", "state": "forcedUP", "force_start": True}
+        )
+        self.assertIsNotNone(sanitized)
+        self.assertTrue(sanitized["forceStart"])
+
+    async def test_organizes_then_confirms_forced_sharing(self):
+        mount, qbit, torrent, refresh_calls, fake_refresh = self.build()
+        snapshot = dict(torrent)
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=snapshot, mount_root=str(mount))
+        self.assertEqual(result["status"], "organized")
+        self.assertEqual(result["targetPath"], f"{self.QBIT_ROOT}/Films")
+        self.assertEqual(torrent["state"], "forcedUP")
+        self.assertTrue(torrent["forceStart"])
+        self.assertEqual(torrent["savePath"], f"{self.QBIT_ROOT}/Films")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertLess(call_kinds.index("pause"), call_kinds.index("rename_file"))
+        self.assertLess(call_kinds.index("rename_file"), call_kinds.index("set_location"))
+        self.assertLess(call_kinds.index("set_location"), call_kinds.index("force_start"))
+        self.assertLess(call_kinds.index("force_start"), call_kinds.index("resume"))
+        # Only the pre-plan source refresh happens in the wrapper; the
+        # post-move source+destination refresh is done once by the media
+        # workflow rclone step from the returned dirs.
+        self.assertEqual([call["dirs"] for call in refresh_calls], [["qbittorrent"]])
+        self.assertEqual(result["sourceDirs"], ["qbittorrent"])
+        self.assertEqual(result["destinationDirs"], ["qbittorrent/Films"])
+        self.assertEqual(result["kind"], "film")
+
+    async def test_recheck_completion_is_awaited_before_resume(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount), recheck=True
+        )
+        self.assertEqual(result["status"], "organized")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertIn("recheck", call_kinds)
+        self.assertLess(call_kinds.index("recheck"), call_kinds.index("force_start"))
+        self.assertEqual(torrent["state"], "forcedUP")
+
+    async def test_cleanup_collision_is_skipped_without_any_trash(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build(
+            torrent_overrides={
+                "name": "Tiny.Bookshop.v1.1.6-TENOKE",
+                "size": 14,
+            },
+            mount_files={
+                "Tiny.Bookshop.v1.1.6-TENOKE/TinyBookshop.exe": b"x" * 10,
+                "Tiny.Bookshop.v1.1.6-TENOKE/tenoke-tiny.bookshop.v1.1.6.nfo": b"info",
+                "Jeux/Tiny.Bookshop.v1.1.6-TENOKE/tenoke-tiny.bookshop.v1.1.6.nfo": b"old!",
+            },
+        )
+        qbit.files_payload = {VALID_HASH: [
+            {"name": "Tiny.Bookshop.v1.1.6-TENOKE/TinyBookshop.exe", "size": 10},
+            {"name": "Tiny.Bookshop.v1.1.6-TENOKE/tenoke-tiny.bookshop.v1.1.6.nfo", "size": 4},
+        ]}
+        from torrent_panel.services import cloud_panel as cloud_panel_service
+
+        with mock.patch.object(cloud_panel_service, "arrange_batch", new=mock.AsyncMock()) as arrange_mock:
+            result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        arrange_mock.assert_not_called()
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "cleanup_required")
+        call_kinds = [call[0] for call in qbit.calls]
+        for forbidden in ("pause", "rename_file", "rename_folder", "set_location", "resume", "force_start"):
+            self.assertNotIn(forbidden, call_kinds)
+
+    async def test_unavailable_inventory_refuses_organization(self):
+        _mount, qbit, torrent, refresh_calls, fake_refresh = self.build()
+        missing_mount = str(Path(tempfile.mkdtemp()) / "does-not-exist")
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=missing_mount)
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "inventory_unavailable")
+        self.assertEqual(len(refresh_calls), 1)  # source refresh attempted first
+        call_kinds = [call[0] for call in qbit.calls]
+        for forbidden in ("pause", "rename_file", "set_location", "resume", "force_start"):
+            self.assertNotIn(forbidden, call_kinds)
+
+    async def test_manual_stop_during_debounce_is_respected(self):
+        mount, qbit, torrent, refresh_calls, fake_refresh = self.build()
+        snapshot = dict(torrent)  # seeding when completion was observed
+        torrent["state"] = "pausedUP"  # user paused during the debounce
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=snapshot, mount_root=str(mount))
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "manual_stop")
+        self.assertEqual(refresh_calls, [])
+        call_kinds = [call[0] for call in qbit.calls]
+        for forbidden in ("pause", "rename_file", "set_location", "resume", "force_start"):
+            self.assertNotIn(forbidden, call_kinds)
+
+    async def test_already_organized_forces_sharing_without_move(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build(
+            torrent_overrides={"savePath": f"{self.QBIT_ROOT}/Films"},
+            mount_files={"Films/Dune (2021)/Dune.2021.1080p.MULTi.mkv": b"0123456789"},
+        )
+        qbit.files_payload = {VALID_HASH: [{"name": "Dune (2021)/Dune.2021.1080p.MULTi.mkv", "size": 10}]}
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "already_organized")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("rename_file", call_kinds)
+        self.assertNotIn("set_location", call_kinds)
+        self.assertEqual(torrent["state"], "forcedUP")
+
+    async def test_unconfirmed_move_leaves_torrent_paused(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.update_location = False  # setLocation never becomes effective
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount), verify_timeout=0.3
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["code"].startswith("move_not_confirmed"))
+        self.assertEqual(torrent["state"], "stoppedUP")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("resume", call_kinds)
+        self.assertNotIn("force_start", call_kinds)
+
+    async def test_unconfirmed_forced_sharing_pauses_back(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.force_is_effective = False
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "partial_failure")
+        self.assertEqual(torrent["state"], "stoppedUP")
+        self.assertNotEqual(torrent.get("forceStart"), True)
+
+    async def test_resume_response_lost_pauses_back_and_verifies(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.resume_response_lost = True  # resume applied server-side, response lost
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "partial_failure")
+        self.assertIn("pause_verified", result["code"])
+        self.assertIn("laissé en pause (état vérifié)", result["reason"])
+        self.assertEqual(torrent["state"], "stoppedUP")
+
+    async def test_resume_response_lost_without_pause_confirmation_is_said(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.resume_response_lost = True
+        qbit.pause_fails_after_resume_loss = True
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "partial_failure")
+        self.assertIn("pause_unconfirmed", result["code"])
+        self.assertIn("non confirmée", result["reason"])
+        self.assertNotIn("laissé en pause (état vérifié)", result["reason"])
+        self.assertEqual(torrent["state"], "forcedUP")
+
+    async def test_delayed_recheck_start_is_awaited(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.recheck_start_delay_polls = 5  # accepted, starts only later
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount), recheck=True
+        )
+        self.assertEqual(result["status"], "organized")
+        self.assertEqual(torrent["state"], "forcedUP")
+
+    async def test_recheck_never_starting_leaves_torrent_paused(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.recheck_start_delay_polls = 10**9
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount),
+            recheck=True, verify_timeout=0.3,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("recheck_not_started", result["code"])
+        self.assertEqual(torrent["state"], "stoppedUP")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("resume", call_kinds)
+        self.assertNotIn("force_start", call_kinds)
+
+    async def test_manual_pause_during_metadata_resolution_aborts_before_apply(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+
+        class PausingResolver:
+            async def resolve(self, *args, **kwargs):
+                torrent["state"] = "pausedUP"  # user stops it mid-analysis
+                return {"confidence": "heuristic"}
+
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot={"hash": VALID_HASH, "name": torrent["name"], "state": "uploading"},
+            mount_root=str(mount), metadata_resolver=PausingResolver(),
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "manual_stop")
+        call_kinds = [call[0] for call in qbit.calls]
+        for forbidden in ("pause", "rename_file", "rename_folder", "set_location", "resume", "force_start"):
+            self.assertNotIn(forbidden, call_kinds)
+
+    async def test_unclassified_torrent_is_skipped_untouched(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build(
+            torrent_overrides={"name": "Unknown.Release"},
+            mount_files={"Unknown.Release.mkv": b"0123456789"},
+        )
+        qbit.files_payload = {VALID_HASH: [{"name": "Unknown.Release.mkv", "size": 10}]}
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "unclassified")
+        self.assertEqual(torrent["state"], "uploading")
+        call_kinds = [call[0] for call in qbit.calls]
+        for forbidden in ("pause", "rename_file", "set_location", "resume", "force_start"):
+            self.assertNotIn(forbidden, call_kinds)
+
+    async def test_ambiguous_metadata_is_skipped(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+
+        class AmbiguousResolver:
+            async def resolve(self, *args, **kwargs):
+                return {"confidence": "ambiguous"}
+
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount),
+            metadata_resolver=AmbiguousResolver(),
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["code"], "ambiguous_metadata")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("pause", call_kinds)
+        self.assertNotIn("force_start", call_kinds)
+
+    async def test_critical_reads_bypass_the_torrents_cache(self):
+        class CachingFakeQbit(AutoOrganizeFakeQbit):
+            """TTL-cache simulation: non-forced reads return the last snapshot."""
+
+            def __init__(self):
+                super().__init__()
+                self._cached = None
+                self.force_calls = 0
+
+            async def torrents(self, *, force=False):
+                if force:
+                    self.force_calls += 1
+                    fresh = await super().torrents(force=True)
+                    self._cached = [dict(item) for item in fresh]
+                elif self._cached is None:
+                    fresh = await super().torrents()
+                    self._cached = [dict(item) for item in fresh]
+                return list(self._cached)
+
+        mount, _qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit = CachingFakeQbit()
+        qbit.torrents_payload = _qbit.torrents_payload
+        qbit.files_payload = _qbit.files_payload
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        # With cached reads the verification would keep seeing the pre-move
+        # savePath and fail; forced reads make the whole flow succeed.
+        self.assertEqual(result["status"], "organized")
+        self.assertGreater(qbit.force_calls, 0)
+        self.assertEqual(torrent["state"], "forcedUP")
+
+    async def test_already_organized_recheck_failure_never_claims_a_pause(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build(
+            torrent_overrides={"savePath": f"{self.QBIT_ROOT}/Films"},
+            mount_files={"Films/Dune (2021)/Dune.2021.1080p.MULTi.mkv": b"0123456789"},
+        )
+        qbit.files_payload = {VALID_HASH: [{"name": "Dune (2021)/Dune.2021.1080p.MULTi.mkv", "size": 10}]}
+        qbit.recheck_start_delay_polls = 10**9
+        result = await self.run_wrapper(
+            qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount),
+            recheck=True, verify_timeout=0.3,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("recheck_not_started", result["code"])
+        # Nothing ever paused this torrent: the message must not claim it.
+        self.assertNotIn("laissé en pause", result["reason"])
+        self.assertIn("état du torrent inchangé", result["reason"])
+        self.assertEqual(torrent["state"], "uploading")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("pause", call_kinds)
+        self.assertNotIn("resume", call_kinds)
+        self.assertNotIn("force_start", call_kinds)
+
+    async def test_apply_failure_never_forces_sharing(self):
+        mount, qbit, torrent, _refresh_calls, fake_refresh = self.build()
+        qbit.fail_rename_old_paths = {"Dune.2021.1080p.MULTi.mkv"}
+        result = await self.run_wrapper(qbit, torrent, fake_refresh, snapshot=dict(torrent), mount_root=str(mount))
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["code"], "apply_failed")
+        self.assertEqual(torrent["state"], "stoppedUP")
+        call_kinds = [call[0] for call in qbit.calls]
+        self.assertNotIn("resume", call_kinds)
+        self.assertNotIn("force_start", call_kinds)
 
 
 class StorageSnapshotTests(unittest.IsolatedAsyncioTestCase):

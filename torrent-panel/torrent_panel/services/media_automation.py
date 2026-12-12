@@ -10,6 +10,7 @@ import os
 import posixpath
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,10 @@ import httpx
 from fastapi import HTTPException
 
 from ..config import (
+    AUTO_ORGANIZE_ENABLED,
+    AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS,
+    AUTO_ORGANIZE_VERIFY_POLL_SECONDS,
+    AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS,
     JELLYFIN_API_KEY,
     JELLYFIN_API_URL,
     JELLYFIN_LIBRARY_MAP,
@@ -34,7 +39,9 @@ from ..config import (
     MEDIA_AUTOMATION_STATE_PATH,
     MEDIA_MOUNT_PATH,
     MONITOR_HTTP_TIMEOUT_SECONDS,
+    ORGANIZER_RECHECK_ENABLED,
     PUBLIC_PREFIX,
+    QBIT_SAVE_PATH,
     RCLONE_RC_REFRESH_DIR,
     RCLONE_RC_REFRESH_URL,
     RCLONE_RC_TIMEOUT_SECONDS,
@@ -43,6 +50,7 @@ from ..config import (
 )
 from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
+from .auto_organize import organize_completed_torrent
 
 logger = logging.getLogger("torrent_panel.media_automation")
 
@@ -88,6 +96,15 @@ class MediaAutomationConfig:
     jellyfin_library_map: dict[str, str]
     jellyfin_global_fallback: bool
     rclone_rc_timeout_seconds: float = 20.0
+    # Automatic organization of just-completed torrents (see auto_organize).
+    # Disabled by default; existing constructions without these fields keep
+    # working because every field has a default.
+    auto_organize_enabled: bool = False
+    auto_organize_qbit_root: str = ""
+    auto_organize_recheck: bool = False
+    auto_organize_verify_timeout_seconds: float = 180.0
+    auto_organize_verify_poll_seconds: float = 2.0
+    auto_organize_resume_timeout_seconds: float = 30.0
 
 
 def build_media_automation_config() -> MediaAutomationConfig:
@@ -112,6 +129,12 @@ def build_media_automation_config() -> MediaAutomationConfig:
         jellyfin_api_key=JELLYFIN_API_KEY,
         jellyfin_library_map=parse_category_library_map(JELLYFIN_LIBRARY_MAP),
         jellyfin_global_fallback=JELLYFIN_GLOBAL_FALLBACK,
+        auto_organize_enabled=AUTO_ORGANIZE_ENABLED,
+        auto_organize_qbit_root=QBIT_SAVE_PATH,
+        auto_organize_recheck=ORGANIZER_RECHECK_ENABLED,
+        auto_organize_verify_timeout_seconds=max(0.0, AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS),
+        auto_organize_verify_poll_seconds=max(0.5, AUTO_ORGANIZE_VERIFY_POLL_SECONDS),
+        auto_organize_resume_timeout_seconds=max(0.0, AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS),
     )
 
 
@@ -122,12 +145,34 @@ class MediaAutomationError(Exception):
 
 
 class MediaAutomationManager:
-    def __init__(self, qbit: QBittorrentClient, config: MediaAutomationConfig) -> None:
+    def __init__(
+        self,
+        qbit: QBittorrentClient,
+        config: MediaAutomationConfig,
+        *,
+        organize_lock: asyncio.Lock | None = None,
+        metadata_resolver: Any | None = None,
+        inventory_cache: Any | None = None,
+    ) -> None:
         self._qbit = qbit
         self._config = config
+        # Shared with the manual organizer so an automatic run can never race
+        # a manual « Ranger la bibliothèque ». Optional for older callers.
+        self._organize_lock = organize_lock if organize_lock is not None else asyncio.Lock()
+        self._metadata_resolver = metadata_resolver
+        self._inventory_cache = inventory_cache
         self._processed_hashes: dict[str, dict[str, Any]] = {}
         self._history: list[dict[str, Any]] = []
         self._known_completion: dict[str, bool] = {}
+        # Every hash ever observed by this manager instance. Unlike
+        # _known_completion it is NOT pruned when a torrent temporarily
+        # disappears from a poll, so a reappearing old torrent can never be
+        # mistaken for a brand-new download (see observe_torrents).
+        self._seen_hashes: set[str] = set()
+        # Wall-clock start of this manager (refreshed in start()). Used to
+        # tell a completion that happened after startup from backlog whose
+        # completionOn predates it.
+        self._started_at = time.time()
         self._pending_hashes: set[str] = set()
         self._pending_torrents: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
@@ -141,7 +186,12 @@ class MediaAutomationManager:
         self._load_state()
         if not self._config.enabled:
             return
+        self._started_at = time.time()
         await self.bootstrap()
+        if self._pending_hashes:
+            # Restored from a previous run: process after the usual debounce
+            # instead of waiting for an unrelated future completion.
+            self._wake_event.set()
         self._monitor_task = asyncio.create_task(self._monitor_loop(), name="torrent-panel-media-monitor")
         self._worker_task = asyncio.create_task(self._worker_loop(), name="torrent-panel-media-worker")
 
@@ -177,15 +227,35 @@ class MediaAutomationManager:
         if isinstance(payload, dict):
             processed = payload.get("processed")
             history = payload.get("history")
+            pending = payload.get("pending")
             if isinstance(processed, dict):
                 self._processed_hashes = {str(key): value for key, value in processed.items() if isinstance(value, dict)}
             if isinstance(history, list):
                 self._history = [item for item in history if isinstance(item, dict)][-self._config.history_limit :]
+            if isinstance(pending, dict):
+                # Torrents enqueued before a restart keep their pending
+                # snapshot (taken at completion detection) so the workflow,
+                # including automatic organization, still runs for them.
+                self._pending_hashes = {
+                    str(key).lower()
+                    for key, value in pending.items()
+                    if isinstance(value, dict) and str(key)
+                }
+                self._pending_torrents = {
+                    str(key).lower(): dict(value)
+                    for key, value in pending.items()
+                    if isinstance(value, dict) and str(key)
+                }
 
     def _save_state(self) -> None:
         payload = {
             "processed": self._processed_hashes,
             "history": self._history[-self._config.history_limit :],
+            "pending": {
+                torrent_hash: self._pending_torrents[torrent_hash]
+                for torrent_hash in self._pending_hashes
+                if torrent_hash in self._pending_torrents
+            },
         }
         try:
             self._config.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,9 +277,38 @@ class MediaAutomationManager:
             completed = float(torrent.get("progress") or 0) >= 1 or int(torrent.get("completionOn") or 0) > 0
             previous = self._known_completion.get(torrent_hash)
             self._known_completion[torrent_hash] = completed
-            if not allow_enqueue or previous is None:
+            seen_before = torrent_hash in self._seen_hashes
+            self._seen_hashes.add(torrent_hash)
+            if not allow_enqueue:
                 continue
-            if completed and previous is False and torrent_hash not in self._processed_hashes:
+            # A hash first seen already-completed after a successful bootstrap
+            # baseline was added and finished between two polls: that is a
+            # real completion, not backlog (backlog hashes are baselined by
+            # bootstrap itself before the monitor loop starts). Two guards
+            # keep an old torrent that was merely absent from one poll (its
+            # _known_completion entry is pruned below) from looking new:
+            # it must never have been seen before by this manager, and its
+            # completionOn must not predate the manager's start (with a
+            # small tolerance for clock skew / poll cadence between the
+            # seedbox clock reporting completionOn and this process).
+            try:
+                completion_on = int(torrent.get("completionOn") or 0)
+            except (TypeError, ValueError):
+                completion_on = 0
+            freshness_tolerance = max(self._config.poll_seconds * 2.0, 60.0)
+            fresh_completion = (
+                completion_on > 0 and completion_on >= self._started_at - freshness_tolerance
+            )
+            newly_seen_completed = (
+                previous is None
+                and completed
+                and self._bootstrapped
+                and not seen_before
+                and fresh_completion
+            )
+            if previous is None and not newly_seen_completed:
+                continue
+            if completed and (previous is False or newly_seen_completed) and torrent_hash not in self._processed_hashes:
                 completed_now.append(torrent_hash)
                 self._processed_hashes[torrent_hash] = {
                     "completedAt": now_iso(),
@@ -220,6 +319,10 @@ class MediaAutomationManager:
         for stale_hash in list(self._known_completion.keys()):
             if stale_hash not in current_hashes:
                 del self._known_completion[stale_hash]
+        if allow_enqueue and not self._bootstrapped:
+            # First successful poll after a failed bootstrap: this snapshot is
+            # the baseline, so nothing in it counts as a new completion.
+            self._bootstrapped = True
         if completed_now:
             self._save_state()
             self._wake_event.set()
@@ -256,9 +359,12 @@ class MediaAutomationManager:
             self._pending_hashes.clear()
             batch_torrents = [self._pending_torrents.pop(item) for item in hashes if item in self._pending_torrents]
             entries = [self._create_history_entry(torrent) for torrent in batch_torrents]
+            snapshots_by_hash = {
+                str(torrent.get("hash") or "").lower(): dict(torrent) for torrent in batch_torrents
+            }
             refresh_dirs = self._refresh_dirs_for_torrents(batch_torrents)
             logger.info("Media automation: workflow lancé pour %d torrent(s), refresh dirs=%s", len(entries), refresh_dirs or ["(racine)"])
-            await self._run_full_workflow(entries, refresh_dirs)
+            await self._run_full_workflow(entries, refresh_dirs, snapshots_by_hash=snapshots_by_hash)
             self._save_state()
             return entries
 
@@ -272,6 +378,7 @@ class MediaAutomationManager:
             "completedAt": datetime.fromtimestamp(completed_at, tz=UTC).isoformat() if completed_at > 0 else now_iso(),
             "state": "pending",
             "stateLabel": "En attente",
+            "organize": {"status": "pending", "result": "En attente"},
             "rclone": {"status": "pending", "result": "En attente"},
             "mount": {"status": "pending", "result": "En attente"},
             "jellyfin": {"status": "pending", "result": "En attente", "library": self._library_for_category(str(torrent.get("category") or ""))},
@@ -320,14 +427,132 @@ class MediaAutomationManager:
             dirs.append(relative)
         return sorted(set(dirs))
 
-    async def _run_full_workflow(self, entries: list[dict[str, Any]], refresh_dirs: list[str] | None = None) -> None:
+    @staticmethod
+    def _organize_failure(entry: dict[str, Any]) -> str:
+        """Return the recorded automatic-organization failure reason, if any."""
+        step = entry.get("organize")
+        if not isinstance(step, dict):
+            return ""
+        if step.get("status") == "failed" or step.get("organizeStatus") in {"failed", "partial_failure"}:
+            return str(step.get("result") or "Rangement automatique en échec.")
+        return ""
+
+    async def _attempt_organize(
+        self,
+        entries: list[dict[str, Any]],
+        snapshots_by_hash: dict[str, dict[str, Any]] | None = None,
+        *,
+        allow_auto_organize: bool = True,
+    ) -> list[str]:
+        """Run the automatic organization once per entry, isolated per torrent.
+
+        Never called from a manual retry: ``allow_auto_organize=False`` keeps
+        any terminal organize outcome untouched and only marks still-pending
+        steps as skipped. Returns mount-relative dirs (source + destination)
+        to merge into the workflow rclone refresh.
+        """
+        refresh_dirs: list[str] = []
+        if not allow_auto_organize:
+            for entry in entries:
+                step = entry.get("organize")
+                if isinstance(step, dict) and step.get("status") in {"success", "failed", "skipped"}:
+                    continue
+                self._mark_step(
+                    entry,
+                    "organize",
+                    "skipped",
+                    "Rangement automatique non relancé lors d'un retry manuel.",
+                )
+            return refresh_dirs
+        if not self._config.auto_organize_enabled:
+            for entry in entries:
+                self._mark_step(entry, "organize", "skipped", "Rangement automatique désactivé.")
+            return refresh_dirs
+
+        organize_failed = False
+        for entry in entries:
+            torrent_hash = str(entry.get("torrentHash") or "").lower()
+            self._update_entry_state(entry, "organizing", "Rangement automatique")
+            try:
+                result = await organize_completed_torrent(
+                    self._qbit,
+                    torrent_hash,
+                    snapshot_torrent=(snapshots_by_hash or {}).get(torrent_hash),
+                    organize_lock=self._organize_lock,
+                    qbit_root=self._config.auto_organize_qbit_root,
+                    mount_root=self._config.mount_path,
+                    inventory_cache=self._inventory_cache,
+                    metadata_resolver=self._metadata_resolver,
+                    recheck=self._config.auto_organize_recheck,
+                    refresh_rclone=self.refresh_rclone,
+                    verify_timeout_seconds=self._config.auto_organize_verify_timeout_seconds,
+                    verify_poll_seconds=self._config.auto_organize_verify_poll_seconds,
+                    resume_timeout_seconds=self._config.auto_organize_resume_timeout_seconds,
+                )
+            except Exception as exc:  # isolate: one torrent never breaks the batch
+                logger.exception("Media automation: auto-organize crashed for %s", torrent_hash[:8])
+                result = {
+                    "status": "failed",
+                    "reason": sanitize_error_message(str(exc)),
+                    "code": "unexpected_error",
+                }
+            status = str(result.get("status") or "failed")
+            step_status = {"organized": "success", "already_organized": "success", "skipped": "skipped"}.get(
+                status, "failed"
+            )
+            extra = {
+                "organizeStatus": status,
+                "code": str(result.get("code") or ""),
+                "targetPath": str(result.get("targetPath") or ""),
+            }
+            message = sanitize_error_message(str(result.get("reason") or "Rangement automatique terminé."))
+            self._mark_step(entry, "organize", step_status, message, **extra)
+            kind = str(result.get("kind") or "")
+            category_by_kind = {"film": "Films", "series": "Series", "game": "Jeux", "book": "Livres"}
+            if category_by_kind.get(kind):
+                # The torrent may have been reclassified (e.g. initial qbit
+                # category « films » but organized as a series): the Jellyfin
+                # scan must target the library of where the content landed.
+                jellyfin_step = entry.get("jellyfin")
+                if not isinstance(jellyfin_step, dict):
+                    jellyfin_step = {}
+                    entry["jellyfin"] = jellyfin_step
+                jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
+            for directory in list(result.get("sourceDirs") or []) + list(result.get("destinationDirs") or []):
+                if directory and directory not in refresh_dirs:
+                    refresh_dirs.append(str(directory))
+            if status in {"failed", "partial_failure"}:
+                organize_failed = True
+                entry["errorMessage"] = message
+        if organize_failed:
+            self._set_notification(
+                "Rangement automatique en échec — intervention manuelle requise",
+                "warning",
+                entry_id=entries[0]["id"],
+            )
+        return refresh_dirs
+
+    async def _run_full_workflow(
+        self,
+        entries: list[dict[str, Any]],
+        refresh_dirs: list[str] | None = None,
+        *,
+        snapshots_by_hash: dict[str, dict[str, Any]] | None = None,
+        allow_auto_organize: bool = True,
+    ) -> None:
         if not entries:
             return
         for entry in entries:
             self._update_entry_state(entry, "rclone_refresh", "Actualisation rclone")
             entry["retry"] = {"full": False, "jellyfin": False}
         self._set_notification("Téléchargement terminé — actualisation des médias…", entry_id=entries[0]["id"])
-        rclone_ok = await self._attempt_rclone(entries, refresh_dirs)
+        organize_dirs = await self._attempt_organize(
+            entries, snapshots_by_hash, allow_auto_organize=allow_auto_organize
+        )
+        merged_dirs = refresh_dirs
+        if organize_dirs:
+            merged_dirs = sorted(set(refresh_dirs or []) | set(organize_dirs))
+        rclone_ok = await self._attempt_rclone(entries, merged_dirs)
         if not rclone_ok:
             return
         mount_ok = await self._attempt_mount(entries)
@@ -390,6 +615,7 @@ class MediaAutomationManager:
             try:
                 targets = sorted({entry["jellyfin"]["library"] for entry in entries if entry["jellyfin"]["library"]})
                 scan_result = await self.trigger_jellyfin_scan(targets)
+                organize_failed = False
                 for entry in entries:
                     library = entry["jellyfin"]["library"] or ("global" if scan_result["scope"] == "global" else "")
                     self._mark_step(
@@ -402,15 +628,33 @@ class MediaAutomationManager:
                         scope=scan_result["scope"],
                     )
                     entry["retry"] = {"full": False, "jellyfin": False}
-                    self._update_entry_state(entry, "completed", "Terminé")
-                self._set_notification("Bibliothèque Jellyfin actualisée", entry_id=entries[0]["id"])
+                    organize_error = self._organize_failure(entry)
+                    if organize_error:
+                        # A Jellyfin success must never mask an organization
+                        # failure: the entry stays in partial failure.
+                        organize_failed = True
+                        entry["errorMessage"] = organize_error
+                        self._update_entry_state(entry, "partial_failure", "Échec partiel")
+                    else:
+                        self._update_entry_state(entry, "completed", "Terminé")
+                if organize_failed:
+                    self._set_notification(
+                        "Scan Jellyfin lancé — rangement automatique en échec",
+                        "warning",
+                        entry_id=entries[0]["id"],
+                    )
+                else:
+                    self._set_notification("Bibliothèque Jellyfin actualisée", entry_id=entries[0]["id"])
                 return True
             except MediaAutomationError as exc:
                 last_error = exc.public_message
                 await asyncio.sleep(min(20, attempt * 2))
         for entry in entries:
             self._mark_step(entry, "jellyfin", "failed", last_error, attempts=self._config.max_jellyfin_retries, library=entry["jellyfin"]["library"])
-            entry["errorMessage"] = last_error
+            organize_error = self._organize_failure(entry)
+            entry["errorMessage"] = (
+                sanitize_error_message(f"{organize_error} ; {last_error}") if organize_error else last_error
+            )
             entry["retry"] = {"full": False, "jellyfin": True}
             self._update_entry_state(entry, "partial_failure", "Échec partiel")
         self._set_notification("Actualisation impossible — intervention requise", "warning", entry_id=entries[0]["id"])
@@ -599,7 +843,12 @@ class MediaAutomationManager:
                 entry["rclone"] = {"status": "pending", "result": "Nouvelle tentative demandée."}
                 entry["mount"] = {"status": "pending", "result": "En attente"}
                 entry["jellyfin"] = {"status": "pending", "result": "En attente", "library": entry.get("jellyfin", {}).get("library", "")}
-                await self._run_full_workflow([entry])
+                # The recorded organize outcome is preserved as-is: a manual
+                # retry must never relaunch the automatic organization. The
+                # hash was also already persisted in _processed_hashes when
+                # the completion was first enqueued, so it cannot re-enter
+                # the pending queue either.
+                await self._run_full_workflow([entry], allow_auto_organize=False)
             else:
                 self._update_entry_state(entry, "jellyfin_requested", "Scan Jellyfin demandé")
                 await self._attempt_jellyfin([entry])

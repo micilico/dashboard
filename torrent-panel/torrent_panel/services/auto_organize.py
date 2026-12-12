@@ -1,0 +1,839 @@
+"""Automatic organization of torrents that have just finished downloading.
+
+This wrapper is deliberately stricter than the manual « Ranger ce torrent »
+workflow:
+
+- it never runs a cleanup/trash operation (any collision needing one is a
+  skip, never a deletion);
+- it refuses to act when the rclone mount inventory is unavailable;
+- it waits for qBittorrent to confirm the move (location, owned paths and,
+  when requested, the end of the recheck) before resuming anything;
+- it only forces sharing once ``forceStart`` is confirmed active. On any
+  doubt the torrent is left (or put back) in pause for manual review.
+
+The plain ``apply_organization_plan`` used here keeps its historical
+contract: pause, rename through qBittorrent, set location, stay paused. The
+forced resume lives only in this module so the manual path is unchanged.
+Errors are isolated per torrent: this function returns a result dict and
+never raises for an expected failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import posixpath
+import re
+import time
+from typing import Any, Awaitable, Callable
+
+from ..qbittorrent import QbitError
+from .organizer import (
+    _CHECKING_STATES,
+    _is_complete,
+    _normalized_paths,
+    _normalize_qbit_root,
+    _path_key,
+    _torrents_fresh,
+    apply_organization_plan,
+    build_library_inventory,
+    build_organization_plan,
+)
+
+logger = logging.getLogger("torrent_panel.auto_organize")
+
+_ACTIVE_SEED_STATES = {"uploading", "stalledUP", "forcedUP", "queuedUP", "checkingUP"}
+_PAUSED_STATES = {"pausedUP", "pausedDL", "stoppedUP", "stoppedDL"}
+_COMPLETE_PAUSED_STATES = {"pausedUP", "stoppedUP"}
+_ABNORMAL_STATES = {"missingFiles", "error"}
+_SETTLED_STATES = _COMPLETE_PAUSED_STATES | _ACTIVE_SEED_STATES
+
+_REFRESH_TIMEOUT_SECONDS = 10.0
+
+
+def _sanitize_reason(message: str) -> str:
+    cleaned = re.sub(r"https?://\S+", "[url masquée]", str(message or ""))
+    cleaned = re.sub(r"[A-Fa-f0-9]{32,}", "[identifiant masqué]", cleaned)
+    return cleaned[:240] or "Erreur non détaillée."
+
+
+def _result(
+    status: str,
+    reason: str,
+    *,
+    torrent_hash: str = "",
+    name: str = "",
+    code: str = "",
+    source_dirs: list[str] | None = None,
+    destination_dirs: list[str] | None = None,
+    target_path: str = "",
+    **extra: Any,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": status,
+        "reason": _sanitize_reason(reason),
+        "hash": torrent_hash,
+        "name": name,
+        "sourceDirs": list(source_dirs or []),
+        "destinationDirs": list(destination_dirs or []),
+        "targetPath": target_path,
+    }
+    if code:
+        payload["code"] = code
+    payload.update(extra)
+    return payload
+
+
+def _state(torrent: dict[str, Any] | None) -> str:
+    return str((torrent or {}).get("state") or "")
+
+
+def _save_path(torrent: dict[str, Any] | None) -> str:
+    return str(
+        (torrent or {}).get("savePath") or (torrent or {}).get("save_path") or ""
+    ).rstrip("/")
+
+
+def _force_start_active(torrent: dict[str, Any] | None) -> bool:
+    if not torrent:
+        return False
+    value = torrent.get("forceStart", torrent.get("force_start"))
+    return value is True
+
+
+def _find_torrent(
+    torrents: list[dict[str, Any]], torrent_hash: str
+) -> dict[str, Any] | None:
+    for torrent in torrents:
+        if str(torrent.get("hash") or "").lower() == torrent_hash:
+            return torrent
+    return None
+
+
+async def _fetch_torrent(qbit: Any, torrent_hash: str) -> dict[str, Any] | None:
+    # Critical reads only: always bypass the client TTL cache so pauses,
+    # resumes, moves and rechecks performed moments ago are visible now.
+    return _find_torrent(await _torrents_fresh(qbit), torrent_hash)
+
+
+def _manual_stop(snapshot: dict[str, Any] | None, fresh: dict[str, Any] | None) -> bool:
+    """True when a user pause intervened between completion detection and now.
+
+    The snapshot is taken by the media automation when the completion is
+    first observed (start of the debounce window). A torrent that was
+    actively seeding then and is now paused/stopped was stopped by hand in
+    between: automatic organization must not override that decision.
+    """
+    if not snapshot:
+        return False
+    return _state(snapshot) in _ACTIVE_SEED_STATES and _state(fresh) in _PAUSED_STATES
+
+
+def _mount_relative_dir(path_value: str, qbit_root: str, mount_root: str) -> str:
+    """Translate a seedbox save/target path to a mount-relative refresh dir."""
+    root = _normalize_qbit_root(qbit_root)
+    anchor = posixpath.basename(root) if root else "qbittorrent"
+    path = posixpath.normpath(str(path_value or "").replace("\\", "/"))
+    mount = (
+        posixpath.normpath(str(mount_root or "").replace("\\", "/"))
+        if mount_root
+        else ""
+    )
+    if mount and (path == mount or path.startswith(mount + "/")):
+        relative = path[len(mount) :].lstrip("/")
+        return relative or anchor
+    if root and (path == root or path.startswith(root + "/")):
+        relative = path[len(root) :].lstrip("/")
+        return posixpath.join(anchor, relative) if relative else anchor
+    if path and not posixpath.isabs(path):
+        if path == ".":
+            return anchor
+        if path == anchor or path.startswith(anchor + "/"):
+            return path
+        return posixpath.join(anchor, path)
+    return anchor
+
+
+async def _wait_until_settled(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    timeout_seconds: float,
+    poll_seconds: float,
+) -> tuple[dict[str, Any] | None, str]:
+    """Wait for any in-flight recheck to finish. Returns (torrent, reason)."""
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    last: dict[str, Any] | None = None
+    while True:
+        last = await _fetch_torrent(qbit, torrent_hash)
+        if last is None:
+            return None, "not_found"
+        if _state(last) not in _CHECKING_STATES:
+            return last, ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return last, "checking_timeout"
+        await asyncio.sleep(min(poll_seconds, remaining))
+
+
+async def _verify_moved(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    expected_save_path: str,
+    expected_files: set[str],
+    timeout_seconds: float,
+    poll_seconds: float,
+    require_recheck_cycle: bool = False,
+    snapshot_torrent: dict[str, Any] | None = None,
+    manual_stop_applies: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Confirm qBittorrent actually moved the torrent before any resume.
+
+    Checks the effective save path, owned file paths, completeness, the end
+    of an optional recheck and the absence of an abnormal state. When
+    ``require_recheck_cycle`` is set, a checking state must actually be
+    observed before the settled state is accepted: a recheck request that
+    qBittorrent has accepted but not started yet still looks « complete and
+    paused », so merely seeing a settled torrent is not proof the cycle ran.
+    While waiting for that cycle to start, polling is tightened so a short
+    cycle is less likely to slip between two polls unobserved.
+    """
+    expected_keys = {_path_key(path) for path in expected_files}
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    last: dict[str, Any] | None = None
+    reason = "move_not_confirmed"
+    saw_checking = False
+    while True:
+        try:
+            last = await _fetch_torrent(qbit, torrent_hash)
+        except Exception:
+            reason = "verification_unavailable"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return last, reason
+            await asyncio.sleep(min(poll_seconds, remaining))
+            continue
+        if last is None:
+            return None, "not_found"
+        if manual_stop_applies and _manual_stop(snapshot_torrent, last):
+            return last, "manual_stop"
+        state = _state(last)
+        if state in _ABNORMAL_STATES:
+            return last, f"abnormal_state:{state}"
+        if state in _CHECKING_STATES:
+            saw_checking = True
+            reason = "checking_timeout"
+        elif require_recheck_cycle and not saw_checking:
+            reason = "recheck_not_started"
+        elif _save_path(last) != expected_save_path.rstrip("/"):
+            reason = "save_path_mismatch"
+        elif not _is_complete(last):
+            reason = "incomplete_after_move"
+        elif state not in _SETTLED_STATES:
+            reason = f"unexpected_state:{state or 'unknown'}"
+        else:
+            try:
+                payload = await qbit.files(torrent_hash)
+            except Exception:
+                reason = "files_unavailable"
+            else:
+                if {
+                    _path_key(path) for path in _normalized_paths(payload)
+                } == expected_keys:
+                    return last, ""
+                reason = "files_mismatch"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return last, reason
+        effective_poll = poll_seconds
+        if require_recheck_cycle and not saw_checking:
+            effective_poll = min(poll_seconds, 0.5)
+        await asyncio.sleep(min(effective_poll, remaining))
+
+
+async def _pause_and_verify(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    timeout_seconds: float,
+    poll_seconds: float,
+) -> bool:
+    """Pause the torrent, then verify the paused state is really effective.
+
+    A pause request whose response is lost may still have been applied by
+    qBittorrent, so the effective state is polled rather than trusting the
+    call outcome. Returns True only when a paused/stopped state is observed.
+    """
+    with contextlib.suppress(Exception):
+        await qbit.pause_many([torrent_hash])
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        try:
+            torrent = await _fetch_torrent(qbit, torrent_hash)
+        except Exception:
+            torrent = None
+        if torrent is not None and _state(torrent) in _PAUSED_STATES:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(poll_seconds, remaining))
+
+
+async def _resume_and_confirm_forced(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    expected_save_path: str,
+    timeout_seconds: float,
+    poll_seconds: float,
+) -> tuple[bool, str]:
+    """Resume with forced sharing and confirm it really became active.
+
+    On any doubt — including a network error whose server-side effect is
+    unknown, e.g. a resume that succeeded but whose response was lost — the
+    torrent is systematically paused again and that paused state verified
+    before reporting. The returned reason ends with ``pause_verified`` or
+    ``pause_unconfirmed`` so callers never claim a pause that was not seen.
+    """
+    reason = ""
+    try:
+        await qbit.set_force_start_many([torrent_hash], True)
+        await qbit.resume_many([torrent_hash])
+    except Exception as exc:
+        detail = (
+            exc.public_message
+            if isinstance(exc, QbitError)
+            else _sanitize_reason(str(exc))
+        )
+        reason = f"resume_failed:{detail}"
+    else:
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        reason = "forced_sharing_not_confirmed"
+        while True:
+            try:
+                torrent = await _fetch_torrent(qbit, torrent_hash)
+            except Exception:
+                reason = "forced_sharing_verification_unavailable"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(poll_seconds, remaining))
+                continue
+            if torrent is None:
+                reason = "not_found"
+                break
+            state = _state(torrent)
+            if state in _ABNORMAL_STATES:
+                reason = f"abnormal_state:{state}"
+                break
+            if (
+                state == "forcedUP"
+                and _force_start_active(torrent)
+                and _is_complete(torrent)
+                and _save_path(torrent) == expected_save_path.rstrip("/")
+            ):
+                return True, ""
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(poll_seconds, remaining))
+    paused = await _pause_and_verify(
+        qbit, torrent_hash, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+    )
+    return False, f"{reason};{'pause_verified' if paused else 'pause_unconfirmed'}"
+
+
+def _skip_reason_code(warning: dict[str, Any]) -> tuple[str, str]:
+    reason = str(warning.get("reason") or "")
+    lowered = reason.casefold()
+    if "corbeille" in lowered or "métadonnées" in lowered:
+        return "cleanup_required", reason
+    if "collision" in lowered:
+        return "collision", reason
+    if "ambigu" in lowered:
+        return "ambiguous_metadata", reason
+    if "introuvable" in lowered:
+        return "missing_files", reason
+    if "archive" in lowered or "exécutable" in lowered:
+        return "dangerous_content", reason
+    if "incomplet" in lowered:
+        return "incomplete", reason
+    return "unclassified", reason or "Film, série, jeu ou livre non identifié"
+
+
+async def _organize_locked(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    snapshot_torrent: dict[str, Any] | None,
+    qbit_root: str,
+    mount_root: str,
+    inventory_cache: Any | None,
+    metadata_resolver: Any | None,
+    recheck: bool,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None,
+    verify_timeout_seconds: float,
+    verify_poll_seconds: float,
+    resume_timeout_seconds: float,
+) -> dict[str, Any]:
+    if not qbit_root or not mount_root:
+        return _result(
+            "skipped",
+            "Racine qBittorrent ou montage média non configuré — rangement automatique refusé.",
+            torrent_hash=torrent_hash,
+            code="config_missing",
+        )
+    if refresh_rclone is None:
+        return _result(
+            "skipped",
+            "Actualisation rclone indisponible — rangement automatique refusé.",
+            torrent_hash=torrent_hash,
+            code="rclone_refresh_unavailable",
+        )
+
+    fresh = await _fetch_torrent(qbit, torrent_hash)
+    if fresh is None:
+        return _result(
+            "skipped",
+            "Torrent introuvable — rangement automatique ignoré.",
+            torrent_hash=torrent_hash,
+            code="not_found",
+        )
+    name = str(fresh.get("name") or "Torrent")
+
+    def skipped(reason: str, code: str, **extra: Any) -> dict[str, Any]:
+        return _result(
+            "skipped", reason, torrent_hash=torrent_hash, name=name, code=code, **extra
+        )
+
+    if _manual_stop(snapshot_torrent, fresh):
+        return skipped(
+            "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
+            "manual_stop",
+        )
+    if _state(fresh) in _ABNORMAL_STATES:
+        return skipped(
+            f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
+            "abnormal_state",
+        )
+    if _state(fresh) in _CHECKING_STATES:
+        settled, reason = await _wait_until_settled(
+            qbit,
+            torrent_hash,
+            timeout_seconds=verify_timeout_seconds,
+            poll_seconds=verify_poll_seconds,
+        )
+        if settled is None:
+            return skipped(
+                "Torrent introuvable — rangement automatique ignoré.", "not_found"
+            )
+        if reason:
+            return skipped(
+                "Vérification qBittorrent toujours en cours — rangement automatique ignoré.",
+                reason,
+            )
+        fresh = settled
+        name = str(fresh.get("name") or name)
+        if _manual_stop(snapshot_torrent, fresh):
+            return skipped(
+                "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
+                "manual_stop",
+            )
+        if _state(fresh) in _ABNORMAL_STATES:
+            return skipped(
+                f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
+                "abnormal_state",
+            )
+    if not _is_complete(fresh):
+        return skipped(
+            f"Torrent incomplet ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
+            "incomplete",
+        )
+
+    source_dir = _mount_relative_dir(_save_path(fresh), qbit_root, mount_root)
+    try:
+        await refresh_rclone(
+            dirs=[source_dir],
+            recursive=True,
+            async_run=False,
+            timeout_seconds=_REFRESH_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        detail = (
+            exc.public_message
+            if isinstance(exc, QbitError)
+            else _sanitize_reason(str(exc))
+        )
+        logger.warning(
+            "auto-organize[%s]: source refresh failed: %s", torrent_hash[:8], detail
+        )
+        return skipped(
+            "Actualisation rclone du dossier source impossible — rangement automatique ignoré.",
+            "rclone_refresh_failed",
+            source_dirs=[source_dir],
+        )
+
+    # The refresh above took time: re-validate before building the plan.
+    fresh = await _fetch_torrent(qbit, torrent_hash)
+    if fresh is None:
+        return skipped(
+            "Torrent introuvable — rangement automatique ignoré.",
+            "not_found",
+            source_dirs=[source_dir],
+        )
+    name = str(fresh.get("name") or name)
+    if _manual_stop(snapshot_torrent, fresh):
+        return skipped(
+            "Arrêt manuel pendant le délai de traitement — rangement automatique ignoré.",
+            "manual_stop",
+            source_dirs=[source_dir],
+        )
+    if _state(fresh) in _ABNORMAL_STATES:
+        return skipped(
+            f"État anormal ({_state(fresh)}) — rangement automatique ignoré.",
+            "abnormal_state",
+            source_dirs=[source_dir],
+        )
+    if _state(fresh) in _CHECKING_STATES or not _is_complete(fresh):
+        return skipped(
+            f"Torrent incomplet ou en vérification ({_state(fresh) or 'état inconnu'}) — rangement automatique ignoré.",
+            "incomplete",
+            source_dirs=[source_dir],
+        )
+    save_path_before_plan = _save_path(fresh)
+
+    try:
+        if inventory_cache is not None:
+            inventory = await inventory_cache.get(mount_root, qbit_root, force=True)
+        else:
+            inventory = await asyncio.to_thread(
+                build_library_inventory, mount_root, qbit_root
+            )
+    except Exception as exc:
+        logger.warning(
+            "auto-organize[%s]: inventory failed: %s",
+            torrent_hash[:8],
+            _sanitize_reason(str(exc)),
+        )
+        return skipped(
+            "Inventaire du montage indisponible — rangement automatique refusé.",
+            "inventory_unavailable",
+            source_dirs=[source_dir],
+        )
+    if inventory is None or not getattr(inventory, "available", False):
+        return skipped(
+            "Inventaire du montage indisponible — rangement automatique refusé.",
+            "inventory_unavailable",
+            source_dirs=[source_dir],
+        )
+
+    try:
+        plan = await build_organization_plan(
+            qbit,
+            qbit_root,
+            hashes=[torrent_hash],
+            mount_root=mount_root,
+            metadata_resolver=metadata_resolver,
+            inventory=inventory,
+        )
+    except QbitError as exc:
+        return _result(
+            "failed",
+            exc.public_message,
+            torrent_hash=torrent_hash,
+            name=name,
+            code="plan_failed",
+            source_dirs=[source_dir],
+        )
+
+    warnings_for_hash = [
+        warning
+        for warning in plan.get("warnings", [])
+        if str(warning.get("hash") or "").lower() == torrent_hash
+    ]
+    entries = [
+        entry
+        for entry in plan.get("entries", [])
+        if str(entry.get("hash") or "").lower() == torrent_hash
+    ]
+    already = [
+        entry
+        for entry in plan.get("alreadyOrganized", [])
+        if str(entry.get("hash") or "").lower() == torrent_hash
+    ]
+
+    # Hard rule for the automatic path: never delete/trash anything. A plan
+    # entry that needs a cleanup (sidecar collision) is a skip, and the
+    # cleanup operations are stripped before anything is applied.
+    if any(entry.get("cleanup") for entry in entries) or any(
+        "corbeille" in str(warning.get("reason") or "").casefold()
+        for warning in warnings_for_hash
+    ):
+        return skipped(
+            "Collision nécessitant un nettoyage — rangement automatique ignoré, aucune suppression effectuée.",
+            "cleanup_required",
+            source_dirs=[source_dir],
+        )
+
+    if already and not entries:
+        entry = dict(already[0])
+        moved = False
+    elif entries:
+        entry = dict(entries[0])
+        moved = True
+    else:
+        code, reason = (
+            _skip_reason_code(warnings_for_hash[0])
+            if warnings_for_hash
+            else (
+                "unclassified",
+                "Film, série, jeu ou livre non identifié",
+            )
+        )
+        return skipped(reason, code, source_dirs=[source_dir])
+
+    entry.pop("cleanup", None)
+    target_path = str(entry.get("targetPath") or "")
+    destination_dir = _mount_relative_dir(target_path, qbit_root, mount_root)
+    base_result: dict[str, Any] = {
+        "torrent_hash": torrent_hash,
+        "name": name,
+        "source_dirs": [source_dir],
+        "destination_dirs": [destination_dir],
+        "target_path": target_path,
+        "kind": str(entry.get("kind") or ""),
+    }
+
+    def unconfirmed_reason(phase: str) -> str:
+        # Only a torrent we actually moved was paused (apply confirms the
+        # pause before mutating). For an already-organized torrent nothing
+        # paused it on our behalf, so never claim a pause we did not verify.
+        if moved:
+            return f"{phase} — torrent laissé en pause, aucune reprise."
+        return f"{phase} — aucune reprise forcée effectuée, état du torrent inchangé."
+
+    # Inventory scan, manifest fetches and metadata resolution above can take
+    # a while: re-read the torrent state right before applying anything. A
+    # manual stop (or a location change) during plan construction must abort
+    # the automatic path instead of mutating files under the user's pause.
+    latest = await _fetch_torrent(qbit, torrent_hash)
+    if latest is None:
+        return skipped(
+            "Torrent introuvable — rangement automatique ignoré.",
+            "not_found",
+            source_dirs=[source_dir],
+        )
+    name = str(latest.get("name") or name)
+    if _manual_stop(snapshot_torrent, latest):
+        return skipped(
+            "Arrêt manuel pendant l'analyse — rangement automatique ignoré.",
+            "manual_stop",
+            source_dirs=[source_dir],
+        )
+    if _state(latest) in _ABNORMAL_STATES:
+        return skipped(
+            f"État anormal ({_state(latest)}) — rangement automatique ignoré.",
+            "abnormal_state",
+            source_dirs=[source_dir],
+        )
+    if _state(latest) in _CHECKING_STATES or not _is_complete(latest):
+        return skipped(
+            f"Torrent incomplet ou en vérification ({_state(latest) or 'état inconnu'}) — rangement automatique ignoré.",
+            "incomplete",
+            source_dirs=[source_dir],
+        )
+    if _save_path(latest) != save_path_before_plan:
+        return skipped(
+            "Emplacement du torrent modifié pendant l'analyse — rangement automatique ignoré.",
+            "location_changed",
+            source_dirs=[source_dir],
+        )
+
+    if moved:
+        # The recheck (when enabled) is triggered and explicitly awaited by
+        # this wrapper after the move is confirmed, instead of relying on
+        # apply_organization_plan reporting it as merely requested.
+        filtered_plan = {"entries": [entry], "warnings": plan.get("warnings", [])}
+        apply_result = await apply_organization_plan(qbit, filtered_plan, recheck=False)
+        if int(apply_result.get("organized") or 0) != 1 or int(
+            apply_result.get("failed") or 0
+        ):
+            failure = next(
+                (
+                    item
+                    for item in apply_result.get("results", [])
+                    if not item.get("success")
+                ),
+                {},
+            )
+            return _result(
+                "failed",
+                str(
+                    failure.get("error")
+                    or "Rangement automatique échoué — torrent laissé en pause."
+                ),
+                code="apply_failed",
+                **base_result,
+            )
+
+    # No post-move rclone refresh here: the caller (media workflow) refreshes
+    # the returned source + destination dirs right after this step, with its
+    # own retries. Refreshing twice from here was a redundant third rc call.
+    # For an already-organized torrent nothing paused it on our behalf, so a
+    # manual stop observed during verification must still abort everything.
+    verified, verify_reason = await _verify_moved(
+        qbit,
+        torrent_hash,
+        expected_save_path=target_path,
+        expected_files=set(entry.get("targetFiles") or []),
+        timeout_seconds=verify_timeout_seconds,
+        poll_seconds=verify_poll_seconds,
+        snapshot_torrent=snapshot_torrent,
+        manual_stop_applies=not moved,
+    )
+    if verify_reason == "manual_stop":
+        return skipped(
+            "Arrêt manuel pendant la vérification — rangement automatique ignoré.",
+            "manual_stop",
+            source_dirs=[source_dir],
+            destination_dirs=[destination_dir],
+        )
+    if verified is None or verify_reason:
+        return _result(
+            "failed",
+            unconfirmed_reason("Déplacement non confirmé par qBittorrent"),
+            code=f"move_not_confirmed:{verify_reason or 'unknown'}",
+            **base_result,
+        )
+
+    if recheck:
+        try:
+            await qbit.recheck_many([torrent_hash])
+        except Exception as exc:
+            detail = (
+                exc.public_message
+                if isinstance(exc, QbitError)
+                else _sanitize_reason(str(exc))
+            )
+            logger.warning(
+                "auto-organize[%s]: recheck request failed: %s",
+                torrent_hash[:8],
+                detail,
+            )
+            return _result(
+                "failed",
+                unconfirmed_reason("Revérification demandée mais non confirmée"),
+                code="recheck_request_failed",
+                **base_result,
+            )
+        verified, verify_reason = await _verify_moved(
+            qbit,
+            torrent_hash,
+            expected_save_path=target_path,
+            expected_files=set(entry.get("targetFiles") or []),
+            timeout_seconds=verify_timeout_seconds,
+            poll_seconds=verify_poll_seconds,
+            require_recheck_cycle=True,
+        )
+        if verified is None or verify_reason:
+            return _result(
+                "failed",
+                unconfirmed_reason("Revérification non confirmée par qBittorrent"),
+                code=f"move_not_confirmed:{verify_reason or 'unknown'}",
+                **base_result,
+            )
+
+    forced, resume_reason = await _resume_and_confirm_forced(
+        qbit,
+        torrent_hash,
+        expected_save_path=target_path,
+        timeout_seconds=resume_timeout_seconds,
+        poll_seconds=verify_poll_seconds,
+    )
+    if not forced:
+        if "pause_unconfirmed" in resume_reason:
+            reason = (
+                "Torrent rangé mais partage forcé non confirmé et remise en pause "
+                "non confirmée — vérifier manuellement l'état du torrent."
+            )
+        else:
+            reason = (
+                "Torrent rangé mais partage forcé non confirmé — torrent laissé "
+                "en pause (état vérifié)."
+            )
+        return _result(
+            "partial_failure",
+            reason,
+            code=f"forced_sharing:{resume_reason}",
+            **base_result,
+        )
+
+    return _result(
+        "already_organized" if not moved else "organized",
+        "Torrent déjà rangé — partage forcé activé."
+        if not moved
+        else "Torrent rangé — partage forcé activé.",
+        **base_result,
+    )
+
+
+async def organize_completed_torrent(
+    qbit: Any,
+    torrent_hash: str,
+    *,
+    snapshot_torrent: dict[str, Any] | None = None,
+    organize_lock: asyncio.Lock | None = None,
+    qbit_root: str = "",
+    mount_root: str = "",
+    inventory_cache: Any | None = None,
+    metadata_resolver: Any | None = None,
+    recheck: bool = False,
+    refresh_rclone: Callable[..., Awaitable[Any]] | None = None,
+    verify_timeout_seconds: float = 180.0,
+    verify_poll_seconds: float = 2.0,
+    resume_timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Organize one just-completed torrent, then force its sharing.
+
+    Always returns a result dict (errors are isolated per torrent and never
+    propagate, except cancellation).
+    """
+    normalized_hash = str(torrent_hash or "").lower()
+    lock_context = (
+        organize_lock if organize_lock is not None else contextlib.nullcontext()
+    )
+    try:
+        async with lock_context:
+            return await _organize_locked(
+                qbit,
+                normalized_hash,
+                snapshot_torrent=snapshot_torrent,
+                qbit_root=qbit_root,
+                mount_root=mount_root,
+                inventory_cache=inventory_cache,
+                metadata_resolver=metadata_resolver,
+                recheck=recheck,
+                refresh_rclone=refresh_rclone,
+                verify_timeout_seconds=max(0.0, verify_timeout_seconds),
+                verify_poll_seconds=max(0.01, verify_poll_seconds),
+                resume_timeout_seconds=max(0.0, resume_timeout_seconds),
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # isolate: one torrent must never break the batch
+        logger.exception("auto-organize[%s] crashed", normalized_hash[:8])
+        detail = (
+            exc.public_message
+            if isinstance(exc, QbitError)
+            else _sanitize_reason(str(exc))
+        )
+        return _result(
+            "failed",
+            detail,
+            torrent_hash=normalized_hash,
+            name=str((snapshot_torrent or {}).get("name") or "Torrent"),
+            code="unexpected_error",
+        )

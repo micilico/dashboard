@@ -176,6 +176,13 @@ ORGANIZER_RESUME_POLL_SECONDS = float(os.getenv("TORRENT_PANEL_ORGANIZER_RESUME_
 # fichiers est déjà à jour, une revérification ne sert qu'à relire tous les
 # fichiers sur le montage FUSE. Désactivée par défaut pour éviter cette I/O.
 ORGANIZER_RECHECK_ENABLED = os.getenv("TORRENT_PANEL_ORGANIZER_RECHECK_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+# Rangement automatique des torrents qui viennent de se terminer. Désactivé par
+# défaut : aucun rattrapage du backlog, seuls les téléchargements qui se
+# terminent après l'activation sont concernés (voir services/auto_organize.py).
+AUTO_ORGANIZE_ENABLED = os.getenv("TORRENT_PANEL_AUTO_ORGANIZE_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS = float(os.getenv("TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_TIMEOUT_SECONDS", "180"))
+AUTO_ORGANIZE_VERIFY_POLL_SECONDS = max(0.5, float(os.getenv("TORRENT_PANEL_AUTO_ORGANIZE_VERIFY_POLL_SECONDS", "2")))
+AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS = float(os.getenv("TORRENT_PANEL_AUTO_ORGANIZE_RESUME_TIMEOUT_SECONDS", "30"))
 LIBRARY_ORGANIZER_RUNS_PATH = Path(
     os.getenv(
         "TORRENT_PANEL_LIBRARY_ORGANIZER_RUNS_PATH",

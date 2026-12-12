@@ -79,6 +79,7 @@ def _sanitize_torrent(item: Any, torrent_hash: str | None = None) -> dict[str, A
         "downloadLimit": item.get("dl_limit", -1),
         "uploadLimit": item.get("up_limit", -1),
         "sequentialDownload": item.get("seq_dl", False),
+        "forceStart": bool(item.get("force_start", False)),
         "isPrivate": item.get("is_private", False),
     }
 

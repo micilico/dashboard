@@ -227,7 +227,18 @@ app.state.job_manager = JobManager(
     error_factory=_job_error,
 )
 app.state.section_hub = build_live_hub(app, app.state.job_manager)
-app.state.media_automation = MediaAutomationManager(app.state.qbit, build_media_automation_config())
+# Shared organizer dependencies, created before the media automation so its
+# automatic organization runs under the same lock/cache/resolver as manual.
+app.state.organize_lock = asyncio.Lock()
+app.state.library_inventory = LibraryInventoryCache(LIBRARY_INVENTORY_CACHE_TTL_SECONDS)
+app.state.metadata_resolver = MediaMetadataResolver()
+app.state.media_automation = MediaAutomationManager(
+    app.state.qbit,
+    build_media_automation_config(),
+    organize_lock=app.state.organize_lock,
+    metadata_resolver=app.state.metadata_resolver,
+    inventory_cache=app.state.library_inventory,
+)
 app.state.notifications = NotificationCenter(NOTIFICATION_STATE_PATH)
 app.state.auto_relink = AutoRelinkManager(
     app.state.qbit,
@@ -235,15 +246,12 @@ app.state.auto_relink = AutoRelinkManager(
     enabled=AUTO_RELINK_ENABLED,
     interval_seconds=AUTO_RELINK_INTERVAL_SECONDS,
 )
-app.state.organize_lock = asyncio.Lock()
 app.state.verified_resume = VerifiedResumeManager(
     app.state.qbit,
     ORGANIZER_RESUME_STATE_PATH,
     poll_seconds=ORGANIZER_RESUME_POLL_SECONDS,
 )
 app.state.organization_runs = OrganizationRunStore(LIBRARY_ORGANIZER_RUNS_PATH)
-app.state.library_inventory = LibraryInventoryCache(LIBRARY_INVENTORY_CACHE_TTL_SECONDS)
-app.state.metadata_resolver = MediaMetadataResolver()
 app.state.automation_rules = AutomationRuleStore(AUTOMATION_RULES_STATE_PATH)
 app.state.tracker_stats = TrackerStatsStore(
     TRACKER_STATS_STATE_PATH, persist_debounce_seconds=TRACKER_STATS_PERSIST_DEBOUNCE_SECONDS
