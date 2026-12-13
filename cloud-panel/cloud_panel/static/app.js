@@ -824,6 +824,35 @@ function renderSkeleton(container, variant, count = 3, options = {}) {
   }
 }
 
+function markContentLoaded(container, options = {}) {
+  if (!container) return;
+  if (window.DashboardDOM?.markContentLoaded) {
+    window.DashboardDOM.markContentLoaded(container, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  let wasBusy = false;
+  try {
+    wasBusy = typeof opts.wasBusy === "boolean"
+      ? opts.wasBusy
+      : (typeof container.getAttribute === "function"
+        ? container.getAttribute("aria-busy") === "true"
+        : container["aria-busy"] === "true");
+  } catch {
+    wasBusy = false;
+  }
+  try {
+    if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "false");
+  } catch { /* ignore */ }
+  if (!wasBusy) return;
+  const targets = opts.children ? Array.from(container.children || []) : [container];
+  targets.forEach((target) => {
+    try {
+      if (target?.classList?.add) target.classList.add("content-in");
+    } catch { /* ignore */ }
+  });
+}
+
 function renderFileSkeleton() {
   $("emptyState").hidden = true;
   $("paginationBar").hidden = true;
@@ -1152,8 +1181,8 @@ function renderFiles(options = {}) {
   if (viewToggle) viewToggle.setAttribute("aria-pressed", S.viewMode === "grid" ? "true" : "false");
   const hiddenToggle = $("btnHiddenToggle");
   if (hiddenToggle) hiddenToggle.setAttribute("aria-pressed", S.showHidden ? "true" : "false");
-  $("fileBody").setAttribute("aria-busy", "false");
-  grid?.setAttribute("aria-busy", "false");
+  markContentLoaded($("fileBody"));
+  markContentLoaded(grid);
   if (all.length === 0) {
     if (tableWrap) tableWrap.hidden = false;
     if (grid) grid.hidden = true;

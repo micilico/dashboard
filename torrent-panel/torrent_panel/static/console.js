@@ -124,10 +124,39 @@ function renderSkeleton(container, variant, count = 3, options = {}) {
   }
 }
 
+function markContentLoaded(container, options = {}) {
+  if (!container) return;
+  if (window.DashboardDOM?.markContentLoaded) {
+    window.DashboardDOM.markContentLoaded(container, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  let wasBusy = false;
+  try {
+    wasBusy = typeof opts.wasBusy === "boolean"
+      ? opts.wasBusy
+      : (typeof container.getAttribute === "function"
+        ? container.getAttribute("aria-busy") === "true"
+        : container["aria-busy"] === "true");
+  } catch {
+    wasBusy = false;
+  }
+  try {
+    if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "false");
+  } catch { /* ignore */ }
+  if (!wasBusy) return;
+  const targets = opts.children ? Array.from(container.children || []) : [container];
+  targets.forEach((target) => {
+    try {
+      if (target?.classList?.add) target.classList.add("content-in");
+    } catch { /* ignore */ }
+  });
+}
+
 function markPageLoaded() {
   state.pageLoaded = true;
   ["summaryGrid", "contentA", "contentB", "flowsGrid"].forEach((key) => {
-    els[key]?.setAttribute?.("aria-busy", "false");
+    markContentLoaded(els[key]);
   });
 }
 
@@ -1878,6 +1907,7 @@ function renderProcessing(payloadOverride) {
       setPageStatus,
       systemState,
       renderSkeleton,
+      markContentLoaded,
       showToast,
     });
   }

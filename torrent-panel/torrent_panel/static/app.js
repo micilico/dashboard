@@ -1709,6 +1709,35 @@ function renderSkeleton(container, variant, count = 3, options = {}) {
   }
 }
 
+function markContentLoaded(container, options = {}) {
+  if (!container) return;
+  if (typeof window !== "undefined" && window.DashboardDOM?.markContentLoaded) {
+    window.DashboardDOM.markContentLoaded(container, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  let wasBusy = false;
+  try {
+    wasBusy = typeof opts.wasBusy === "boolean"
+      ? opts.wasBusy
+      : (typeof container.getAttribute === "function"
+        ? container.getAttribute("aria-busy") === "true"
+        : container["aria-busy"] === "true");
+  } catch {
+    wasBusy = false;
+  }
+  try {
+    if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "false");
+  } catch { /* ignore */ }
+  if (!wasBusy) return;
+  const targets = opts.children ? Array.from(container.children || []) : [container];
+  targets.forEach((target) => {
+    try {
+      if (target?.classList?.add) target.classList.add("content-in");
+    } catch { /* ignore */ }
+  });
+}
+
 function createSystemState(type, title, message, options = {}) {
   if (window.DashboardDOM?.state) {
     return window.DashboardDOM.state({ type, title, message, compact: options.compact !== false });
@@ -1741,15 +1770,14 @@ function renderServices() {
       renderSkeleton(els.servicesGrid, "list-item", 4);
       return;
     }
-    els.servicesGrid.setAttribute("aria-busy", "false");
     els.servicesGrid.replaceChildren(createSystemState(
       "unavailable",
       "Services indisponibles",
       "Les statuts qBittorrent, Prowlarr, rclone et Jellyfin réapparaîtront à la prochaine synchronisation.",
     ));
+    markContentLoaded(els.servicesGrid);
     return;
   }
-  els.servicesGrid.setAttribute("aria-busy", "false");
   els.servicesGrid.replaceChildren(
     ...visibleServices.map((item) => {
       const link = document.createElement(item.action?.url ? "a" : "div");
@@ -1785,6 +1813,7 @@ function renderServices() {
       return link;
     }).slice(0, 4),
   );
+  markContentLoaded(els.servicesGrid);
 }
 
 function pushMetricHistory(key, value) {
@@ -1861,7 +1890,6 @@ function renderOverviewMetrics() {
       available: hasMetric("activeTorrents"),
     },
   ];
-  els.overviewMetrics.setAttribute("aria-busy", "false");
   els.overviewMetrics.replaceChildren(
     ...cards.map((card) => {
       const article = document.createElement("article");
@@ -1891,6 +1919,7 @@ function renderOverviewMetrics() {
       return article;
     }),
   );
+  markContentLoaded(els.overviewMetrics, { children: true });
 }
 
 function renderRecentActivity() {
@@ -1912,15 +1941,14 @@ function renderRecentActivity() {
       renderSkeleton(els.activityList, "list-item", 3);
       return;
     }
-    els.activityList.setAttribute("aria-busy", "false");
     els.activityList.replaceChildren(createSystemState(
       "empty",
       "Aucune activité récente",
       "Les événements de téléchargement, scan et stockage apparaîtront ici dès qu’ils seront disponibles.",
     ));
+    markContentLoaded(els.activityList);
     return;
   }
-  els.activityList.setAttribute("aria-busy", "false");
   els.activityList.replaceChildren(
     ...items.slice(0, 3).map((item) => {
       const article = document.createElement("article");
@@ -1941,6 +1969,7 @@ function renderRecentActivity() {
       return article;
     }),
   );
+  markContentLoaded(els.activityList);
 }
 
 function workflowBadge(status) {
@@ -2058,8 +2087,8 @@ function renderProcessingCard() {
       return;
     }
     counts.replaceChildren();
-    els.processingCardList.setAttribute("aria-busy", "false");
     list.replaceChildren();
+    markContentLoaded(els.processingCardList);
     if (els.processingCardEmpty) els.processingCardEmpty.hidden = false;
     if (els.processingCardSummary) els.processingCardSummary.textContent = "Données de traitement indisponibles.";
     return;
@@ -2080,7 +2109,6 @@ function renderProcessingCard() {
     chip("à vérifier", verify, "verify")
   );
   var items = Array.isArray(summary.items) ? summary.items.slice(0, 3) : [];
-  els.processingCardList.setAttribute("aria-busy", "false");
   list.replaceChildren(...items.map(function (item) {
     var li = document.createElement("li");
     li.className = "processing-card-item is-" + (item.category || "unknown");
@@ -2100,6 +2128,7 @@ function renderProcessingCard() {
     li.append(link);
     return li;
   }));
+  markContentLoaded(els.processingCardList);
   if (els.processingCardEmpty) els.processingCardEmpty.hidden = items.length > 0;
   if (els.processingCardSummary) {
     if (summary.enabled === false) els.processingCardSummary.textContent = "Automatisation désactivée : historique consultable.";

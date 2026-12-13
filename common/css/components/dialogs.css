@@ -4,7 +4,7 @@ dialog {
   transition: opacity var(--motion-transition) var(--ease-standard), transform var(--motion-transition) var(--ease-standard);
 }
 dialog[open] { opacity: 1; transform: none; }
-.dialog { width: min(480px, calc(100% - 32px)); max-height: min(90vh, 900px); max-height: min(90dvh, 900px); color: var(--text); padding: 0; border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-panel); border: 1px solid var(--border); }
+.dialog { width: min(480px, calc(100% - 32px)); max-height: min(90vh, 900px); max-height: min(90dvh, 900px); color: var(--text); padding: 0; border-radius: var(--radius-card); background: var(--surface); box-shadow: var(--shadow-panel), inset 0 1px var(--card-highlight); border: 1px solid var(--border); }
 .dialog::backdrop { background: var(--overlay-scrim); backdrop-filter: blur(8px); }
 .dialog form { display: grid; gap: var(--space-16); padding: var(--space-28); max-height: inherit; overflow-y: auto; }
 .dialog .dialog-actions { position: sticky; bottom: -28px; z-index: 1; margin: 0 -28px -28px; padding: 14px var(--space-28) var(--space-28); background: var(--surface); border-top: 1px solid var(--border); }

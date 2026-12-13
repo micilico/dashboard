@@ -417,8 +417,37 @@
     return wrap;
   }
 
+  function markContentLoaded(container, options) {
+    try {
+      if (ctx && typeof ctx.markContentLoaded === "function") {
+        ctx.markContentLoaded(container, options);
+        return;
+      }
+      var dashboardDom = null;
+      try { dashboardDom = root && root.DashboardDOM ? root.DashboardDOM : null; } catch (e) { dashboardDom = null; }
+      if (!dashboardDom && typeof window !== "undefined") dashboardDom = window.DashboardDOM || null;
+      if (dashboardDom && typeof dashboardDom.markContentLoaded === "function") {
+        dashboardDom.markContentLoaded(container, options);
+        return;
+      }
+    } catch (e) { /* repli manuel ci-dessous */ }
+    try {
+      if (!container) return;
+      var wasBusy = options && typeof options.wasBusy === "boolean"
+        ? options.wasBusy
+        : (typeof container.getAttribute === "function" ? container.getAttribute("aria-busy") === "true" : container["aria-busy"] === "true");
+      if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "false");
+      if (wasBusy && container.classList && typeof container.classList.add === "function") {
+        container.classList.add("content-in");
+      }
+    } catch (e) { /* conteneur non décorable : on ignore */ }
+  }
+
   function renderList() {
     if (!els.list) return;
+    var listWasBusy = typeof els.list.getAttribute === "function"
+      ? els.list.getAttribute("aria-busy") === "true"
+      : els.list["aria-busy"] === "true";
     els.list.setAttribute("aria-busy", String(!pageState.loaded && !pageState.loadFailed));
     if (!pageState.loaded && pageState.loadFailed) {
       var retry = makeElement("button", "button secondary", "Réessayer");
@@ -430,6 +459,7 @@
       var wrap = makeElement("div", "");
       wrap.append(errorNode, retry);
       els.list.replaceChildren(wrap);
+      markContentLoaded(els.list, { wasBusy: listWasBusy });
       return;
     }
     if (!pageState.loaded) {
@@ -454,6 +484,7 @@
           "Les nouveaux traitements apparaîtront ici dès leur détection."
         ));
       }
+      markContentLoaded(els.list, { wasBusy: listWasBusy });
       return;
     }
     var visible = visibleItems(pageState.items, pageState.filter, pageState.search);
@@ -463,9 +494,11 @@
         pageState.search ? "Aucun résultat pour cette recherche" : "Aucun traitement pour ce filtre",
         pageState.search ? "Essayez un autre nom de torrent." : "Choisissez un autre filtre ci-dessus."
       ));
+      markContentLoaded(els.list, { wasBusy: listWasBusy });
       return;
     }
     els.list.replaceChildren(...visible.map(renderRow));
+    markContentLoaded(els.list, { wasBusy: listWasBusy });
   }
 
   function renderSummary() {
@@ -490,7 +523,6 @@
       if (hint) node.append(makeElement("p", "muted", hint));
       return node;
     };
-    els.summary.setAttribute("aria-busy", "false");
     els.summary.replaceChildren(
       card("En cours", String(active), active ? countLabel(active, "traitement actif ou en attente", "traitements actifs ou en attente") : "rien en cours"),
       card("Terminés", String(completed), "dans la fenêtre chargée"),
@@ -501,6 +533,7 @@
         median.count ? countLabel(median.count, "mesure de succès", "mesures de succès") : "aucune mesure disponible"
       )
     );
+    markContentLoaded(els.summary);
     if (els.window) {
       var limitText = pageState.historyLimit ? " (historique limité à " + pageState.historyLimit + " entrées)" : "";
       els.window.textContent = countLabel(pageState.items.length, "traitement chargé", "traitements chargés") + limitText + ". Les plus récents d’abord, après les traitements en cours."
