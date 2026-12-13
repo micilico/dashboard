@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Form, Path as FP
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from common import error_detail
+from common.shell import BRAND_MARK_SVG
 
 from ..config import MOUNT_PATH, PUBLIC_PREFIX, SHARE_MAX_EXPIRY_DAYS, SHARE_PASSWORD_COOKIE_SECONDS
 from ..file_response import StreamingFileResponse
@@ -115,16 +116,18 @@ def _format_size(size_bytes: int) -> str:
     return f"{size_bytes:.1f} PB"
 
 
+# Aligné avec DASHBOARD_ICON_PATHS (dom.js) — garder les tracés synchronisés.
 _ICONS = {
-    "video": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="8.25"/><path d="M10 9.5v5l5-2.5z"/></svg>""",
-    "audio": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="8.25"/><path d="M12 8v8M8 10.5v3M16 10.5v3"/></svg>""",
-    "image": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M4 16l4-4 3 3 3-4 6 5"/></svg>""",
-    "pdf": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/><path d="M15 3v4h4"/></svg>""",
-    "archive": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5 8.5h14M5 8.5A2 2 0 0 1 3 6.5v-2A2 2 0 0 1 5 2.5h14a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2M5 8.5v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-9"/></svg>""",
-    "file": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M7.75 3.75h4.5l6 6v10.5a1 1 0 0 1-1 1H7.75a1 1 0 0 1-1-1V4.75a1 1 0 0 1 1-1z"/><path d="M12.25 3.75v6h6"/></svg>""",
+    "video": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="8.25"/><path d="M10 9.5v5l5-2.5z"/></svg>""",
+    "audio": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="8.25"/><path d="M12 8v8M8 10.5v3M16 10.5v3"/></svg>""",
+    "image": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M4 16l4-4 3 3 3-4 6 5"/></svg>""",
+    "pdf": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/><path d="M15 3v4h4"/></svg>""",
+    "archive": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M5 8.5h14M5 8.5A2 2 0 0 1 3 6.5v-2A2 2 0 0 1 5 2.5h14a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2M5 8.5v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-9"/></svg>""",
+    "file": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M7.75 3.75h4.5l6 6v10.5a1 1 0 0 1-1 1H7.75a1 1 0 0 1-1-1V4.75a1 1 0 0 1 1-1z"/><path d="M12.25 3.75v6h6"/></svg>""",
 }
 
-_SLICE_LOGO = """<svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><polygon points="18,14 41,14 50,30 27,30" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" opacity="0.7"/><polygon points="14,34 37,34 46,50 23,50" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/><polygon points="27,30 41,30 37,34 23,34" fill="currentColor" opacity="0.15"/></svg>"""
+# Marque unique définie dans common/shell.py (BRAND_MARK_SVG).
+_SLICE_LOGO = BRAND_MARK_SVG
 
 
 def _notice_card(title: str, message: str, variant: str = "error") -> str:
@@ -175,7 +178,7 @@ PASSWORD_FORM = _render_page(
 <form class="password-form" method="get">
 <label class="field-label" for="share-password">Mot de passe</label>
 <input id="share-password" type="password" name="password" required placeholder="Saisir le mot de passe">
-<button type="submit" class="btn form-submit"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Accéder au contenu</button>
+<button type="submit" class="btn form-submit"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Accéder au contenu</button>
 </form><div class="ft">Cloud &middot; Lien sécurisé</div></section>""",
 )
 
@@ -186,7 +189,7 @@ PASSWORD_WRONG = _render_page(
 <form class="password-form password-form-retry" method="get">
 <label class="field-label" for="share-password-retry">Mot de passe</label>
 <input id="share-password-retry" type="password" name="password" required placeholder="Saisir le mot de passe">
-<button type="submit" class="btn form-submit"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Réessayer</button>
+<button type="submit" class="btn form-submit"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Réessayer</button>
 </form><div class="ft">Cloud &middot; Lien sécurisé</div></section>""",
 )
 
@@ -200,7 +203,7 @@ _DOWNLOAD_BODY = """<div class="logo">""" + _SLICE_LOGO + """</div>
 {expires_row}
 <div class="mi"><div class="mi-lbl">Type</div><div class="mi-val">{file_type}</div></div>
 </div>
-<a href="{dl_url}" class="btn"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/></svg>Télécharger le fichier</a>
+<a href="{dl_url}" class="btn"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/></svg>Télécharger le fichier</a>
 <div class="ft">Cloud &middot; Lien sécurisé</div>"""
 
 def _download_page(filename: str, size: str, category: str, file_type: str, download_count: int, expires: str, dl_url: str) -> str:
@@ -298,7 +301,7 @@ def _folder_page(token: str, link: dict, listing: dict, password: Optional[str])
     if listing["items"]:
         rows = []
         for item in listing["items"]:
-            icon = _ICONS["file"] if not item["is_dir"] else '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/></svg>'
+            icon = _ICONS["file"] if not item["is_dir"] else '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/></svg>'
             open_url = _folder_url(token, item["path"], password=password_param)
             download_url = _folder_url(token, item["path"], dl=1, password=password_param)
             preview_url = _folder_url(token, item["path"], preview=1, password=password_param)
@@ -347,7 +350,7 @@ def _folder_page(token: str, link: dict, listing: dict, password: Optional[str])
         '<button type="button" class="btn folder-download js-download-folder"'
         ' data-folder-path="' + html.escape(listing["current_path"], quote=True) + '"'
         ' data-folder-name="' + html.escape(folder_name, quote=True) + '">'
-        '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">'
+        '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">'
         '<path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/></svg>'
         'Télécharger le dossier</button>'
         '<p class="folder-hint">Choisissez un dossier de destination : un sous-dossier « '
@@ -380,7 +383,7 @@ def _folder_page(token: str, link: dict, listing: dict, password: Optional[str])
         (
             '<section class="share-card folder-card">'
             '<div class="folder-head"><div class="folder-icon">'
-            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/></svg>'
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/></svg>'
             '</div><div class="folder-title"><h1>'
             + html.escape(link.get("filename") or "Dossier partage")
             + '</h1><p>Dossier partagé : navigation et téléchargement du dossier.</p></div></div>'

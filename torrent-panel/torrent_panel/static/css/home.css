@@ -61,6 +61,11 @@
   font-weight: 700;
 }
 
+.overview-title { transition: color var(--motion-base) var(--ease-standard); }
+.overview-title.is-warning { color: var(--warning-text); }
+.overview-title.is-danger { color: var(--danger-text); }
+.overview-title.is-muted { color: var(--muted); }
+
 .status-summary {
   max-width: 42rem;
   color: var(--muted);
@@ -84,6 +89,18 @@
   border-color: var(--warning-panel-border);
   background: var(--warning-panel);
   color: var(--warning-text);
+}
+
+.overview-badge.is-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.overview-badge.is-muted {
+  border-color: var(--border);
+  background: var(--neutral-soft);
+  color: var(--muted);
 }
 
 .overview-actions {
@@ -126,7 +143,7 @@
   height: 25px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -421,7 +438,7 @@
   height: 100%;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }

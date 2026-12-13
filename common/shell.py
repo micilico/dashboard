@@ -175,20 +175,25 @@ SHELL_DEFAULTS = {
 }
 
 
+# Marque « tranches » unique (partagée avec cloud routes/share.py).
+# Les traits sont en currentColor : la couleur vient du CSS (.brand-mark).
+BRAND_MARK_SVG = """<svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><polygon points="18,14 41,14 50,30 27,30" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round" opacity="0.7"/><polygon points="14,34 37,34 46,50 23,50" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/><polygon points="27,30 41,30 37,34 23,34" fill="currentColor" opacity="0.15"/></svg>"""
+
+
 def _brand() -> str:
-    return """        <div class="brand-block">
+    return (
+        """        <div class="brand-block">
           <a class="brand-mark" href="{brand_href}" aria-label="Retour a la vue d'ensemble">
-            <svg viewBox="0 0 64 64" aria-hidden="true">
-              <polygon points="18,14 41,14 50,30 27,30" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" opacity="0.7"/>
-              <polygon points="14,34 37,34 46,50 23,50" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round"/>
-              <polygon points="27,30 41,30 37,34 23,34" fill="var(--accent)" opacity="0.15"/>
-            </svg>
+            """
+        + BRAND_MARK_SVG
+        + """
           </a>
           <div class="brand-copy">
             <p class="eyebrow">Centre de contrôle</p>
             <p class="product-name">Dashboard</p>
           </div>
         </div>"""
+    )
 
 
 def _nav_link(item: NavItem, current: str, *, home_badge: bool = False) -> str:
@@ -197,7 +202,7 @@ def _nav_link(item: NavItem, current: str, *, home_badge: bool = False) -> str:
     if home_badge and item.key == "home":
         badge = '\n            <span id="navAlertCount" class="nav-count" hidden>0</span>'
     return f"""          <a id="{item.element_id}"{current_attr} href="{item.href}" data-shell-nav="{item.key}">
-            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24">{item.icon}</svg></span>
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{item.icon}</svg></span>
             <span class="nav-label">{item.label}</span>{badge}
           </a>"""
 
@@ -210,7 +215,7 @@ def _nav(current: str, *, home_badge: bool = False) -> str:
 {chr(10).join(primary)}
           <div class="nav-more">
             <button class="nav-more-toggle" type="button" aria-expanded="false" aria-controls="nav-more-panel" aria-label="Afficher les destinations secondaires">
-              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
               <span class="nav-label">Plus</span>
             </button>
             <div class="nav-more-panel" id="nav-more-panel" aria-hidden="true">
@@ -243,7 +248,7 @@ def _bottom_link(item: NavItem, current: str, *, home_badge: bool = False) -> st
     if home_badge and item.key == "home":
         badge = '\n            <span id="bottomNavAlertCount" class="nav-count" hidden>0</span>'
     return f"""          <a id="bottom{item.element_id[:1].upper()}{item.element_id[1:]}"{current_attr} href="{href}" data-shell-nav="{item.key}" data-bottom-nav="{item.key}">
-            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24">{item.icon}</svg></span>
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">{item.icon}</svg></span>
             <span class="nav-label">{label}</span>{badge}
           </a>"""
 
@@ -263,7 +268,7 @@ def _bottom_nav(current: str, *, home_badge: bool = False) -> str:
 {chr(10).join(primary)}
           <div class="nav-more bottom-nav-more">
             <button class="nav-more-toggle" type="button" aria-expanded="false" aria-controls="bottom-nav-more-panel" aria-label="Afficher les destinations secondaires"{plus_current}>
-              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
+              <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.01M12 12h.01M19 12h.01"></path></svg></span>
               <span class="nav-label">Plus</span>
             </button>
             <div class="nav-more-panel" id="bottom-nav-more-panel" aria-hidden="true">

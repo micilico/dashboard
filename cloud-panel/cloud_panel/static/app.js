@@ -94,7 +94,21 @@ function fileIcon(name, isDir) {
   if (["doc","docx","xls","xlsx","ppt","pptx","odt","ods"].includes(ext)) return "document";
   return "file";
 }
+function cloudIconSvg(name, { filled = false, size = 18 } = {}) {
+  const delegated = window.DashboardDOM?.iconSvg?.(name, { filled });
+  if (delegated) return delegated.replace("<svg ", `<svg width="${size}" height="${size}" `);
+  const icons = window.DashboardDOM?.icons;
+  const body = icons && Object.prototype.hasOwnProperty.call(icons, name) ? icons[name] : null;
+  if (!body) return "";
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="${filled ? "currentColor" : "none"}" stroke="currentColor" stroke-width="${filled ? "1" : "1.75"}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
+}
+
 function fileIconSVG(type) {
+  const known = ["folder", "video", "audio", "image", "pdf", "archive", "document", "file"];
+  const key = known.includes(type) ? type : "file";
+  const delegated = window.DashboardDOM?.iconSvg?.(key);
+  if (delegated) return delegated.replace("<svg ", '<svg width="18" height="18" ');
+  // Repli local aligné sur DASHBOARD_ICON_PATHS (dom.js) si le bundle commun est absent.
   const m = {
     folder: '<path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/>',
     video: '<circle cx="12" cy="12" r="8.25"/><path d="M10 9.5v5l5-2.5z"/>',
@@ -105,7 +119,7 @@ function fileIconSVG(type) {
     document: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/><path d="M15 3v4h4"/>',
     file: '<path d="M7.75 3.75h4.5l6 6v10.5a1 1 0 0 1-1 1H7.75a1 1 0 0 1-1-1V4.75a1 1 0 0 1 1-1z"/><path d="M12.25 3.75v6h6"/>',
   };
-  return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">${m[type] || m.file}</svg>`;
+  return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${m[key]}</svg>`;
 }
 
 // ── API ──
@@ -970,7 +984,7 @@ function makeRow(f, i) {
   // Fav
   const td4 = document.createElement("td");
   const fb = document.createElement("button"); fb.className = `fav-btn${S.favs.some(x => x.path === f.path) ? " active" : ""}`;
-  fb.setAttribute("aria-label", "Favori"); fb.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" stroke="currentColor" stroke-width="1"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></svg>';
+  fb.setAttribute("aria-label", "Favori"); fb.innerHTML = cloudIconSvg("star", { filled: true, size: 14 });
   fb.addEventListener("click", async (e) => { e.stopPropagation(); await toggleFav(tr._cloudItem || f); });
   td4.append(fb);
 
@@ -981,7 +995,7 @@ function makeRow(f, i) {
   more.setAttribute("aria-haspopup", "menu");
   more.setAttribute("aria-expanded", "false");
   more.setAttribute("aria-label", `Actions pour ${f.name}`);
-  more.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>';
+  more.innerHTML = cloudIconSvg("dots", { size: 18 });
   more.addEventListener("click", (e) => { e.stopPropagation(); openFileActionMenu(tr._cloudItem || f, e.currentTarget); });
   acts.append(more);
   td5.append(acts);
@@ -1496,7 +1510,18 @@ function menuItem(label, icon, action, options = {}) {
   if (options.href) item.href = options.href;
   else item.type = "button";
   if (options.download) item.setAttribute("download", options.download);
-  item.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><span>${label}</span>`;
+  const iconNode = window.DashboardDOM?.iconElement?.(icon);
+  if (iconNode) {
+    item.append(iconNode);
+  } else {
+    const fallbackIcon = document.createElement("span");
+    fallbackIcon.setAttribute("aria-hidden", "true");
+    fallbackIcon.innerHTML = cloudIconSvg(icon, { size: 18 });
+    item.append(fallbackIcon);
+  }
+  const labelNode = document.createElement("span");
+  labelNode.textContent = label;
+  item.append(labelNode);
   if (options.onIntent) {
     // Fire as soon as the user presses the item: the download then starts from
     // an already warmed mount instead of paying the cold open.
@@ -1533,7 +1558,7 @@ function openFileActionMenu(file, invoker) {
   invoker.setAttribute("aria-expanded", "true");
   const items = [];
   if (!file.is_dir) {
-    items.push(menuItem("Télécharger", '<path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/>', null, {
+    items.push(menuItem("Télécharger", "download", null, {
       href: downloadUrl(file.path),
       download: file.name,
       onIntent: () => {
@@ -1541,22 +1566,22 @@ function openFileActionMenu(file, invoker) {
         warmDownload(file.path);
       },
     }));
-    items.push(menuItem("Aperçu", '<circle cx="12" cy="12" r="8.25"/><path d="M12 8v4l3 3"/>', () => openPreview(file, invoker)));
-    if (isEditableText(file.name)) items.push(menuItem("Modifier", '<path d="M15.25 5.25 18.75 8.75M7.75 16.25l-1 2 2-1L16 10 14 8Z"/>', () => openEditor(file, invoker)));
+    items.push(menuItem("Aperçu", "preview", () => openPreview(file, invoker)));
+    if (isEditableText(file.name)) items.push(menuItem("Modifier", "edit", () => openEditor(file, invoker)));
   }
-  items.push(menuItem("Partager", '<path d="M13.5 10.5 10.5 13.5M8.5 15.5l-1.5 1.5a3 3 0 0 0 4.25 4.25l3-3a3 3 0 0 0 0-4.24M15.5 8.5l1.5-1.5a3 3 0 0 0-4.25-4.25l-3 3a3 3 0 0 0 0 4.24"/>', () => openShare(file, invoker)));
-  items.push(menuItem("Renommer", '<path d="M15.25 5.25 18.75 8.75M7.75 16.25l-1 2 2-1L16 10 14 8Z"/>', () => openRename(file, invoker)));
-  items.push(menuItem("Copier", '<path d="M9 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM15 4a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v10"/>', () => copyToClipboard([file])));
-  items.push(menuItem("Dupliquer", '<path d="M9 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM15 4a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v10"/>', async () => {
+  items.push(menuItem("Partager", "share", () => openShare(file, invoker)));
+  items.push(menuItem("Renommer", "edit", () => openRename(file, invoker)));
+  items.push(menuItem("Copier", "copy", () => copyToClipboard([file])));
+  items.push(menuItem("Dupliquer", "copy", async () => {
     const src = file.path.split("/").slice(0, -1).join("/");
     await copyItems([file], src);
   }));
-  items.push(menuItem("Sélectionner", '<path d="M9 11.5 11 13.5 15.5 8.5"/><rect x="4" y="4" width="16" height="16" rx="3"/>', () => toggleSelect(file)));
-  items.push(menuItem("Propriétés", '<circle cx="12" cy="12" r="8.25"/><path d="M12 11v5M12 8h.01"/>', () => openProperties(file, invoker)));
+  items.push(menuItem("Sélectionner", "check-square", () => toggleSelect(file)));
+  items.push(menuItem("Propriétés", "info", () => openProperties(file, invoker)));
   if (file.is_dir) {
-    items.push(menuItem("Dossier navigable", '<path d="M3.75 6.75a2 2 0 0 1 2-2H10l2 2.5h6.25a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5.75a2 2 0 0 1-2-2z"/><path d="M13.5 10.5 10.5 13.5M8.5 15.5l-1.5 1.5a3 3 0 0 0 4.25 4.25l3-3a3 3 0 0 0 0-4.24"/>', () => openShare(file, invoker)));
+    items.push(menuItem("Dossier navigable", "folder-share", () => openShare(file, invoker)));
   }
-  items.push(menuItem("Supprimer", '<path d="M5 7.75h14M9 7.75V5.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2.25M19 7.75v11a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 18.75V7.75"/>', () => openDelete(file, invoker), { danger: true }));
+  items.push(menuItem("Supprimer", "trash", () => openDelete(file, invoker), { danger: true }));
   menu.replaceChildren(...items);
   const rect = invoker.getBoundingClientRect();
   menu.hidden = false;
@@ -2511,16 +2536,16 @@ async function loadLinks() {
       tr.append(filename, token, downloads, expiry, statusCell, acts);
       if (!l.is_revoked && !expired) {
         const rv = document.createElement("button"); rv.className = "action-btn danger"; rv.setAttribute("aria-label", "Revoguer");
-        rv.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 7.75h14M9 7.75V5.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2.25"/></svg>';
+        rv.innerHTML = cloudIconSvg("trash", { size: 14 });
         rv.addEventListener("click", async () => { await api(au("/links/revoke"), { method: "POST", body: new URLSearchParams({ token: l.token }) }); toast("Lien révoqué."); loadLinks(); });
         acts.append(rv);
         const ex = document.createElement("button"); ex.className = "action-btn"; ex.setAttribute("aria-label", "Prolonger");
-        ex.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>';
+        ex.innerHTML = cloudIconSvg("refresh", { size: 14 });
         ex.addEventListener("click", async () => { await api(au("/links/extend"), { method: "POST", body: new URLSearchParams({ token: l.token, days: "7" }) }); toast("Lien prolonge de 7 jours."); loadLinks(); });
         acts.append(ex);
       }
       const cp = document.createElement("button"); cp.className = "action-btn"; cp.setAttribute("aria-label", "Copier lien");
-      cp.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+      cp.innerHTML = cloudIconSvg("copy", { size: 14 });
       cp.addEventListener("click", () => { navigator.clipboard?.writeText(shareUrl(l.token)); toast("Lien copié."); });
       acts.append(cp);
       return tr;
@@ -2736,7 +2761,7 @@ function renderTrash() {
     const date = document.createElement("td"); date.className = "date-cell"; date.textContent = fmtDate(t.deleted_at);
     const acts = document.createElement("td"); acts.className = "action-cell";
     const restore = document.createElement("button"); restore.className = "action-btn"; restore.setAttribute("aria-label", "Restaurer");
-    restore.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10h8m-4-4 4 4-4 4"/></svg>';
+    restore.innerHTML = cloudIconSvg("undo", { size: 14 });
     restore.addEventListener("click", async () => {
       setButtonBusy(restore, true);
       try {

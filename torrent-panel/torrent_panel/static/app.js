@@ -33,6 +33,7 @@ const BACKEND_STATES = Object.freeze({
 
 const state = {
   backendStatus: BACKEND_STATES.loading,
+  homeTitleState: null,
   publicPrefix: String(panelConfig.publicPrefix || "/torrent-panel").replace(/\/$/, ""),
   torrentPanelPrefix: String(panelConfig.torrentPanelPrefix || panelConfig.publicPrefix || "/torrent-panel").replace(/\/$/, ""),
   prowlarrPanelPrefix: String(panelConfig.prowlarrPanelPrefix || "/prowlarr-panel").replace(/\/$/, ""),
@@ -1588,24 +1589,40 @@ function renderSortHeaders() {
 }
 
 function createSvgIcon(name) {
+  const key = name === "alert" ? "alert-triangle" : name;
+  const dashboardDom = typeof window !== "undefined" ? window.DashboardDOM : null;
+  if (dashboardDom?.iconElement) {
+    const known = !dashboardDom.icons
+      || Object.prototype.hasOwnProperty.call(dashboardDom.icons, key);
+    return dashboardDom.iconElement(known ? key : "scan", `ui-icon ui-icon-${name}`);
+  }
+  // Repli local (chargement sans dom.js, ex. harness de test) : tracés alignés sur DASHBOARD_ICON_PATHS.
+  const icons = {
+    speed: '<path d="M4 15.5 9 10.5l3.5 3.5L20 6.5"/><path d="M14 6.5h6v6"/>',
+    torrents: '<circle cx="12" cy="12" r="8.25"/><path d="M12 7v8m0 0 3-3m-3 3-3-3"/>',
+    indexers: '<circle cx="12" cy="12" r="8.25"/><path d="M3.75 12h16.5M12 3.75c2.5 2.6 3.75 5.35 3.75 8.25S14.5 17.65 12 20.25M12 3.75c-2.5 2.6-3.75 5.35-3.75 8.25S9.5 17.65 12 20.25"/>',
+    jellyfin: '<path d="m12 4 7 14H5z"/><path d="m12 9 2.75 5.5h-5.5z"/>',
+    qBittorrent: '<circle cx="12" cy="12" r="8.25"/><path d="M8.5 8.5v7M15.5 8.5v7M8.5 12c0-1.93 1.57-3.5 3.5-3.5 1.8 0 3.28 1.36 3.47 3.11"/>',
+    prowlarr: '<path d="m12 4 6.75 3.9v8.2L12 20l-6.75-3.9V7.9z"/><path d="m12 4 6.75 12.1M12 4 5.25 16.1M5.25 7.9 12 12l6.75-4.1M12 12v8"/>',
+    rclone: '<path d="M8.5 18.25h8.25a3.25 3.25 0 0 0 .6-6.44A4.75 4.75 0 0 0 8 10.5a3.5 3.5 0 0 0 .5 6.94Z"/>',
+    cloud: '<path d="M8.5 18.25h8.25a3.25 3.25 0 0 0 .6-6.44A4.75 4.75 0 0 0 8 10.5a3.5 3.5 0 0 0 .5 6.94Z"/>',
+    download: '<path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/>',
+    upload: '<path d="M12 20V10m0 0 3.5 3.5M12 10l-3.5 3.5M5 5.75h14"/>',
+    "alert-triangle": '<path d="M12 8v5"/><path d="M12 17h.01"/><path d="M10.3 4.7 3.5 17a2 2 0 0 0 1.75 3h13.5a2 2 0 0 0 1.75-3L13.7 4.7a1.95 1.95 0 0 0-3.4 0z"/>',
+    search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.25 4.25"/>',
+    scan: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.25 4.25"/>',
+    play: '<path d="m9 7 8 5-8 5z"/>',
+    info: '<circle cx="12" cy="12" r="8.25"/><path d="M12 11v5M12 8h.01"/>',
+  };
+  const remoteBody = dashboardDom?.icons
+    && Object.prototype.hasOwnProperty.call(dashboardDom.icons, key)
+    ? dashboardDom.icons[key]
+    : null;
+  const body = remoteBody || icons[key] || icons.scan;
   const span = document.createElement("span");
   span.className = `ui-icon ui-icon-${name}`;
   span.setAttribute("aria-hidden", "true");
-  const icons = {
-    speed: `<svg viewBox="0 0 24 24"><path d="M4 15.5 9 10.5l3.5 3.5L20 6.5"></path><path d="M14 6.5h6v6"></path></svg>`,
-    torrents: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"></circle><path d="M12 7v8m0 0 3-3m-3 3-3-3"></path></svg>`,
-    indexers: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"></circle><path d="M3.75 12h16.5M12 3.75c2.5 2.6 3.75 5.35 3.75 8.25S14.5 17.65 12 20.25M12 3.75c-2.5 2.6-3.75 5.35-3.75 8.25S9.5 17.65 12 20.25"></path></svg>`,
-    jellyfin: `<svg viewBox="0 0 24 24"><path d="m12 4 7 14H5z"></path><path d="m12 9 2.75 5.5h-5.5z"></path></svg>`,
-    qBittorrent: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"></circle><path d="M8.5 8.5v7M15.5 8.5v7M8.5 12c0-1.93 1.57-3.5 3.5-3.5 1.8 0 3.28 1.36 3.47 3.11"></path></svg>`,
-    prowlarr: `<svg viewBox="0 0 24 24"><path d="m12 4 6.75 3.9v8.2L12 20l-6.75-3.9V7.9z"></path><path d="m12 4 6.75 12.1M12 4 5.25 16.1M5.25 7.9 12 12l6.75-4.1M12 12v8"></path></svg>`,
-    rclone: `<svg viewBox="0 0 24 24"><path d="M8.5 18.25h8.25a3.25 3.25 0 0 0 .6-6.44A4.75 4.75 0 0 0 8 10.5a3.5 3.5 0 0 0 .5 6.94Z"></path></svg>`,
-    download: `<svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"></path></svg>`,
-    upload: `<svg viewBox="0 0 24 24"><path d="M12 20V10m0 0 3.5 3.5M12 10l-3.5 3.5M5 5.75h14"></path></svg>`,
-    alert: `<svg viewBox="0 0 24 24"><path d="m12 4 8 14H4z"></path><path d="M12 9v4.5M12 17h.01"></path></svg>`,
-    scan: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.25 4.25"></path></svg>`,
-    play: `<svg viewBox="0 0 24 24"><path d="m9 7 8 5-8 5z"></path></svg>`,
-  };
-  span.innerHTML = icons[name] || icons.scan;
+  span.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
   return span;
 }
 
@@ -2146,40 +2163,7 @@ function renderProcessingCard() {
   }
 }
 
-function renderHome() {
-  renderActiveDownloads();
-  renderProcessingCard();
-  const backendStatus = state.backendStatus || BACKEND_STATES.loading;
-  if (backendStatus === BACKEND_STATES.loading || backendStatus === BACKEND_STATES.unavailable || backendStatus === BACKEND_STATES.empty) {
-    const unavailable = backendStatus === BACKEND_STATES.unavailable;
-    const empty = backendStatus === BACKEND_STATES.empty;
-    els.homeTitle.innerHTML = unavailable ? "Backend indisponible." : empty ? "Aucune donnée pour le moment." : "Vérification en cours.";
-    els.homeSummary.textContent = unavailable
-      ? "Le backend Torrent ne répond pas. Les données affichées ne sont pas disponibles."
-      : empty
-        ? "La connexion est prête, mais aucun torrent ou service n’a encore remonté de données."
-        : "Connexion aux services en cours de vérification.";
-    els.homeStatusBadge?.classList.toggle("is-warning", unavailable);
-    els.homeStatusText.textContent = unavailable ? "Services indisponibles" : empty ? "Aucune donnée" : "Vérification en cours";
-    if (els.statusText) els.statusText.textContent = unavailable ? "Backend indisponible" : empty ? "Aucune donnée" : "Vérification en cours";
-    if (els.sidebarStatusDetail) els.sidebarStatusDetail.textContent = unavailable ? "Réessayez pour relancer la vérification." : empty ? "Aucune donnée remontée." : "Connexion en cours…";
-    renderAlerts(); renderOverviewMetrics(); renderServices(); renderRecentActivity();
-    return;
-  }
-  const critical = Number(state.dashboard.criticalCount || 0);
-  const operationalServices = (state.dashboard.services || []).filter((item) => item.status === "operational").length;
-  const totalServices = (state.dashboard.services || []).length;
-  els.homeTitle.innerHTML = critical ? "Une attention est requise." : "Tout fonctionne.<br>Parfaitement.";
-  els.homeSummary.textContent = critical
-    ? `${critical} alerte(s) critique(s) demandent une attention immédiate.`
-    : "Aucune alerte critique. Les services restent surveillés en direct.";
-  if (els.homeStatusBadge?.classList) {
-    if (critical > 0) els.homeStatusBadge.classList.add("is-warning");
-    else els.homeStatusBadge.classList.remove("is-warning");
-  }
-  els.homeStatusText.textContent = critical
-    ? `${critical} incident(s) nécessitent une action`
-    : "Tous les services sont opérationnels";
+function updateGreeting() {
   const greeting = document.querySelector("#greeting");
   if (greeting) {
     const hour = new Date().getHours();
@@ -2187,10 +2171,64 @@ function renderHome() {
       : hour >= 12 && hour < 18 ? "Bon après-midi"
       : "Bonsoir";
   }
-  if (els.statusText) {
-    els.statusText.textContent = critical
-      ? `${critical} alerte(s) critique(s)`
+}
+
+function setHomeTitleState(titleState) {
+  if (state.homeTitleState === titleState) return;
+  state.homeTitleState = titleState;
+  if (els.homeTitle?.dataset) els.homeTitle.dataset.titleState = titleState;
+  const stateClasses = ["is-warning", "is-danger", "is-muted"];
+  els.homeTitle?.classList?.remove(...stateClasses);
+  els.homeStatusBadge?.classList?.remove(...stateClasses);
+  if (titleState) {
+    els.homeTitle?.classList?.add(`is-${titleState}`);
+    els.homeStatusBadge?.classList?.add(`is-${titleState}`);
+  }
+}
+
+function renderHome() {
+  updateGreeting();
+  renderActiveDownloads();
+  renderProcessingCard();
+  const backendStatus = state.backendStatus || BACKEND_STATES.loading;
+  if (backendStatus === BACKEND_STATES.loading || backendStatus === BACKEND_STATES.unavailable || backendStatus === BACKEND_STATES.empty) {
+    const unavailable = backendStatus === BACKEND_STATES.unavailable;
+    const empty = backendStatus === BACKEND_STATES.empty;
+    els.homeTitle.innerHTML = unavailable ? "Services indisponibles." : empty ? "Aucune donnée pour le moment." : "Vérification en cours.";
+    els.homeSummary.textContent = unavailable
+      ? "Le backend Torrent ne répond pas. Les données affichées ne sont pas disponibles."
+      : empty
+        ? "La connexion est prête, mais aucun torrent ou service n’a encore remonté de données."
+        : "Connexion aux services en cours de vérification.";
+    setHomeTitleState(unavailable ? "danger" : "muted");
+    els.homeStatusText.textContent = unavailable ? "Services indisponibles" : empty ? "Aucune donnée" : "Vérification en cours";
+    if (els.statusText) els.statusText.textContent = unavailable ? "Backend indisponible" : empty ? "Aucune donnée" : "Vérification en cours";
+    if (els.sidebarStatusDetail) els.sidebarStatusDetail.textContent = unavailable ? "Réessayez pour relancer la vérification." : empty ? "Aucune donnée remontée." : "Connexion en cours…";
+    renderAlerts(); renderOverviewMetrics(); renderServices(); renderRecentActivity();
+    return;
+  }
+  const criticalCount = Number(state.dashboard.criticalCount || 0);
+  const operationalServices = (state.dashboard.services || []).filter((item) => item.status === "operational").length;
+  const totalServices = (state.dashboard.services || []).length;
+  const vigilance = criticalCount > 0
+    || backendStatus === BACKEND_STATES.degraded
+    || (totalServices > 0 && operationalServices < totalServices);
+  els.homeTitle.innerHTML = vigilance ? "Une attention est requise." : "Tout fonctionne.<br>Parfaitement.";
+  els.homeSummary.textContent = criticalCount
+    ? `${criticalCount} alerte(s) critique(s) demandent une attention immédiate.`
+    : "Aucune alerte critique. Les services restent surveillés en direct.";
+  setHomeTitleState(vigilance ? "warning" : "");
+  els.homeStatusText.textContent = criticalCount
+    ? `${criticalCount} incident(s) nécessitent une action`
+    : vigilance
+      ? "Attention requise"
       : "Tous les services sont opérationnels";
+  if (els.statusText) {
+    els.statusText.textContent = criticalCount
+      ? `${criticalCount} alerte(s) critique(s)`
+      : vigilance
+        ? "Attention requise"
+        : "Tous les services sont opérationnels";
   }
   if (els.sidebarStatusDetail) {
     els.sidebarStatusDetail.textContent = totalServices

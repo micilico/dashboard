@@ -1,6 +1,6 @@
 @font-face {
   font-family: 'Inter Variable';
-  src: url('../fonts/Inter-Variable.woff2?v=93a987238154') format('woff2');
+  src: url('../fonts/Inter-Variable.woff2?v=cd30211125c9') format('woff2');
   font-weight: 100 900;
   font-display: swap;
   font-style: normal;
@@ -583,6 +583,7 @@ dialog[open] { opacity: 1; transform: none; }
   align-items: center;
   justify-content: center;
   text-decoration: none;
+  color: var(--accent);
 }
 
 .brand-mark svg {
@@ -706,7 +707,7 @@ dialog[open] { opacity: 1; transform: none; }
   height: 22px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -878,7 +879,7 @@ dialog[open] { opacity: 1; transform: none; }
   height: 22px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -1318,7 +1319,7 @@ dialog[open] { opacity: 1; transform: none; }
   height: 18px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -1355,7 +1356,7 @@ dialog[open] { opacity: 1; transform: none; }
   height: 22px;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.75;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
