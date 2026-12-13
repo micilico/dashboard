@@ -75,7 +75,7 @@ function renderSkeleton(container, variant, count = 3, options = {}) {
     }
     if (variant === "stat-card") {
       const node = document.createElement("article");
-      node.className = "stat panel skeleton-card";
+      node.className = "stat stat-console skeleton-card";
       node.setAttribute("aria-hidden", "true");
       node.append(line(), line());
       return node;
@@ -340,9 +340,16 @@ function badge(label, kind = "info") {
   return span;
 }
 
+function panelCount(count, singular, plural) {
+  return element("span", {
+    className: "panel-count",
+    text: `${count} ${count === 1 ? singular : plural}`,
+  });
+}
+
 function card(label, value, hint = "", className = "") {
   const article = document.createElement("article");
-  article.className = `stat panel ${className}`.trim();
+  article.className = `stat stat-console ${className}`.trim();
   const top = document.createElement("span");
   top.textContent = label;
   const strong = document.createElement("strong");
@@ -494,12 +501,11 @@ async function postJson(path, payload, successMessage, trigger = null) {
 
 async function renderActivity(payloadOverride) {
   configureSummaryGrid("summary-grid-trio");
-  configureContentGrid("8-4");
+  configureContentGrid();
   els.title.textContent = "Centre d’activité";
   els.subtitle.textContent = "Synthèse transverse des services, des alertes et des simulations d’automatisation.";
   if (els.pageEyebrow) els.pageEyebrow.textContent = "Journal";
-  els.primaryButton.textContent = "Actualiser";
-  els.primaryButton.hidden = false;
+  els.primaryButton.hidden = true;
   els.primaryButton.onclick = load;
   const payload = payloadOverride || await api(`${state.apiPrefix}/activity`, { cache: "no-store" });
   if (payloadAlreadyRendered("activity", payload)) return;
@@ -564,12 +570,12 @@ async function renderActivity(payloadOverride) {
   });
 
   els.contentA.replaceChildren(
-    panel("Chronologie récente", "Événements consolidés sans secret.", [listContainer("timelineList", "timeline")]),
+    panel("Chronologie récente", "Événements consolidés sans secret.", [listContainer("timelineList", "timeline")], [panelCount((payload.timeline || []).length, "élément", "éléments")]),
   );
   renderList(document.querySelector("#timelineList"), timelineItems, "Aucun événement récent.");
 
   els.contentB.replaceChildren(
-    panel("Notifications", "Déduplication, acquittement et réouverture.", [listContainer("notificationList")]),
+    panel("Notifications", "Déduplication, acquittement et réouverture.", [listContainer("notificationList")], [panelCount((payload.alerts || []).length, "alerte", "alertes")]),
   );
   renderList(document.querySelector("#notificationList"), alertItems, "Aucune alerte active.");
 
@@ -689,12 +695,12 @@ async function renderMedia(payloadOverride) {
   });
 
   els.contentA.replaceChildren(
-    panel("Derniers médias ajoutés", "Ouverture native via Jellyfin disponible.", [listContainer("recentMediaList")]),
+    panel("Derniers médias ajoutés", "Ouverture native via Jellyfin disponible.", [listContainer("recentMediaList")], [panelCount(recentItems.length, "média", "médias")]),
   );
   renderList(document.querySelector("#recentMediaList"), recentItems, (payload.errors || []).join(" ") || "Aucun média récent.");
 
   els.contentB.replaceChildren(
-    panel("Tâches planifiées", "Tâches et scans observables.", [listContainer("taskList")]),
+    panel("Tâches planifiées", "Tâches et scans observables.", [listContainer("taskList")], [panelCount(tasks.length, "tâche", "tâches")]),
   );
   renderList(document.querySelector("#taskList"), tasks, "Aucune tâche visible.");
   els.cardsGrid.replaceChildren();
@@ -702,13 +708,12 @@ async function renderMedia(payloadOverride) {
 }
 
 async function renderHealth(payloadOverride) {
-  configureContentGrid("8-4");
+  configureContentGrid();
   configureSummaryGrid("summary-grid-trio");
   els.title.textContent = "Santé du système";
   els.subtitle.textContent = "Liveness, readiness et état global des services exposés via le backend contrôlé.";
   if (els.pageEyebrow) els.pageEyebrow.textContent = "Observabilité";
-  els.primaryButton.textContent = "Actualiser";
-  els.primaryButton.hidden = false;
+  els.primaryButton.hidden = true;
   els.primaryButton.onclick = load;
   const payload = payloadOverride || await api(`${state.apiPrefix}/health/overview`, { cache: "no-store" });
   const summary = payload.summary || {};
@@ -761,7 +766,7 @@ async function renderHealth(payloadOverride) {
     return article;
   });
   els.contentB.replaceChildren(
-    panel("Alertes corrélées", "Dernières alertes utiles seulement.", [listContainer("healthAlertList")]),
+    panel("Alertes corrélées", "Dernières alertes utiles seulement.", [listContainer("healthAlertList")], [panelCount((payload.alerts || []).length, "alerte", "alertes")]),
   );
   renderList(document.querySelector("#healthAlertList"), alertItems, "Aucune alerte.");
   els.cardsGrid.replaceChildren();
@@ -1752,13 +1757,12 @@ function renderAutomationPerformance(payload) {
 }
 
 async function renderStats(payloadOverride) {
-  configureContentGrid("8-4");
+  configureContentGrid();
   configureSummaryGrid("summary-grid-trio");
   els.title.textContent = "Statistiques";
   els.subtitle.textContent = "Historique des volumes, flux serveur en direct et trafic de la page.";
   if (els.pageEyebrow) els.pageEyebrow.textContent = "Métriques";
-  els.primaryButton.textContent = "Actualiser";
-  els.primaryButton.hidden = false;
+  els.primaryButton.hidden = true;
   els.primaryButton.onclick = load;
   const flowPromise = payloadOverride
     ? Promise.resolve(null)
@@ -1884,11 +1888,13 @@ async function renderStats(payloadOverride) {
           ],
         }),
       ],
+      [panelCount(daily.length, "jour", "jours")],
     ),
     panel(
       "Historique quotidien",
       "Données consolidées et persistées jour par jour.",
       [dailyTable(dailyRows)],
+      [panelCount(daily.length, "jour", "jours")],
     ),
   );
 
@@ -1900,7 +1906,7 @@ async function renderStats(payloadOverride) {
       }),
       element("p", { className: "muted", text: "Les torrents dont le ratio dépasse ce seuil sont signalés." }),
       listContainer("ratioList"),
-    ]),
+    ], [panelCount(ratioAlerts.length, "torrent", "torrents")]),
   );
   renderList(document.querySelector("#ratioList"), ratioRows, "Aucun torrent au-dessus du seuil.");
   els.cardsGrid.replaceChildren();

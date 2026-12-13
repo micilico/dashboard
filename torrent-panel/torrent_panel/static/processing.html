@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Traitements</title>
-    <link rel="stylesheet" href="./static/dist/console.min.css?v=24988f480cab">
+    <link rel="stylesheet" href="./static/dist/console.min.css?v=c17f91442504">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -150,7 +150,7 @@
           <p class="eyebrow" id="pageEyebrow">Supervision</p>
           <h1 id="pageTitle">Traitements</h1>
           <p id="pageSubtitle" class="page-subtitle">Suivi en direct des rangements et actualisations, et historique consultable après coup.</p>
-          <div id="pageStatus" class="page-status" hidden></div>
+          <div id="pageStatus" class="page-status" role="status" aria-live="polite" hidden></div>
         </div>
         <div class="page-header-actions">
           <button id="refreshButton" type="button" class="icon-button" aria-label="Actualiser la page">
@@ -179,7 +179,9 @@
         <div class="panel-head">
           <div>
             <h2 id="processingListTitle">Liste des traitements</h2>
-            <p class="muted" id="processingWindow"></p>
+          </div>
+          <div class="panel-head-actions">
+            <p class="muted panel-count" id="processingWindow"></p>
           </div>
         </div>
         <div class="panel-body">
@@ -200,7 +202,7 @@
       </form>
     </dialog>
     <div id="toast" class="toast" hidden></div>
-    <script src="./config.js?v=24988f480cab"></script>
-    <script src="./static/dist/console.min.js?v=24988f480cab" defer></script>
+    <script src="./config.js?v=c17f91442504"></script>
+    <script src="./static/dist/console.min.js?v=c17f91442504" defer></script>
   </body>
   </html>

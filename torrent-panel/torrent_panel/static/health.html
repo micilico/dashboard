@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Santé</title>
-    <link rel="stylesheet" href="./static/dist/console.min.css?v=24988f480cab">
+    <link rel="stylesheet" href="./static/dist/console.min.css?v=c17f91442504">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -149,9 +149,9 @@
       <section class="page-header" aria-labelledby="pageTitle" data-od-id="health-header">
         <div class="page-header-copy">
           <p class="eyebrow" id="pageEyebrow">Observabilité</p>
-          <h1 id="pageTitle">Santé</h1>
-          <p id="pageSubtitle" class="page-subtitle"></p>
-          <div id="pageStatus" class="page-status" hidden></div>
+          <h1 id="pageTitle">Santé du système</h1>
+          <p id="pageSubtitle" class="page-subtitle">Liveness, readiness et état global des services exposés via le backend contrôlé.</p>
+          <div id="pageStatus" class="page-status" role="status" aria-live="polite" hidden></div>
         </div>
         <div class="page-header-actions">
           <button id="refreshButton" type="button" class="icon-button" aria-label="Actualiser la page">
@@ -168,7 +168,7 @@
       <section id="cardsGrid" class="cards-grid" data-od-id="health-cards"></section>
     </main>
     <div id="toast" class="toast" hidden></div>
-    <script src="./config.js?v=24988f480cab"></script>
-    <script src="./static/dist/console.min.js?v=24988f480cab" defer></script>
+    <script src="./config.js?v=c17f91442504"></script>
+    <script src="./static/dist/console.min.js?v=c17f91442504" defer></script>
   </body>
   </html>

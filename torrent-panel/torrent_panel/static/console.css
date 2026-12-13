@@ -53,6 +53,68 @@
   min-height: 96px;
 }
 
+/* Alignement console (lot 4) */
+.page-header h1 {
+  font-family: var(--font-display);
+  letter-spacing: var(--tracking-display);
+}
+
+.page-header .icon-button {
+  width: 64px;
+  height: 64px;
+}
+
+.page-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-12);
+}
+
+.page-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.card-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.panel-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.cards-grid:empty {
+  display: none;
+}
+
+#automationPerformance {
+  padding-left: var(--space-40);
+}
+
+.stat.stat-console {
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-panel), inset 0 1px var(--card-highlight);
+  padding: var(--space-24);
+}
+
+.summary-grid-console .stat.stat-console:first-child {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
 .content-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
@@ -100,12 +162,20 @@
 }
 
 .panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-16);
   padding: var(--space-24) var(--space-24) var(--space-8);
   border-bottom: 0;
 }
 
 .panel-head h2 {
-  font-size: var(--fs-h2);
+  font-size: var(--fs-2xl);
+}
+
+.panel-head .muted {
+  font-size: var(--fs-md);
 }
 
 .panel-body .table-wrap {
@@ -139,7 +209,8 @@
   .page-header,
   .summary-grid-console,
   .content-grid,
-  .cards-grid {
+  .cards-grid,
+  #automationPerformance {
     padding-left: var(--space-36);
   }
 }
@@ -148,7 +219,8 @@
   .page-header,
   .summary-grid-console,
   .content-grid,
-  .cards-grid {
+  .cards-grid,
+  #automationPerformance {
     padding-left: 0;
   }
 
