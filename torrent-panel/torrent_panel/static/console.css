@@ -591,6 +591,11 @@
   min-height: 150px;
 }
 
+.flow-sparkline .chart-grid-line { stroke: var(--border-faint); opacity: 1; }
+.flow-sparkline .chart-line-path { stroke-width: 2; filter: none; }
+.flow-sparkline .chart-line-path.series-a { stroke: var(--accent); }
+.flow-sparkline .chart-gradient-stop.series-a { stop-color: var(--accent); }
+
 .flow-kv {
   display: grid;
   gap: var(--space-8);

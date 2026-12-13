@@ -1825,6 +1825,8 @@ function pushMetricHistory(key, value) {
   state.metricHistory[key] = series;
 }
 
+let sparklineGradientUid = 0;
+
 function sparklineSvg(points) {
   const values = points.length >= 2 ? points : [0, 0];
   const min = Math.min(...values);
@@ -1840,10 +1842,15 @@ function sparklineSvg(points) {
     : "";
   const lastX = values.length > 1 ? ((values.length - 1) / Math.max(values.length - 1, 1) * 100).toFixed(2) : "0";
   const lastY = 100 - ((values.at(-1) - min) / range) * 72 - 14;
+  const gradientId = `sparkline-fill-${sparklineGradientUid++}`;
   return `<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">`
-    + (fillPath ? `<path d="${fillPath}" fill="var(--accent)" opacity="0.08" pathLength="100"></path>` : "")
-    + `<path d="${path}" pathLength="100"></path>`
-    + `<circle cx="${lastX}" cy="${lastY.toFixed(2)}" r="3" fill="var(--accent)" opacity="0"></circle>`
+    + `<defs><linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1">`
+    + `<stop class="sparkline-gradient-stop" offset="0%" stop-opacity="0.35"></stop>`
+    + `<stop class="sparkline-gradient-stop" offset="100%" stop-opacity="0"></stop>`
+    + `</linearGradient></defs>`
+    + (fillPath ? `<path class="sparkline-area" d="${fillPath}" fill="url(#${gradientId})"></path>` : "")
+    + `<path class="sparkline-line" d="${path}"></path>`
+    + `<circle class="sparkline-dot" cx="${lastX}" cy="${lastY.toFixed(2)}" r="3"></circle>`
     + `</svg>`;
 }
 
@@ -1911,6 +1918,7 @@ function renderOverviewMetrics() {
       const history = state.metricHistory[card.historyKey] || [];
       if (card.available) {
         sparkline.innerHTML = sparklineSvg(history);
+        sparkline.title = `${card.label} : ${card.value}`;
         sparkline.setAttribute("aria-label", trendText(history));
       } else {
         sparkline.replaceChildren(createSystemState("unavailable", "Donnée absente", "En attente du backend.", { compact: true }));

@@ -202,6 +202,10 @@ function formatClock(value) {
   });
 }
 
+function formatSpeed(value) {
+  return `${formatBytes(value)}/s`;
+}
+
 function modeLabel(mode) {
   return (
     {
@@ -1108,26 +1112,26 @@ function flowSparkline(history) {
       key: "downloadBytesPerSecond",
       label: "qBittorrent ↓",
       className: "series-a",
-      format: (value) => `${formatBytes(value)}/s`,
+      format: formatSpeed,
     },
     {
       key: "uploadBytesPerSecond",
       label: "qBittorrent ↑",
       className: "series-b",
-      format: (value) => `${formatBytes(value)}/s`,
+      format: formatSpeed,
     },
     {
       key: "rcloneBytesPerSecond",
       label: "rclone",
       className: "series-c",
-      format: (value) => `${formatBytes(value)}/s`,
+      format: formatSpeed,
     },
   ];
   const width = 560;
   const height = 170;
   const padTop = 16;
   const padBottom = 24;
-  const padLeft = 48;
+  const padLeft = 56;
   const padRight = 10;
   const plotWidth = width - padLeft - padRight;
   const plotHeight = height - padTop - padBottom;
@@ -1142,6 +1146,7 @@ function flowSparkline(history) {
     ),
   );
   const yFor = (value) => padTop + (1 - (value || 0) / maxValue) * plotHeight;
+  const uid = `flow${chartUid++}`;
   const svg = svgEl("svg", {
     viewBox: `0 0 ${width} ${height}`,
     class: "chart chart-lines flow-sparkline",
@@ -1151,6 +1156,16 @@ function flowSparkline(history) {
   const description = svgEl("desc");
   description.textContent = "Débits instantanés des deux dernières minutes.";
   svg.append(description);
+  const defs = svgEl("defs");
+  series.forEach((entry, index) => {
+    const gradient = svgEl("linearGradient", { id: `${uid}-fill-${index}`, x1: 0, y1: 0, x2: 0, y2: 1 });
+    gradient.append(
+      svgEl("stop", { offset: "0%", class: `chart-gradient-stop ${entry.className}`, "stop-opacity": "0.35" }),
+      svgEl("stop", { offset: "100%", class: `chart-gradient-stop ${entry.className}`, "stop-opacity": "0" }),
+    );
+    defs.append(gradient);
+  });
+  svg.append(defs);
   [0, 0.5, 1].forEach((fraction) => {
     const gridY = yFor(maxValue * fraction);
     svg.append(
@@ -1168,18 +1183,22 @@ function flowSparkline(history) {
       class: "chart-y-label",
       "text-anchor": "end",
     });
-    label.textContent = formatBytes(maxValue * fraction);
+    label.textContent = formatSpeed(maxValue * fraction);
     svg.append(label);
   });
-  series.forEach((entry) => {
+  series.forEach((entry, index) => {
     const className = entry.className ? ` ${entry.className}` : "";
-    const xy = points.map((item, index) => ({
-      x: xFor(index),
+    const xy = points.map((item, pointIndex) => ({
+      x: xFor(pointIndex),
       y: yFor(Number(item[entry.key]) || 0),
     }));
+    const linePath = smoothPath(xy);
+    const baseline = yFor(0);
+    const areaPath = `${linePath} L ${xy[xy.length - 1].x.toFixed(1)},${baseline.toFixed(1)} L ${xy[0].x.toFixed(1)},${baseline.toFixed(1)} Z`;
+    svg.append(svgEl("path", { d: areaPath, class: `chart-area${className}`, fill: `url(#${uid}-fill-${index})` }));
     svg.append(
       svgEl("path", {
-        d: smoothPath(xy),
+        d: linePath,
         class: `chart-line-path${className}`,
       }),
     );

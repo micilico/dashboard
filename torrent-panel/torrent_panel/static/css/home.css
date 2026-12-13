@@ -300,22 +300,9 @@
   height: 100%;
 }
 
-.sparkline path:first-child {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 3;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.sparkline path:last-child {
-  display: none;
-}
-.sparkline circle {
-  transition: opacity var(--motion-base) var(--ease-standard);
-}
-.sparkline:hover circle {
-  opacity: 1;
-}
+.sparkline-gradient-stop { stop-color: var(--accent); }
+.sparkline-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.sparkline-dot { fill: var(--accent); stroke: var(--surface-2); stroke-width: 1; }
 
 @keyframes pulse-dot {
   0% { box-shadow: 0 0 0 0 var(--pulse-success-start); }
@@ -332,7 +319,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .status-dot { animation: none; }
-  .sparkline circle { opacity: 0 !important; }
 }
 
 .services-card,
