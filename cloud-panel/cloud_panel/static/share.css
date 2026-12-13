@@ -38,6 +38,19 @@
   --ease-standard: cubic-bezier(0.28, 0, 0.22, 1);
   --font-display: 'Inter Variable', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-family: 'Inter Variable', Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  /* Échelle typographique (dupliquée de tokens.css : page servie hors bundle) */
+  --fs-3xs: 0.625rem;   /* 10px */
+  --fs-2xs: 0.6875rem;  /* 11px */
+  --fs-xs: 0.75rem;     /* 12px */
+  --fs-sm: 0.8125rem;   /* 13px */
+  --fs-md: 0.875rem;    /* 14px */
+  --fs-lg: 1rem;        /* 16px */
+  --fs-xl: 1.125rem;    /* 18px */
+  --fs-2xl: 1.35rem;    /* ~21.6px, titres de section */
+  --fs-3xl: 1.5rem;     /* 24px */
+  --fs-4xl: 1.65rem;    /* ~26.4px, valeurs de stats */
+  --fs-h1: clamp(1.25rem, 2.5vw, 2.5rem);
+  --fs-h2: clamp(1.375rem, 2vw, 1.5rem);
 }
 
 * { box-sizing: border-box; }
@@ -108,7 +121,7 @@ body {
 .fn {
   margin: 0 0 24px;
   font-family: var(--font-display);
-  font-size: 22px;
+  font-size: var(--fs-2xl);
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.25;
@@ -133,7 +146,7 @@ body {
 .mi-lbl {
   margin-bottom: 4px;
   color: var(--text-subtle);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -141,7 +154,7 @@ body {
 
 .mi-val {
   color: var(--text);
-  font-size: 15px;
+  font-size: var(--fs-md);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
@@ -168,7 +181,7 @@ body {
   border: 0;
   background: var(--accent-action);
   color: var(--text-on-accent);
-  font-size: 15px;
+  font-size: var(--fs-md);
   transition: background .15s var(--ease-standard), transform .15s var(--ease-standard);
 }
 
@@ -185,7 +198,7 @@ input:focus-visible {
 .ft {
   margin-top: 20px;
   color: var(--text-subtle);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.04em;
 }
 
@@ -198,7 +211,7 @@ input:focus-visible {
   border-radius: var(--radius-control);
   background: var(--surface-soft);
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .notice-error {
@@ -216,7 +229,7 @@ input:focus-visible {
 .share-heading {
   margin: 0 0 8px;
   font-family: var(--font-display);
-  font-size: 18px;
+  font-size: var(--fs-xl);
   font-weight: 600;
   letter-spacing: -0.015em;
 }
@@ -224,7 +237,7 @@ input:focus-visible {
 .share-copy {
   margin: 0 0 20px;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .password-form {
@@ -237,7 +250,7 @@ input:focus-visible {
   display: block;
   margin-bottom: 6px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
@@ -250,7 +263,7 @@ input {
   background: var(--surface);
   color: var(--text);
   font-family: var(--font-family);
-  font-size: 16px;
+  font-size: var(--fs-lg);
   outline: none;
   transition: border .15s var(--ease-standard);
 }
@@ -281,7 +294,7 @@ input:focus { border-color: var(--accent); }
 .folder-title h1 {
   margin: 0 0 4px;
   font-family: var(--font-display);
-  font-size: 24px;
+  font-size: var(--fs-3xl);
   font-weight: 650;
   line-height: 1.2;
   overflow-wrap: anywhere;
@@ -290,7 +303,7 @@ input:focus { border-color: var(--accent); }
 .folder-title p {
   margin: 0;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .folder-icon {
@@ -324,7 +337,7 @@ input:focus { border-color: var(--accent); }
   flex-wrap: wrap;
   margin: 20px 0;
   color: var(--muted);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .folder-crumbs a {
@@ -351,14 +364,14 @@ input:focus { border-color: var(--accent); }
   width: auto;
   flex: 0 0 auto;
   padding: 10px 18px;
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .folder-hint {
   flex: 1 1 260px;
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   line-height: 1.45;
 }
 
@@ -404,14 +417,14 @@ input:focus { border-color: var(--accent); }
 .download-detail {
   margin: 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
 
 .download-error {
   margin-top: 10px;
   color: var(--danger-text);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
 }
 
@@ -437,7 +450,7 @@ input:focus { border-color: var(--accent); }
 .download-fallback p {
   margin: 10px 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--fs-sm);
   line-height: 1.5;
 }
 
@@ -468,13 +481,13 @@ input:focus { border-color: var(--accent); }
 .folder-table td {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .folder-table th {
   background: var(--surface-2);
   color: var(--text-subtle);
-  font-size: 12px;
+  font-size: var(--fs-xs);
   font-weight: 700;
   letter-spacing: .06em;
   text-align: left;
@@ -520,7 +533,7 @@ input:focus { border-color: var(--accent); }
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--fs-md);
 }
 
 .mini-btn:hover {

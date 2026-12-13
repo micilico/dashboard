@@ -102,7 +102,7 @@
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-strong);
-  font-size: .76rem;
+  font-size: var(--fs-xs);
 }
 
 .release-detail-dialog .props-list {

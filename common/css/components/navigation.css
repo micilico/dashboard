@@ -45,7 +45,7 @@
 .product-name {
   margin: 0;
   color: var(--text);
-  font-size: 1.05rem;
+  font-size: var(--fs-lg);
   line-height: 1.2;
   font-weight: 700;
 }
@@ -67,7 +67,7 @@
   padding: 11px 14px;
   background: transparent;
   color: var(--muted);
-  font-size: 1rem;
+  font-size: var(--fs-lg);
   font-weight: 600;
   text-decoration: none;
   display: grid;
@@ -183,7 +183,7 @@
 .nav a.is-upcoming::after {
   content: "Bientôt"; margin-left: 8px; padding: 2px 6px;
   border-radius: 999px; background: var(--neutral-soft);
-  color: var(--muted); font-size: 0.72rem;
+  color: var(--muted); font-size: var(--fs-xs);
 }
 
 .topbar-actions {
@@ -212,7 +212,7 @@
 .sidebar-health p {
   margin: 0;
   color: var(--text-subtle);
-  font-size: 0.92rem;
+  font-size: var(--fs-md);
 }
 
 .status-dot {
@@ -268,7 +268,7 @@
   max-width: 42rem;
   margin: 0;
   color: var(--muted);
-  font-size: 1.02rem;
+  font-size: var(--fs-lg);
 }
 
 .page-status {
@@ -374,7 +374,7 @@
   color: var(--text);
   padding: 6px 10px;
   border-radius: var(--radius-control);
-  font-size: 0.8rem;
+  font-size: var(--fs-sm);
   white-space: nowrap;
   z-index: 10;
   border: 1px solid var(--border);
@@ -415,14 +415,14 @@
   min-width: 0;
 }
 .disk-ring-value {
-  font-size: .85rem;
+  font-size: var(--fs-md);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: var(--text);
   line-height: 1.1;
 }
 .disk-ring-sub {
-  font-size: .72rem;
+  font-size: var(--fs-xs);
   color: var(--text-subtle);
   white-space: nowrap;
   overflow: hidden;
@@ -478,7 +478,7 @@
     opacity: 1;
     width: 100%;
     overflow: hidden;
-    font-size: .75rem;
+    font-size: var(--fs-xs);
     line-height: 1.15;
     text-align: center;
     text-overflow: ellipsis;
@@ -571,11 +571,11 @@
   }
 
   .brand-copy h1 {
-    font-size: 1.15rem;
+    font-size: var(--fs-xl);
   }
 
   .product-name {
-    font-size: 1.12rem;
+    font-size: var(--fs-xl);
   }
 
   .bottom-nav {
@@ -624,7 +624,7 @@
     display: block;
     width: 100%;
     overflow: hidden;
-    font-size: .7rem;
+    font-size: var(--fs-2xs);
     line-height: 1.15;
     text-align: center;
     text-overflow: ellipsis;
@@ -645,7 +645,7 @@
     min-height: 17px;
     margin: 0;
     padding: 0 4px;
-    font-size: .66rem;
+    font-size: var(--fs-2xs);
   }
 
   .bottom-nav .nav-more-toggle {
@@ -683,7 +683,7 @@
 
   .bottom-nav .nav-more-panel .nav-label {
     width: auto;
-    font-size: .92rem;
+    font-size: var(--fs-md);
     text-align: left;
   }
 

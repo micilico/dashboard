@@ -34,6 +34,20 @@ Contrôler chaque vue à `1600`, `1440`, `1024`, `768` et `375` px :
 - cibles interactives d’au moins 44 × 44 px ;
 - dialogues entièrement accessibles sans sortir de l’écran.
 
+## Conformité design
+
+- Échelle typographique fermée : tokens `--fs-*` définis dans
+  `common/css/tokens.css` — aucune valeur de `font-size` littérale hors de ce
+  fichier (`var(--fs-*)` obligatoire dans les composants).
+- Aucun `px` littéral pour les espacements (`--space-*`) et les rayons
+  (`--radius-*`), ni aucune couleur hex hors `tokens.css` dans les CSS de
+  composants.
+- Garde-fou `scripts/design_check.py` (stdlib uniquement), exécutable via
+  `make design-check` (couleurs/typographie/rayons/espacements) ; intégration
+  prévue à `make check` et à la CI après finalisation.
+- Contrôle visuel aux 5 breakpoints `375`/`768`/`1024`/`1440`/`1600` px
+  (voir « Matrice responsive » ci-dessus).
+
 ## Accessibilité
 
 - navigation complète au clavier et ordre de focus logique ;

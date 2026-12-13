@@ -34,8 +34,8 @@
   border-color: color-mix(in oklab, var(--accent), transparent 82%);
   background: var(--accent-soft);
 }
-.stat strong { font-size: 1.65rem; line-height: 1; font-variant-numeric: tabular-nums; }
-.stat span { color: var(--text-subtle); font-size: .75rem; letter-spacing: .04em; font-weight: 700; text-transform: uppercase; }
+.stat strong { font-size: var(--fs-4xl); line-height: 1; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--text-subtle); font-size: var(--fs-xs); letter-spacing: .04em; font-weight: 700; text-transform: uppercase; }
 
 .card, .list-item { padding: 14px; border-radius: var(--radius-card); }
 .card dl { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 8px; margin: 10px 0 0; }

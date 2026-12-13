@@ -19,18 +19,18 @@
 .upload-ranking-row { padding: var(--space-12) 0; }
 .upload-ranking-row::marker { color: var(--text-subtle); font-variant-numeric: tabular-nums; }
 .upload-ranking-heading { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-16); }
-.upload-ranking-name { min-width: 0; overflow-wrap: anywhere; font-size: .95rem; }
+.upload-ranking-name { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-lg); }
 .upload-ranking-value { flex: 0 0 auto; color: var(--success-text); font-variant-numeric: tabular-nums; }
 .upload-ranking-bar { display: block; width: 100%; height: 12px; margin-top: var(--space-8); border: 0; background: var(--surface-3); border-radius: 12px; }
 .upload-ranking-bar::-webkit-meter-bar { background: var(--surface-3); border: 0; border-radius: 12px; }
 .upload-ranking-bar::-webkit-meter-optimum-value { background: var(--accent); border-radius: 12px; }
 .upload-ranking-bar::-moz-meter-bar { background: var(--accent); border-radius: 12px; }
-.upload-ranking-notice { margin-top: var(--space-16); font-size: .8rem; line-height: 1.5; }
+.upload-ranking-notice { margin-top: var(--space-16); font-size: var(--fs-sm); line-height: 1.5; }
 @media (max-width: 767px) {
   .upload-ranking-controls { grid-template-columns: minmax(0, 1fr); }
   .upload-ranking-heading { align-items: flex-start; gap: var(--space-8); }
   .upload-ranking-controls input,
-  .upload-ranking-controls select { font-size: 1rem; }
+  .upload-ranking-controls select { font-size: var(--fs-lg); }
 }
 @media (max-width: 375px) {
   .upload-ranking-dates { grid-template-columns: minmax(0, 1fr); }
@@ -105,7 +105,7 @@
 }
 
 .panel-head h2 {
-  font-size: clamp(1.375rem, 2vw, 1.5rem);
+  font-size: var(--fs-h2);
 }
 
 .panel-body .table-wrap {
@@ -132,7 +132,7 @@
 
 .timeline-item strong,
 .list-item strong {
-  font-size: 1rem;
+  font-size: var(--fs-lg);
 }
 
 @media (max-width: 1439px) and (min-width: 768px) {
@@ -220,13 +220,13 @@
 }
 
 .chart-title {
-  font-size: 0.9375rem;
+  font-size: var(--fs-md);
   font-weight: 600;
   color: var(--text);
 }
 
 .chart-period {
-  font-size: 0.75rem;
+  font-size: var(--fs-xs);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -249,13 +249,13 @@
 
 .chart-box-empty .chart-empty strong {
   color: var(--text);
-  font-size: 0.875rem;
+  font-size: var(--fs-md);
   font-weight: 600;
 }
 
 .chart-box-empty .chart-empty span {
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
 }
 
 .chart {
@@ -282,7 +282,7 @@
 
 .chart-lines .chart-y-label {
   fill: var(--muted);
-  font-size: 10px;
+  font-size: var(--fs-3xs);
   letter-spacing: 0.01em;
   font-variant-numeric: tabular-nums;
 }
@@ -363,7 +363,7 @@
 
 .chart-tick {
   fill: var(--muted);
-  font-size: 10px;
+  font-size: var(--fs-3xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -378,7 +378,7 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   color: var(--muted);
 }
 
@@ -422,7 +422,7 @@
   border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--surface-2) 94%, var(--accent) 6%);
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   line-height: 1.55;
   white-space: nowrap;
   pointer-events: none;
@@ -454,7 +454,7 @@
 
 .chart-tooltip-date {
   display: block;
-  font-size: 0.875rem;
+  font-size: var(--fs-md);
   font-weight: 700;
   margin-bottom: 5px;
 }
@@ -562,19 +562,19 @@
 
 .flow-tile span {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--fs-xs);
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
 .flow-tile strong {
-  font-size: 1.25rem;
+  font-size: var(--fs-2xl);
   font-variant-numeric: tabular-nums;
 }
 
 .flow-tile small {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--fs-xs);
   line-height: 1.45;
 }
 
@@ -607,7 +607,7 @@
 
 .flow-kv dt {
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
 }
 
 .flow-kv dd {
@@ -620,7 +620,7 @@
 .flow-subheading {
   margin: 20px 0 10px;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -633,7 +633,7 @@
 .flow-table th,
 .flow-table td {
   padding: 8px 10px;
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   white-space: nowrap;
 }
 
@@ -650,7 +650,7 @@
 .flow-errors {
   margin: 14px 0 0;
   color: var(--warning-text);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   line-height: 1.5;
 }
 
@@ -721,7 +721,7 @@
 
 .processing-search label {
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
@@ -736,7 +736,7 @@
   color: var(--warning-text);
   border-radius: var(--radius-control);
   padding: var(--space-12) var(--space-16);
-  font-size: 0.875rem;
+  font-size: var(--fs-md);
   line-height: 1.5;
 }
 
@@ -773,12 +773,12 @@
 .processing-row-name {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: 0.9375rem;
+  font-size: var(--fs-md);
 }
 
 .processing-row-motif {
   color: var(--muted);
-  font-size: 0.875rem;
+  font-size: var(--fs-md);
   line-height: 1.45;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -823,7 +823,7 @@
 .processing-detail-head h2 {
   min-width: 0;
   overflow-wrap: anywhere;
-  font-size: 1.25rem;
+  font-size: var(--fs-2xl);
   margin: 0;
 }
 
@@ -837,7 +837,7 @@
 }
 
 .processing-detail-body h3 {
-  font-size: 1rem;
+  font-size: var(--fs-lg);
   margin: var(--space-12) 0 0;
 }
 
@@ -869,7 +869,7 @@
 
 .processing-definition-list dt {
   color: var(--muted);
-  font-size: 0.875rem;
+  font-size: var(--fs-md);
 }
 
 .processing-definition-list dd {
@@ -941,7 +941,7 @@
   }
 
   .processing-search .input {
-    font-size: 1rem;
+    font-size: var(--fs-lg);
   }
 }
 
@@ -969,6 +969,6 @@
 .automation-chart-scroll { overflow-x: auto; }
 .automation-time-chart { width: 100%; height: auto; }
 .automation-step-chart { width: 100%; height: auto; }
-.automation-step-chart .chart-y-label { fill: var(--muted); font-size: 10px; }
+.automation-step-chart .chart-y-label { fill: var(--muted); font-size: var(--fs-3xs); }
 .automation-step-median { fill: var(--accent); opacity: .9; }
 .automation-step-max { fill: var(--accent); opacity: .22; }

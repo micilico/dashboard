@@ -72,7 +72,7 @@
 .selection-summary {
   margin-left: auto;
   color: var(--text-subtle);
-  font-size: 0.9rem;
+  font-size: var(--fs-md);
   white-space: nowrap;
 }
 
@@ -112,13 +112,13 @@
 
 .tracker-stat-card strong {
   color: var(--text);
-  font-size: 0.98rem;
+  font-size: var(--fs-lg);
 }
 
 .tracker-stat-card span {
   margin-top: 4px;
   color: var(--muted);
-  font-size: 0.84rem;
+  font-size: var(--fs-sm);
 }
 
 .tracker-stat-card dl {
@@ -130,7 +130,7 @@
 
 .tracker-stat-card dt {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: var(--fs-xs);
   font-weight: 700;
   text-transform: uppercase;
 }
@@ -138,7 +138,7 @@
 .tracker-stat-card dd {
   margin: 4px 0 0;
   color: var(--text);
-  font-size: 0.92rem;
+  font-size: var(--fs-md);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -200,7 +200,7 @@
   height: 18px;
   border: 1px solid currentColor;
   border-radius: 999px;
-  font-size: 0.72rem;
+  font-size: var(--fs-xs);
   line-height: 1;
 }
 
@@ -242,7 +242,7 @@
 .progress-text {
   margin-top: 6px;
   color: var(--muted);
-  font-size: 0.86rem;
+  font-size: var(--fs-md);
   font-variant-numeric: tabular-nums;
 }
 
@@ -258,7 +258,7 @@
 .row-status {
   min-height: 20px;
   margin-top: 6px;
-  font-size: 0.84rem;
+  font-size: var(--fs-sm);
 }
 
 /* Suivi du traitement automatique (rangement + workflow média) */
@@ -268,7 +268,7 @@
   gap: 6px;
   margin-top: 4px;
   max-width: 380px;
-  font-size: 0.82rem;
+  font-size: var(--fs-sm);
   line-height: 1.35;
   overflow-wrap: anywhere;
 }
@@ -278,7 +278,7 @@
   place-items: center;
   width: 16px;
   height: 16px;
-  font-size: 0.78rem;
+  font-size: var(--fs-xs);
   line-height: 1;
 }
 .processing-line.is-active { color: var(--accent-strong); }
@@ -313,7 +313,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-strong);
-  font-size: 0.86rem;
+  font-size: var(--fs-md);
   font-weight: 600;
   cursor: pointer;
 }
@@ -352,7 +352,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   align-items: center;
   gap: 10px;
   color: var(--text-subtle);
-  font-size: 0.9rem;
+  font-size: var(--fs-md);
 }
 .processing-step-mark {
   flex: none;
@@ -362,7 +362,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   height: 22px;
   border: 1px solid currentColor;
   border-radius: 999px;
-  font-size: 0.72rem;
+  font-size: var(--fs-xs);
   line-height: 1;
 }
 .processing-step-duration {
@@ -370,7 +370,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   opacity: .75;
-  font-size: .82em;
+  font-size: var(--fs-xs);
 }
 .processing-steps li[data-state="done"] { color: var(--success-text); }
 .processing-steps li[data-state="active"] { color: var(--accent-strong); font-weight: 600; }
@@ -382,7 +382,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
 .processing-reason {
   margin: 10px 0 0;
   color: var(--muted);
-  font-size: 0.86rem;
+  font-size: var(--fs-md);
   overflow-wrap: anywhere;
 }
 
@@ -423,7 +423,7 @@ tr:hover { background: var(--row-hover); }
     padding-bottom: 6px;
   }
   .torrents-panel.compact .torrent-table td {
-    font-size: 0.84rem;
+    font-size: var(--fs-sm);
   }
   .torrents-panel.compact .torrent-table .name-button {
     min-height: 34px;
@@ -507,7 +507,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-strong);
-  font-size: .76rem;
+  font-size: var(--fs-xs);
 }
 
 .torrents-panel .filters-panel .filters {
@@ -547,7 +547,7 @@ tr:hover { background: var(--row-hover); }
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-weight: 600;
-  font-size: 0.84rem;
+  font-size: var(--fs-sm);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -585,12 +585,12 @@ tr:hover { background: var(--row-hover); }
 .organize-plan-detail {
   margin-top: 4px;
   color: var(--muted);
-  font-size: 0.82rem;
+  font-size: var(--fs-sm);
 }
 .organize-plan-path {
   display: block;
   margin-top: 6px;
-  font-size: 0.78rem;
+  font-size: var(--fs-xs);
   word-break: break-all;
 }
 .organize-route {
@@ -607,13 +607,13 @@ tr:hover { background: var(--row-hover); }
   border-radius: var(--radius-control);
   background: var(--surface);
   overflow-wrap: anywhere;
-  font-size: .78rem;
+  font-size: var(--fs-xs);
 }
 .organize-route-place::before {
   display: block;
   margin-bottom: 4px;
   color: var(--muted);
-  font-size: .66rem;
+  font-size: var(--fs-2xs);
   font-weight: 700;
   letter-spacing: .08em;
   text-transform: uppercase;
@@ -625,14 +625,14 @@ tr:hover { background: var(--row-hover); }
   background: var(--accent-soft);
 }
 .organize-route-destination::before { content: "Destination"; color: var(--accent-strong); }
-.organize-route-arrow { align-self: center; color: var(--accent-strong); font-size: 1.1rem; }
+.organize-route-arrow { align-self: center; color: var(--accent-strong); font-size: var(--fs-xl); }
 @media (max-width: 767px) {
   .organize-route { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .organize-route-arrow { display: none; }
 }
 .organize-operations {
   margin-top: 8px;
-  font-size: 0.78rem;
+  font-size: var(--fs-xs);
 }
 .organize-operations summary {
   min-height: 44px;
@@ -649,7 +649,7 @@ tr:hover { background: var(--row-hover); }
   border: 0;
   border-radius: 0;
   background: transparent;
-  font-size: 0.76rem;
+  font-size: var(--fs-xs);
 }
 .relink-plan .organize-warning-list li {
   border-color: var(--warning-border);
@@ -699,14 +699,14 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-kicker {
   margin: 0;
   color: var(--accent-strong);
-  font-size: 0.68rem;
+  font-size: var(--fs-2xs);
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
 .organize-workflow-title {
   margin: 2px 0 0;
-  font-size: 1.05rem;
+  font-size: var(--fs-lg);
 }
 .organize-workflow-title:focus {
   outline: none;
@@ -714,7 +714,7 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-detail {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 0.86rem;
+  font-size: var(--fs-md);
 }
 .organize-workflow-count {
   flex: none;
@@ -722,7 +722,7 @@ tr:hover { background: var(--row-hover); }
   border: 1px solid var(--border-faint);
   border-radius: 999px;
   background: var(--surface);
-  font-size: 0.8rem;
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -744,7 +744,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: var(--radius-control);
   background: var(--surface);
   color: var(--text-subtle);
-  font-size: 0.8rem;
+  font-size: var(--fs-sm);
   overflow-wrap: anywhere;
 }
 .organize-workflow-step-mark {
@@ -757,7 +757,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: 50%;
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--fs-xs);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -845,7 +845,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: var(--fs-xs);
   font-weight: 600;
 }
 .organize-workflow-item[data-state="active"] .organize-workflow-chip {
@@ -866,7 +866,7 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-item-meta {
   margin: 0;
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: var(--fs-xs);
 }
 .organize-workflow-route {
   display: grid;
@@ -880,7 +880,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: 8px;
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--fs-xs);
   overflow-wrap: anywhere;
 }
 .organize-workflow-place.destination {
@@ -932,7 +932,7 @@ tr:hover { background: var(--row-hover); }
   border-radius: var(--radius-control);
   background: var(--surface);
   color: var(--muted);
-  font-size: 0.82rem;
+  font-size: var(--fs-sm);
 }
 .organize-workflow-result p {
   margin: 0;
@@ -947,7 +947,7 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-more {
   margin: 0;
   color: var(--text-subtle);
-  font-size: 0.76rem;
+  font-size: var(--fs-xs);
 }
 @keyframes organize-travel {
   0% { left: 0; }

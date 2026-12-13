@@ -3,7 +3,7 @@
     position: absolute;
     right: 2px;
     top: 2px;
-    font-size: .65rem;
+    font-size: var(--fs-3xs);
   }
 
   .overview-view {
@@ -63,7 +63,7 @@
     position: absolute;
     right: 2px;
     top: 2px;
-    font-size: .65rem;
+    font-size: var(--fs-3xs);
   }
 
   .summary-grid {
@@ -118,7 +118,7 @@
   .summary-grid, .toolbar, .content-panel { margin-top: 16px; }
   .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
   .stat { min-height: 96px; padding: 16px; }
-  .stat strong { font-size: 1.35rem; }
+  .stat strong { font-size: var(--fs-2xl); }
   .overview-view { padding: 0; }
   .overview-header { display: grid; }
   .overview-actions { justify-content: flex-start; }
@@ -299,7 +299,7 @@
     display: block;
     margin-bottom: 6px;
     color: var(--text-subtle);
-    font-size: .75rem;
+    font-size: var(--fs-xs);
     font-weight: 600;
     letter-spacing: .045em;
     line-height: 1.35;
@@ -335,7 +335,7 @@
     min-width: 0;
     min-height: 44px;
     padding: 0;
-    font-size: 1.05rem;
+    font-size: var(--fs-lg);
     line-height: 1.45;
     overflow-wrap: anywhere;
     word-break: break-word;
@@ -431,7 +431,7 @@
 
   .torrent-table td::before {
     margin-bottom: 2px;
-    font-size: .68rem;
+    font-size: var(--fs-2xs);
   }
 
   .torrent-table td:nth-child(1) {
@@ -476,7 +476,7 @@
 
   .torrent-table .name-button {
     min-height: 44px;
-    font-size: .98rem;
+    font-size: var(--fs-lg);
     line-height: 1.35;
   }
 
@@ -487,7 +487,7 @@
   .torrent-table .action-row .button {
     min-height: 44px;
     padding: 7px 10px;
-    font-size: .84rem;
+    font-size: var(--fs-sm);
   }
 
   .torrent-table .row-status:empty {
@@ -512,7 +512,7 @@
 
   .torrent-table td::before {
     margin-bottom: 2px;
-    font-size: .68rem;
+    font-size: var(--fs-2xs);
   }
 
   .torrent-table td:nth-child(1) {
@@ -561,7 +561,7 @@
 
   .torrent-table .name-button {
     min-height: 44px;
-    font-size: .96rem;
+    font-size: var(--fs-lg);
     line-height: 1.35;
   }
 
@@ -573,7 +573,7 @@
   .torrent-table .action-row .button {
     min-height: 44px;
     padding: 6px 8px;
-    font-size: .8rem;
+    font-size: var(--fs-sm);
   }
 
   .torrent-table .row-status:empty {
@@ -584,13 +584,13 @@
 @media (max-width: 375px) {
   .summary-grid { grid-template-columns: 1fr 1fr; gap: 6px; }
   .stat { min-height: 80px; padding: 12px; }
-  .stat strong { font-size: 1.2rem; }
+  .stat strong { font-size: var(--fs-xl); }
   .panel-head { padding: 16px; flex-direction: column; align-items: stretch; }
   .home-grid, .home-card { padding: 12px; }
   .quick-actions { grid-template-columns: 1fr; }
   .torrent-table tbody { padding: 0 8px 12px; gap: 8px; }
   .torrent-table tr { padding: 12px; }
-  .torrent-table .name-button { font-size: 0.95rem; }
+  .torrent-table .name-button { font-size: var(--fs-lg); }
   .dialog, .detail-dialog { width: calc(100% - 16px); }
 }
 
@@ -599,7 +599,7 @@
   .summary-grid { gap: 16px; }
   .home-grid { gap: 24px; }
   .stat { min-height: 128px; padding: 28px; }
-  .stat strong { font-size: 1.85rem; }
+  .stat strong { font-size: var(--fs-4xl); }
 }
 
 /* ── Mobile torrent cards: only the decision-making information ── */
@@ -687,7 +687,7 @@
     width: 100%;
     min-height: 44px;
     overflow: hidden;
-    font-size: .98rem;
+    font-size: var(--fs-lg);
     line-height: 1.35;
     text-overflow: ellipsis;
     overflow-wrap: break-word;
@@ -708,7 +708,7 @@
   .torrents-panel .torrent-table .action-row .button {
     min-height: 44px;
     padding: 8px 10px;
-    font-size: .84rem;
+    font-size: var(--fs-sm);
   }
 
   .torrents-panel .torrent-table .progress-text {
@@ -728,7 +728,7 @@
     display: inline;
     margin-bottom: 0;
     margin-right: 4px;
-    font-size: .7rem;
+    font-size: var(--fs-2xs);
     color: var(--text-subtle);
   }
 
@@ -739,7 +739,7 @@
 /* Traitement automatique : ligne lisible sur toutes les largeurs de carte */
 .processing-line { max-width: 100%; }
 @media (max-width: 767px) {
-  .processing-line { font-size: 0.8rem; }
+  .processing-line { font-size: var(--fs-sm); }
   .processing-indicator { max-width: 100%; }
   /* The header button opens the magnet form; the collapsed summary is redundant. */
   #addPanel:not([open]) > summary {

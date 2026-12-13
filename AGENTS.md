@@ -235,10 +235,29 @@ curl -I http://127.0.0.1:3130/healthz
 - Tokens sémantiques dans `common/css/tokens.css` — aucune couleur en dur dans les composants.
 - Palette : fond `#07080B`, surfaces `#101217`/`#151821`, accent indigo `#7C6CFF`, succès `#5EE6A8`, danger `#FF6B72`.
 - Police : Inter Variable, graisses 400/500/600/700, `font-variant-numeric: tabular-nums` pour les données.
-- Rayons : 12 px (contrôles), 18 px (panneaux), 24 px (cartes), 32 px (cartes héro).
-- Espacement : échelle 4/8/12/16/24/32/48/64/96 px.
+- **Échelle typographique tokenisée** (source de vérité : `common/css/tokens.css`) :
+
+  | Token | Valeur | Équivalent / usage |
+  |---|---|---|
+  | `--fs-3xs` | 0.625rem | 10px |
+  | `--fs-2xs` | 0.6875rem | 11px |
+  | `--fs-xs` | 0.75rem | 12px |
+  | `--fs-sm` | 0.8125rem | 13px |
+  | `--fs-md` | 0.875rem | 14px |
+  | `--fs-lg` | 1rem | 16px |
+  | `--fs-xl` | 1.125rem | 18px |
+  | `--fs-2xl` | 1.35rem | ~21.6px, titres de section |
+  | `--fs-3xl` | 1.5rem | 24px |
+  | `--fs-4xl` | 1.65rem | ~26.4px, valeurs de stats |
+  | `--fs-h1` / `--fs-h2` | clamps | h1 / h2 |
+
+- **Aucune valeur de `font-size` littérale en dehors de `tokens.css` — toujours `var(--fs-*)`.** Si une nouvelle taille est nécessaire : convertir en px (`rem × 16`), puis prendre le token le plus proche ; en cas d'égalité → token inférieur.
+- Espacement : `padding`/`margin`/`gap` utilisent `var(--space-4|8|12|16|24|32|48|64|96)` (échelle 4/8/12/16/24/32/48/64/96 px) ; valeurs px littérales interdites dans les CSS de composants.
+- Rayons : `border-radius` utilise `var(--radius-control|panel|card|hero)` (12 px contrôles, 18 px panneaux, 24 px cartes, 32 px cartes héro) ; valeurs px littérales interdites dans les CSS de composants.
 - Breakpoints : 375, 768, 1024, 1440, 1600 px.
 - Style : minimalisme sombre premium, pas de néon, pas de glassmorphism, pas d'emojis comme icônes.
+- **Composant skeleton** (`common/css/components/skeleton.css`, en cours d'ajout) : classe `.skeleton` et variantes `.skeleton-text` / `.skeleton-card`, shimmer discret, `prefers-reduced-motion` respecté ; à utiliser au premier rendu des listes/grilles, avant l'arrivée des données.
+- **Garde-fou design** : script `scripts/design_check.py` (règles couleurs/typographie/rayons/espacements, stdlib uniquement) exécutable via `make design-check`, destiné à rejoindre `make check` et la CI après finalisation ; les couleurs hex ne sont autorisées QUE dans `tokens.css`.
 
 ### Accessibilité
 
@@ -498,6 +517,7 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 5. **Exécuter les tests** (backend + frontend) avant de considérer une tâche terminée.
 6. **Préserver les préfixes publics configurables** dans tous les liens.
 7. **Les tokens CSS partagés sont la source de vérité** — pas de couleurs en dur dans les composants.
-8. **Validation visuelle obligatoire** : comparer le rendu navigateur aux mockups à 1600, 1440, 1024, 768 et 375 px.
-9. **Pas de framework frontend** — HTML/CSS/JS natifs uniquement.
-10. **Les erreurs API ne doivent jamais contenir de secret** — utiliser `error_detail(code, message, recovery)`.
+8. **Respecter l'échelle typographique et les tokens d'espacement/rayons** (`--fs-*`, `--space-*`, `--radius-*`) ; lancer `make design-check` après tout changement CSS.
+9. **Validation visuelle obligatoire** : comparer le rendu navigateur aux mockups à 1600, 1440, 1024, 768 et 375 px.
+10. **Pas de framework frontend** — HTML/CSS/JS natifs uniquement.
+11. **Les erreurs API ne doivent jamais contenir de secret** — utiliser `error_detail(code, message, recovery)`.

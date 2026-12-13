@@ -3,11 +3,11 @@
   gap: 16px; padding: 24px 24px 8px; border-bottom: 1px solid var(--border);
 }
 .panel-head > div { display: grid; gap: 6px; }
-.panel-head p, .card-head p, .muted { color: var(--muted); font-size: .9rem; }
+.panel-head p, .card-head p, .muted { color: var(--muted); font-size: var(--fs-md); }
 .badge {
   display: inline-flex; align-items: center; gap: 6px; min-height: 28px;
   padding: 4px 8px; border-radius: 999px; background: var(--surface-3);
-  color: var(--text); font-size: 0.86rem; white-space: nowrap;
+  color: var(--text); font-size: var(--fs-md); white-space: nowrap;
 }
 .badge.ok { color: var(--success-text); background: var(--success-soft); }
 .badge.warn, .badge.disabled { color: var(--warning-text); background: var(--warning-soft); }
@@ -16,7 +16,7 @@
   min-width: 0; min-height: 44px; display: flex; align-items: center;
   border-color: transparent; border-radius: var(--radius-control);
   background: var(--surface-soft); padding: 10px 12px;
-  text-align: left; font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums;
+  text-align: left; font-size: var(--fs-sm); color: var(--muted); font-variant-numeric: tabular-nums;
 }
 .badge.downloading, .badge.sharing, .badge.complete { color: var(--success-text); background: var(--success-soft); }
 .badge.waiting, .badge.checking, .badge.paused { color: var(--warning-text); background: var(--warning-soft); }
