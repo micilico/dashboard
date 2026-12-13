@@ -177,9 +177,9 @@ docker compose up -d
 
 ```bash
 # Backend Python (pytest)
-pytest torrent-panel/tests/test_backend.py
-pytest prowlarr-panel/tests/test_backend.py
-pytest cloud-panel/tests/test_backend.py
+pytest torrent-panel/tests/
+pytest prowlarr-panel/tests/test_prowlarr_backend.py
+pytest cloud-panel/tests/test_cloud_backend.py
 
 # Frontend JS (node)
 node torrent-panel/tests/frontend_logic.test.js

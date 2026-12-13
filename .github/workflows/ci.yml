@@ -37,6 +37,8 @@ jobs:
         run: make compile
       - name: Run backend and frontend tests
         run: make test
+      - name: Design conformance check
+        run: make design-check
       - name: Check installed dependency consistency
         run: .venv/bin/python -m pip check
 

@@ -3,7 +3,12 @@
 import hashlib
 import re
 import shutil
+import sys
 from pathlib import Path
+
+# Editable installs of dashboard-common may not expose `common` on sys.path
+# (setuptools editable finder mapping), so make the import explicit.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from common import resolve_css_imports
 from common.shell import render_shell_files

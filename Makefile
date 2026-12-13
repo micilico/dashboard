@@ -23,8 +23,8 @@ compile: setup
 
 test-backend: setup
 	$(VENV_PYTHON) -m pytest torrent-panel/tests/ -q
-	$(VENV_PYTHON) -m pytest prowlarr-panel/tests/test_backend.py -q
-	$(VENV_PYTHON) -m pytest cloud-panel/tests/test_backend.py -q
+	$(VENV_PYTHON) -m pytest prowlarr-panel/tests/test_prowlarr_backend.py -q
+	$(VENV_PYTHON) -m pytest cloud-panel/tests/test_cloud_backend.py -q
 
 test-frontend:
 	node torrent-panel/tests/frontend_logic.test.js
@@ -47,7 +47,7 @@ verify-bundles:
 design-check:
 	$(VENV_PYTHON) scripts/design_check.py
 
-check: build compile test verify-bundles
+check: build compile test design-check verify-bundles
 # Activé après finalisation des chantiers design (tokens) : ajouter
 # `design-check` en fin de dépendances, soit :
 # check: build compile test verify-bundles design-check
