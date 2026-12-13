@@ -1488,6 +1488,12 @@ function updateTorrentRowValues(row, torrent) {
 }
 
 function renderTorrentRows(visible) {
+  if (!state.torrentsLoaded && state.backendStatus === BACKEND_STATES.loading) {
+    renderSkeleton(els.rows, "row", 8, { columns: 12 });
+    if (els.empty) els.empty.hidden = true;
+    return [];
+  }
+  els.rows.setAttribute("aria-busy", "false");
   const focused = captureTorrentRowFocus();
   const scrollShell = els.rows?.closest?.(".torrent-table-shell");
   const previousScrollTop = scrollShell?.scrollTop;
@@ -1631,6 +1637,78 @@ function renderAlerts() {
   );
 }
 
+function renderSkeleton(container, variant, count = 3, options = {}) {
+  if (!container) return;
+  if (window.DashboardDOM?.renderSkeleton) {
+    window.DashboardDOM.renderSkeleton(container, variant, count, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  const total = Math.max(0, Math.floor(Number(count) || 0));
+  function line(className = "skeleton-line") {
+    const node = document.createElement("span");
+    node.className = className;
+    return node;
+  }
+  function nodeFor() {
+    if (variant === "metric-card") {
+      const node = document.createElement("article");
+      node.className = "overview-card metric-card skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line("skeleton-line skeleton-line--xs"), line(), line());
+      return node;
+    }
+    if (variant === "stat-card") {
+      const node = document.createElement("article");
+      node.className = "stat panel skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "list-item") {
+      const node = document.createElement("article");
+      node.className = "list-item skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "row") {
+      const row = document.createElement("tr");
+      row.className = "skeleton-row";
+      row.setAttribute("aria-hidden", "true");
+      const cell = document.createElement("td");
+      cell.setAttribute("colspan", String(opts.columns || 1));
+      cell.append(line());
+      row.append(cell);
+      return row;
+    }
+    if (variant === "tile") {
+      const node = document.createElement("div");
+      node.className = "grid-tile skeleton-tile";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line());
+      return node;
+    }
+    const node = document.createElement("div");
+    node.className = "skeleton skeleton-line";
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+  if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "true");
+  const status = document.createElement("span");
+  status.className = "sr-only";
+  status.setAttribute("role", "status");
+  status.textContent = opts.label || "Chargement en cours";
+  const nodes = [status];
+  for (let index = 0; index < total; index += 1) nodes.push(nodeFor());
+  if (typeof container.replaceChildren === "function") {
+    container.replaceChildren(...nodes);
+  } else {
+    container.textContent = "";
+    container.append(...nodes);
+  }
+}
+
 function createSystemState(type, title, message, options = {}) {
   if (window.DashboardDOM?.state) {
     return window.DashboardDOM.state({ type, title, message, compact: options.compact !== false });
@@ -1659,6 +1737,11 @@ function renderServices() {
     ? `${operational}/${services.length} service(s) opérationnel(s).`
     : "Statuts indisponibles.";
   if (!visibleServices.length) {
+    if (state.backendStatus === BACKEND_STATES.loading) {
+      renderSkeleton(els.servicesGrid, "list-item", 4);
+      return;
+    }
+    els.servicesGrid.setAttribute("aria-busy", "false");
     els.servicesGrid.replaceChildren(createSystemState(
       "unavailable",
       "Services indisponibles",
@@ -1666,6 +1749,7 @@ function renderServices() {
     ));
     return;
   }
+  els.servicesGrid.setAttribute("aria-busy", "false");
   els.servicesGrid.replaceChildren(
     ...visibleServices.map((item) => {
       const link = document.createElement(item.action?.url ? "a" : "div");
@@ -1742,6 +1826,10 @@ function trendText(points) {
 }
 
 function renderOverviewMetrics() {
+  if (state.backendStatus === BACKEND_STATES.loading && !state.lastUpdatedAt) {
+    renderSkeleton(els.overviewMetrics, "metric-card", 3);
+    return;
+  }
   const overview = state.dashboard.overview || {};
   const hasMetric = (key) => Number.isFinite(Number(overview[key]));
   if (hasMetric("downloadSpeedBytes")) pushMetricHistory("downloadSpeedBytes", Number(overview.downloadSpeedBytes));
@@ -1773,6 +1861,7 @@ function renderOverviewMetrics() {
       available: hasMetric("activeTorrents"),
     },
   ];
+  els.overviewMetrics.setAttribute("aria-busy", "false");
   els.overviewMetrics.replaceChildren(
     ...cards.map((card) => {
       const article = document.createElement("article");
@@ -1819,6 +1908,11 @@ function renderRecentActivity() {
     ? `${items.length} événement(s) récents affichés.`
     : "Aucun événement récent disponible.";
   if (!items.length) {
+    if (state.backendStatus === BACKEND_STATES.loading) {
+      renderSkeleton(els.activityList, "list-item", 3);
+      return;
+    }
+    els.activityList.setAttribute("aria-busy", "false");
     els.activityList.replaceChildren(createSystemState(
       "empty",
       "Aucune activité récente",
@@ -1826,6 +1920,7 @@ function renderRecentActivity() {
     ));
     return;
   }
+  els.activityList.setAttribute("aria-busy", "false");
   els.activityList.replaceChildren(
     ...items.slice(0, 3).map((item) => {
       const article = document.createElement("article");
@@ -1957,7 +2052,13 @@ function renderProcessingCard() {
     els.processingCardAllLink.href = String(state.processingPrefix || "/processing-panel").replace(/\/$/, "") + "/";
   }
   if (!summary || typeof summary !== "object") {
+    if (!summary && state.backendStatus === BACKEND_STATES.loading) {
+      renderSkeleton(els.processingCardList, "list-item", 3);
+      if (els.processingCardEmpty) els.processingCardEmpty.hidden = true;
+      return;
+    }
     counts.replaceChildren();
+    els.processingCardList.setAttribute("aria-busy", "false");
     list.replaceChildren();
     if (els.processingCardEmpty) els.processingCardEmpty.hidden = false;
     if (els.processingCardSummary) els.processingCardSummary.textContent = "Données de traitement indisponibles.";
@@ -1979,6 +2080,7 @@ function renderProcessingCard() {
     chip("à vérifier", verify, "verify")
   );
   var items = Array.isArray(summary.items) ? summary.items.slice(0, 3) : [];
+  els.processingCardList.setAttribute("aria-busy", "false");
   list.replaceChildren(...items.map(function (item) {
     var li = document.createElement("li");
     li.className = "processing-card-item is-" + (item.category || "unknown");
@@ -2117,7 +2219,7 @@ function render() {
   const rendered = renderTorrentRows(visible);
   renderTorrentRowLimit(visible, rendered);
   els.empty.textContent = state.torrents.length === 0 ? "Aucun torrent pour le moment." : "Aucun torrent ne correspond aux filtres.";
-  els.empty.hidden = visible.length !== 0;
+  els.empty.hidden = visible.length !== 0 || !state.torrentsLoaded;
   els.summary.textContent = visible.length > rendered.length
     ? `${state.renderOffset + 1}–${state.renderOffset + rendered.length} affichés sur ${visible.length} filtrés (${state.torrents.length} au total)`
     : `${visible.length} affiché${visible.length > 1 ? "s" : ""} sur ${state.torrents.length}`;
@@ -2593,6 +2695,11 @@ async function loadTorrents({ silent = false, force = false } = {}) {
     } catch (error) {
       if (revisionAtStart === state.actionRevision) {
         state.backendStatus = state.lastUpdatedAt ? BACKEND_STATES.degraded : BACKEND_STATES.unavailable;
+        if (!state.lastUpdatedAt) {
+          state.torrentsLoaded = true;
+          els.rows?.replaceChildren();
+          if (els.empty) els.empty.hidden = false;
+        }
         if (state.activeView === "home") renderHome();
         showError(error);
         if (!state.lastUpdatedAt) els.refreshStatus.textContent = "Erreur";
@@ -4344,6 +4451,12 @@ async function init() {
   }
   setView(state.activeView, { push: false });
   renderControls();
+  renderSkeleton(els.overviewMetrics, "metric-card", 3);
+  renderSkeleton(els.servicesGrid, "list-item", 4);
+  renderSkeleton(els.activityList, "list-item", 3);
+  renderSkeleton(els.processingCardList, "list-item", 3);
+  renderSkeleton(els.rows, "row", 8, { columns: 12 });
+  if (els.empty) els.empty.hidden = true;
   restartRefreshTimer();
   try {
     await refreshSession();

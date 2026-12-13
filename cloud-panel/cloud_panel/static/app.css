@@ -335,18 +335,6 @@
 .file-table tr.is-busy,
 .grid-tile.is-busy { opacity: .58; cursor: progress; }
 .action-btn:disabled { cursor: progress; opacity: .65; }
-.skeleton-row { pointer-events: none; }
-.skeleton-line {
-  display: block;
-  width: min(100%, 720px);
-  height: 18px;
-  border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2));
-  background-size: 200% 100%;
-  animation: skeleton-shift 1.2s var(--ease-standard) infinite;
-}
-@keyframes skeleton-shift { to { background-position: -200% 0; } }
-
 .file-name-cell { display: flex; align-items: center; gap: var(--space-8); cursor: default; }
 .file-name-cell .file-icon { width: 18px; height: 18px; flex-shrink: 0; color: var(--muted); }
 .file-name-cell .file-icon.folder { color: var(--accent); }

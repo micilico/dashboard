@@ -21,6 +21,7 @@ const state = {
   lastFlows: null,
   uploadRanking: null,
   automationPerf: null,
+  pageLoaded: false,
 };
 
 const els = {
@@ -49,7 +50,86 @@ const els = {
   statusText: document.querySelector("#statusText"),
   sidebarStatusDetail: document.querySelector("#sidebarStatusDetail"),
 };
-const { element, state: systemState } = window.DashboardDOM;
+const { element, state: systemState } = window.DashboardDOM || {};
+
+function renderSkeleton(container, variant, count = 3, options = {}) {
+  if (!container) return;
+  if (window.DashboardDOM?.renderSkeleton) {
+    window.DashboardDOM.renderSkeleton(container, variant, count, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  const total = Math.max(0, Math.floor(Number(count) || 0));
+  function line(className = "skeleton-line") {
+    const node = document.createElement("span");
+    node.className = className;
+    return node;
+  }
+  function nodeFor() {
+    if (variant === "metric-card") {
+      const node = document.createElement("article");
+      node.className = "overview-card metric-card skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line("skeleton-line skeleton-line--xs"), line(), line());
+      return node;
+    }
+    if (variant === "stat-card") {
+      const node = document.createElement("article");
+      node.className = "stat panel skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "list-item") {
+      const node = document.createElement("article");
+      node.className = "list-item skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "row") {
+      const row = document.createElement("tr");
+      row.className = "skeleton-row";
+      row.setAttribute("aria-hidden", "true");
+      const cell = document.createElement("td");
+      cell.setAttribute("colspan", String(opts.columns || 1));
+      cell.append(line());
+      row.append(cell);
+      return row;
+    }
+    if (variant === "tile") {
+      const node = document.createElement("div");
+      node.className = "grid-tile skeleton-tile";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line());
+      return node;
+    }
+    const node = document.createElement("div");
+    node.className = "skeleton skeleton-line";
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+  if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "true");
+  const status = document.createElement("span");
+  status.className = "sr-only";
+  status.setAttribute("role", "status");
+  status.textContent = opts.label || "Chargement en cours";
+  const nodes = [status];
+  for (let index = 0; index < total; index += 1) nodes.push(nodeFor());
+  if (typeof container.replaceChildren === "function") {
+    container.replaceChildren(...nodes);
+  } else {
+    container.textContent = "";
+    container.append(...nodes);
+  }
+}
+
+function markPageLoaded() {
+  state.pageLoaded = true;
+  ["summaryGrid", "contentA", "contentB", "flowsGrid"].forEach((key) => {
+    els[key]?.setAttribute?.("aria-busy", "false");
+  });
+}
 
 function text(value, fallback = "—") {
   const cleaned = String(value ?? "").trim();
@@ -461,6 +541,7 @@ async function renderActivity(payloadOverride) {
   renderList(document.querySelector("#notificationList"), alertItems, "Aucune alerte active.");
 
   els.cardsGrid.replaceChildren(...simulationCards);
+  markPageLoaded();
 }
 
 async function renderStorage(payloadOverride) {
@@ -526,6 +607,7 @@ async function renderStorage(payloadOverride) {
   );
   renderList(document.querySelector("#transferList"), transfers, rclone.errorMessage || "Aucun transfert actif.");
   els.cardsGrid.replaceChildren();
+  markPageLoaded();
 }
 
 async function renderMedia(payloadOverride) {
@@ -583,6 +665,7 @@ async function renderMedia(payloadOverride) {
   );
   renderList(document.querySelector("#taskList"), tasks, "Aucune tâche visible.");
   els.cardsGrid.replaceChildren();
+  markPageLoaded();
 }
 
 async function renderHealth(payloadOverride) {
@@ -649,6 +732,7 @@ async function renderHealth(payloadOverride) {
   );
   renderList(document.querySelector("#healthAlertList"), alertItems, "Aucune alerte.");
   els.cardsGrid.replaceChildren();
+  markPageLoaded();
 }
 
 function svgEl(tag, attrs = {}) {
@@ -1772,6 +1856,7 @@ async function renderStats(payloadOverride) {
   );
   renderList(document.querySelector("#ratioList"), ratioRows, "Aucun torrent au-dessus du seuil.");
   els.cardsGrid.replaceChildren();
+  markPageLoaded();
 }
 
 function renderProcessing(payloadOverride) {
@@ -1792,6 +1877,7 @@ function renderProcessing(payloadOverride) {
       setSidebarStatus,
       setPageStatus,
       systemState,
+      renderSkeleton,
       showToast,
     });
   }
@@ -1814,6 +1900,16 @@ async function load() {
     return state.loadPromise;
   }
   setPageBusy(true);
+  const skeletonCounts = { activity: 3, storage: 5, health: 3, media: 3, stats: 6 };
+  const showInitialSkeleton = state.pageLoaded === false;
+  if (showInitialSkeleton) {
+    if (skeletonCounts[state.section]) {
+      renderSkeleton(els.summaryGrid, "stat-card", skeletonCounts[state.section]);
+    }
+    renderSkeleton(els.contentA, "list-item", 3);
+    renderSkeleton(els.contentB, "list-item", 3);
+    if (state.section === "stats") renderSkeleton(els.flowsGrid, "line", 2);
+  }
   setSidebarStatus("Actualisation en cours", "Synchronisation de la vue.", "checking");
   const request = (async () => {
     try {
@@ -1826,6 +1922,11 @@ async function load() {
       if (state.section === "processing") await renderProcessing();
       setRefreshStamp();
     } catch (error) {
+      if (showInitialSkeleton && state.pageLoaded === false && skeletonCounts[state.section]) {
+        [els.summaryGrid, els.contentA, els.contentB, els.flowsGrid].forEach((container) => {
+          container?.replaceChildren?.();
+        });
+      }
       setSidebarStatus("Erreur de synchronisation", error.message || "Erreur", "unavailable");
       setPageStatus(error.message || "Erreur de chargement.", "error");
       showToast(error.message || "Erreur");

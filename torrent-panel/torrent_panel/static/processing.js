@@ -433,7 +433,11 @@
       return;
     }
     if (!pageState.loaded) {
-      els.list.replaceChildren(makeElement("p", "muted", "Chargement des traitements…"));
+      if (ctx && typeof ctx.renderSkeleton === "function") {
+        ctx.renderSkeleton(els.list, "list-item", 5);
+      } else {
+        els.list.replaceChildren(makeElement("p", "muted", "Chargement des traitements…"));
+      }
       return;
     }
     if (!pageState.items.length) {
@@ -467,6 +471,10 @@
   function renderSummary() {
     if (!els.summary || !ctx) return;
     if (typeof ctx.configureSummaryGrid === "function") ctx.configureSummaryGrid("summary-grid-processing");
+    if (!pageState.loaded && !pageState.loadFailed && typeof ctx.renderSkeleton === "function") {
+      ctx.renderSkeleton(els.summary, "stat-card", 4);
+      return;
+    }
     var active = 0;
     var completed = 0;
     var verify = 0;
@@ -482,6 +490,7 @@
       if (hint) node.append(makeElement("p", "muted", hint));
       return node;
     };
+    els.summary.setAttribute("aria-busy", "false");
     els.summary.replaceChildren(
       card("En cours", String(active), active ? countLabel(active, "traitement actif ou en attente", "traitements actifs ou en attente") : "rien en cours"),
       card("Terminés", String(completed), "dans la fenêtre chargée"),
@@ -880,6 +889,7 @@ pageState.detailTriggerHash = "";
     pageState.loaded = true;
     pageState.fullLoaded = true;
     pageState.loadFailed = false;
+    if (ctx && ctx.state) ctx.state.pageLoaded = true;
     renderSummary();
     syncFilterButtons();
     renderList();
@@ -956,6 +966,7 @@ pageState.detailTriggerHash = "";
       if (changed) {
         pageState.items = mergeActiveWithTerminal([], pageState.activeItems);
         pageState.loaded = true;
+        if (ctx && ctx.state) ctx.state.pageLoaded = true;
         renderSummary();
         syncFilterButtons();
         renderList();
@@ -1130,6 +1141,8 @@ pageState.detailTriggerHash = "";
     bindEvents();
     syncFilterButtons();
     if (els.list) els.list.setAttribute("aria-busy", "true");
+    renderSummary();
+    renderList();
   }
 
   var api = {

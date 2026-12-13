@@ -1377,6 +1377,16 @@ dialog[open] { opacity: 1; transform: none; }
   text-align: center;
 }
 
+.skeleton { position: relative; overflow: hidden; pointer-events: none; background: var(--surface-2); border-radius: var(--radius-control); }
+.skeleton-line { display: block; height: var(--space-12); border-radius: var(--radius-pill); background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2)); background-size: 200% 100%; animation: skeleton-shift 1.2s var(--ease-standard) infinite; }
+.skeleton-line--short { width: 55%; }
+.skeleton-line--xs { width: 35%; }
+.skeleton-card { pointer-events: none; }
+.skeleton-row { pointer-events: none; }
+.skeleton-tile { pointer-events: none; }
+@keyframes skeleton-shift { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .skeleton-line { animation: none; } }
+
 /* Barre d'état globale des tâches de fond (cloud-panel, torrent-panel). */
 .job-status-bar {
   position: fixed;

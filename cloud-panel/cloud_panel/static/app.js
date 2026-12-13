@@ -590,7 +590,12 @@ function runFileLoad(request) {
       renderFiles({ preserveMenu: request.reason === "poll" });
     } catch (e) {
       if (request.id === S.latestLoadId) {
-        if (!S.files.length) $("fileBody").replaceChildren();
+        if (!S.files.length) {
+          $("fileBody").replaceChildren();
+          $("fileGrid")?.replaceChildren();
+          $("fileBody").setAttribute("aria-busy", "false");
+          $("fileGrid")?.setAttribute("aria-busy", "false");
+        }
         showError(e);
       }
     } finally {
@@ -747,20 +752,92 @@ function changePage(delta) {
   loadFiles({ reason: "page" });
 }
 
+function renderSkeleton(container, variant, count = 3, options = {}) {
+  if (!container) return;
+  if (window.DashboardDOM?.renderSkeleton) {
+    window.DashboardDOM.renderSkeleton(container, variant, count, options);
+    return;
+  }
+  const opts = options && typeof options === "object" ? options : {};
+  const total = Math.max(0, Math.floor(Number(count) || 0));
+  function line(className = "skeleton-line") {
+    const node = document.createElement("span");
+    node.className = className;
+    return node;
+  }
+  function nodeFor() {
+    if (variant === "metric-card") {
+      const node = document.createElement("article");
+      node.className = "overview-card metric-card skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line("skeleton-line skeleton-line--xs"), line(), line());
+      return node;
+    }
+    if (variant === "stat-card") {
+      const node = document.createElement("article");
+      node.className = "stat panel skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "list-item") {
+      const node = document.createElement("article");
+      node.className = "list-item skeleton-card";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line(), line());
+      return node;
+    }
+    if (variant === "row") {
+      const row = document.createElement("tr");
+      row.className = "skeleton-row";
+      row.setAttribute("aria-hidden", "true");
+      const cell = document.createElement("td");
+      cell.setAttribute("colspan", String(opts.columns || 1));
+      cell.append(line());
+      row.append(cell);
+      return row;
+    }
+    if (variant === "tile") {
+      const node = document.createElement("div");
+      node.className = "grid-tile skeleton-tile";
+      node.setAttribute("aria-hidden", "true");
+      node.append(line());
+      return node;
+    }
+    const node = document.createElement("div");
+    node.className = "skeleton skeleton-line";
+    node.setAttribute("aria-hidden", "true");
+    return node;
+  }
+  if (typeof container.setAttribute === "function") container.setAttribute("aria-busy", "true");
+  const status = document.createElement("span");
+  status.className = "sr-only";
+  status.setAttribute("role", "status");
+  status.textContent = opts.label || "Chargement en cours";
+  const nodes = [status];
+  for (let index = 0; index < total; index += 1) nodes.push(nodeFor());
+  if (typeof container.replaceChildren === "function") {
+    container.replaceChildren(...nodes);
+  } else {
+    container.textContent = "";
+    container.append(...nodes);
+  }
+}
+
 function renderFileSkeleton() {
   $("emptyState").hidden = true;
   $("paginationBar").hidden = true;
-  $("fileBody").replaceChildren(...Array.from({ length: 5 }, () => {
-    const row = document.createElement("tr");
-    row.className = "skeleton-row";
-    const cell = document.createElement("td");
-    cell.colSpan = 8;
-    const line = document.createElement("span");
-    line.className = "skeleton-line";
-    cell.append(line);
-    row.append(cell);
-    return row;
-  }));
+  const tableWrap = $("filesView")?.querySelector(".table-wrap");
+  const grid = $("fileGrid");
+  if (S.viewMode === "grid") {
+    if (tableWrap) tableWrap.hidden = true;
+    if (grid) grid.hidden = false;
+    renderSkeleton(grid, "tile", 8);
+  } else {
+    if (tableWrap) tableWrap.hidden = false;
+    if (grid) grid.hidden = true;
+    renderSkeleton($("fileBody"), "row", 5, { columns: 8 });
+  }
 }
 
 function rangeSelectTo(idx) {
@@ -1075,6 +1152,8 @@ function renderFiles(options = {}) {
   if (viewToggle) viewToggle.setAttribute("aria-pressed", S.viewMode === "grid" ? "true" : "false");
   const hiddenToggle = $("btnHiddenToggle");
   if (hiddenToggle) hiddenToggle.setAttribute("aria-pressed", S.showHidden ? "true" : "false");
+  $("fileBody").setAttribute("aria-busy", "false");
+  grid?.setAttribute("aria-busy", "false");
   if (all.length === 0) {
     if (tableWrap) tableWrap.hidden = false;
     if (grid) grid.hidden = true;
