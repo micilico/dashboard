@@ -148,7 +148,7 @@ class WaitForRenameStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(stats["immediate"])
         self.assertEqual(stats["polls"], 2)
         self.assertEqual(stats["filesCalls"], 3)
-        self.assertEqual(stats["sleepSeconds"], 0.1 + 0.2)
+        self.assertEqual(stats["sleepSeconds"], 0.02 + 0.05)
         self.assertGreaterEqual(stats["waitSeconds"], stats["sleepSeconds"])
 
     async def test_timeout_required_false(self):
@@ -231,8 +231,8 @@ class ApplyRenamesMetricsTests(unittest.IsolatedAsyncioTestCase):
         await organizer._apply_renames(qbit, VALID_HASH, operations, [], metrics)
         self.assertEqual(metrics["postsSucceeded"], 3)
         self.assertEqual(metrics["extraPolls"], 3)
-        # One adaptive sleep (0.1) per op.
-        self.assertAlmostEqual(metrics["sleepSeconds"], 0.3)
+        # One fast-confirmation sleep (0.02) per op.
+        self.assertAlmostEqual(metrics["sleepSeconds"], 0.06)
         # 1 initial + per op: prefetch + 1 poll fetch.
         self.assertEqual(metrics["filesCalls"], 7)
         self.assertEqual(metrics["immediateConfirmations"], 0)

@@ -1669,6 +1669,18 @@ def _expected_paths(
 
 
 _ADAPTIVE_POLL_DELAYS: tuple[float, ...] = (0.1, 0.2, 0.4, 0.75, 1.0, 2.0)
+# Confirmation waits (rename metadata catch-up, pause settling) are
+# latency-sensitive: qBittorrent usually advertises the change on the
+# very next read, so the first rechecks happen sooner than the generic
+# adaptive cadence above. The ceiling passed by callers (0.5 s) still
+# bounds every delay.
+_FAST_CONFIRMATION_DELAYS: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2, 0.35, 0.5)
+
+
+def _fast_confirmation_delay(attempt: int, ceiling: float) -> float:
+    delay = _FAST_CONFIRMATION_DELAYS[min(max(attempt, 0), len(_FAST_CONFIRMATION_DELAYS) - 1)]
+    return min(delay, ceiling) if ceiling and ceiling > 0 else delay
+
 
 
 def _adaptive_poll_delay(attempt: int, poll_seconds: float) -> float:
@@ -1735,7 +1747,7 @@ async def _wait_for_rename(
         current = _normalized_paths(payload)
         if expected <= current:
             return _stats("prefetch" if polls == 0 else "confirmed")
-        delay = _adaptive_poll_delay(attempt, 0.5)
+        delay = _fast_confirmation_delay(attempt, 0.5)
         sleep_seconds += delay
         await asyncio.sleep(delay)
         polls += 1
@@ -1769,7 +1781,7 @@ async def _wait_until_paused(qbit: Any, torrent_hash: str, timeout_seconds: floa
             raise QbitError(404, "Torrent introuvable après sa mise en pause.")
         if str(torrent.get("state") or "") in _PAUSED_STATES:
             return
-        await asyncio.sleep(_adaptive_poll_delay(attempt, 0.5))
+        await asyncio.sleep(_fast_confirmation_delay(attempt, 0.5))
         attempt += 1
     raise QbitError(409, "qBittorrent n'a pas confirmé la mise en pause — rangement annulé.")
 
