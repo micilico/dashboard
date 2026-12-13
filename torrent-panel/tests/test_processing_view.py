@@ -521,6 +521,23 @@ class ProcessingViewTests(unittest.TestCase):
         self.assertEqual(len(view["items"]), 1)
         self.assertEqual(view["items"][0]["category"], "completed")
 
+    def test_corrupt_processing_types_do_not_break_projection(self):
+        _qbit, manager = build_manager(self.tmp)
+        entry = entry_with(manager, state="completed")
+        entry["processing"] = {
+            "stage": "completed",
+            "status": "completed",
+            "stageDurations": ["not-a-dict"],
+            "stages": {"inventory": True},
+            "events": "not-a-list",
+            "durationSeconds": "NaN-ish",
+        }
+        item = manager.processing_view()["items"][0]
+        self.assertEqual(item["stageDurations"], {})
+        self.assertEqual(item["stages"], [])
+        self.assertEqual(item["events"], [])
+        self.assertIsNone(item["durationSeconds"])
+
     def test_legacy_entry_without_processing_has_no_fabricated_times(self):
         _qbit, manager = build_manager(self.tmp)
         entry = entry_with(manager, state="completed")

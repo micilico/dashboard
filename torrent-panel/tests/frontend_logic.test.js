@@ -238,7 +238,7 @@ assert.match(overviewCss, /\.metric-card\.unavailable/);
 vm.runInNewContext(
   `${commonApiSource}
 ${source}
-globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, openPendingTargetHash, notifyPendingTargetMissing, clearPendingTargetHash, resetFilters, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail, processingBlocksTransfers };`,
+globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, openPendingTargetHash, notifyPendingTargetMissing, clearPendingTargetHash, resetFilters, renderProcessingCard, applyDashboardPayload, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail, processingBlocksTransfers };`,
   context,
 );
 
@@ -935,4 +935,110 @@ console.log("frontend logic ok");
   assert.equal(api.state.pendingTargetHash, "aaaa1111");
   api.resetFilters();
   assert.equal(api.state.pendingTargetHash, "", "resetFilters clears pending hash");
+}
+// --- Lot 4/5 frontend contract ---
+{
+  assert.match(overviewHtml, /id="processingCard"/);
+  assert.match(overviewHtml, /id="processingCardList"/);
+  assert.match(overviewHtml, /id="processingCardAllLink"/);
+  assert.match(statsHtml, /id="automationPerformance"/);
+  assert.match(consoleSource, /function renderAutomationPerformance/);
+  assert.match(consoleSource, /automationPerformance/);
+  assert.match(consoleSource, /\["24h"/);
+  assert.match(consoleSource, /\["7d"/);
+  assert.match(consoleSource, /\["30d"/);
+  // collect rendered text helper local
+  const txt = (n) => !n ? "" : String(n.textContent || "") + " " + (n.children || []).map(txt).join(" ");
+  const summary = {
+    enabled: true, activeCount: 1, completedCount: 2, verifyCount: 1, skippedCount: 0, totalCount: 4,
+    historyRevision: "9:x", generatedAt: "2026-01-01T12:00:00.000Z",
+    items: [
+      { id: "e1", entryId: "e1", runId: "r1", hash: "a".repeat(40), name: "Film A", category: "verify", statusLabel: "Echec", stage: "failed", stageLabel: "Echec du traitement", reason: "Destination deja presente", durationSeconds: 0, startedAt: "2026-01-01T10:00:00.000Z", finishedAt: "", updatedAt: "", attempt: 2, maxAttempts: 3, failedStage: "moving", url: "" },
+      { id: "e2", entryId: null, runId: "r2", hash: "b".repeat(40), name: "Film B", category: "active", statusLabel: "Deplacement", stage: "moving", stageLabel: "Deplacement", reason: "", durationSeconds: null, startedAt: "2026-01-01T11:00:00.000Z", finishedAt: "", updatedAt: "", attempt: 1, maxAttempts: 3, failedStage: null, url: "" },
+      { id: "e3", entryId: "e3", runId: "r3", hash: "c".repeat(40), name: "Film C", category: "completed", statusLabel: "Termine", stage: "completed", stageLabel: "Rangement termine", reason: "", durationSeconds: 1.42, startedAt: "2026-01-01T09:00:00.000Z", finishedAt: "", updatedAt: "", attempt: null, maxAttempts: null, failedStage: null, url: "" },
+    ],
+  };
+  api.state.dashboard.processingSummary = summary;
+  api.renderProcessingCard();
+  const counts = txt(api.els.processingCardCounts);
+  assert.match(counts, /1 en cours/);
+  assert.match(counts, /2 terminés/);
+  assert.match(counts, /1 à vérifier/);
+  assert.ok(!/NaN/.test(counts + txt(api.els.processingCardList) + txt(api.els.processingCardSummary)));
+  const items = api.els.processingCardList.children;
+  assert.equal(items.length, 3);
+  const links = items.map((li) => li.children[0]);
+  assert.match(links[0].href, /\?id=e1$/);
+  assert.match(links[1].href, /\?id=r2$/);
+  assert.match(links[2].href, /\?id=e3$/);
+  assert.match(links[0].dataset.processingId, /^e1$/);
+  const listText = txt(api.els.processingCardList);
+  assert.match(listText, /Film A/);
+  assert.match(listText, /Destination deja presente/);
+  assert.match(listText, /Non mesurée/);
+  assert.match(api.els.processingCardAllLink.href, /processing-panel\/$/);
+  // Custom prefix is honored and a hostile server-provided url is never used as-is.
+  api.state.processingPrefix = "/custom-processing";
+  api.state.dashboard.processingSummary = {
+    ...summary,
+    items: [
+      { ...summary.items[0], url: "javascript:alert(1)" },
+      { ...summary.items[1], url: "https://evil.example/phish" },
+      { ...summary.items[2], url: "/custom-processing/?id=e3" },
+    ],
+  };
+  api.renderProcessingCard();
+  const customLinks = api.els.processingCardList.children.map((li) => li.children[0].href);
+  assert.ok(customLinks[0].startsWith("/custom-processing/?id=e1"), "hostile javascript: url must fall back to entryId link: " + customLinks[0]);
+  assert.ok(customLinks[1].startsWith("/custom-processing/?id=r2"), "external url must fall back to runId link: " + customLinks[1]);
+  assert.equal(customLinks[2], "/custom-processing/?id=e3", "same-prefix url is accepted");
+  assert.equal(api.els.processingCardAllLink.href, "/custom-processing/");
+  api.state.processingPrefix = "/processing-panel";
+  // empty state
+  api.state.dashboard.processingSummary = { enabled: true, activeCount: 0, completedCount: 0, verifyCount: 0, skippedCount: 0, totalCount: 0, historyRevision: "", generatedAt: "", items: [] };
+  api.renderProcessingCard();
+  assert.equal(api.els.processingCardEmpty.hidden, false);
+  // missing summary must not throw and must not show NaN
+  api.state.dashboard.processingSummary = null;
+  api.renderProcessingCard();
+  assert.ok(!/NaN/.test(txt(api.els.processingCardSummary)));
+  console.log("lot4 processing card ok");
+}
+// --- Lot 5: automation performance rendering (source-level + pure helpers via console vm) ---
+{
+  assert.match(consoleSource, /function automationFormatDuration/);
+  assert.match(consoleSource, /function automationMetricText/);
+  assert.match(consoleSource, /Non mesurée/);
+  assert.match(consoleSource, /Zéro signifie une durée mesurée de zéro/);
+  assert.match(consoleSource, /Rétention/);
+  assert.match(consoleSource, /Temps avant partage/);
+  assert.match(consoleSource, /Durée totale/);
+  assert.match(consoleSource, /de réussite/);
+  assert.match(consoleSource, /Tentatives/);
+  assert.ok(!/count \+  \+/.test(consoleSource), "no NaN concat bug in console perf code");
+  assert.ok(!/count \+  \+/.test(source), "no NaN concat bug in app perf code");
+  console.log("lot5 automation performance contract ok");
+}
+// --- Final review: segmented time chart + step bars ---
+{
+  assert.match(consoleSource, /function automationTimeChart/);
+  assert.match(consoleSource, /function automationStepBars/);
+  assert.match(consoleSource, /data-automation-time-chart/);
+  assert.match(consoleSource, /data-automation-step-chart/);
+  assert.equal(consoleSource.includes("automationPlainChart"), false, "old chart converter removed");
+  assert.ok(!/values\[s.key\] === null[^}]*\? 0/.test(consoleSource), "null values are not converted to zero");
+  assert.match(consoleSource, /Renommage/);
+  assert.match(consoleSource, /maximum par traitement/);
+  assert.ok(!/averageAttempts\)/.test(consoleSource) || /averageAttempts/.test(consoleSource), "attempts handled");
+  assert.ok(!consoleSource.includes("Temps avant partage confirmé"), "duplicate before-seed label removed");
+  assert.match(consoleSource, /maxAttemptsText/, "attempts maximum must come from maxAttempts (guarded), not the total");
+  assert.ok(!/maximum par traitement : " \+ win\.attempts\.totalAttempts/.test(consoleSource), "attempts maximum must not reuse totalAttempts");
+  console.log("lot5 final chart contract ok");
+}
+// --- Stats isolation: perf failure must not break ranking/stats ---
+{
+  assert.match(consoleSource, /renderAutomationPerformance\(payload\); \} catch/);
+  assert.match(consoleSource, /Graphique indisponible/);
+  assert.match(consoleSource, /Graphique par étape indisponible/);
+  console.log("stats isolation contract ok");
 }

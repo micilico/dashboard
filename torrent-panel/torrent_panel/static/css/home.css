@@ -978,3 +978,56 @@ td input[type="checkbox"] {
     font-size: .78rem;
   }
 }
+
+/* Lot 4 : carte Traitements accueil */
+.processing-card {
+  grid-column: 1 / -1;
+  padding: 20px 22px;
+}
+.processing-card-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.processing-card-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.processing-card-chip.is-verify { border-color: var(--danger-border); color: var(--danger-text); }
+.processing-card-chip.is-active { color: var(--accent-strong); }
+.processing-card-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.processing-card-link {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 16px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border-radius: var(--radius-panel, 12px);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: inherit;
+  text-decoration: none;
+}
+.processing-card-name { overflow-wrap: anywhere; }
+.processing-card-meta { color: var(--muted, inherit); font-size: 0.875rem; font-variant-numeric: tabular-nums; }
+.processing-card-empty { margin-top: 12px; }
+@media (max-width: 767px) {
+  .processing-card { padding: 16px; }
+  .processing-card-link { flex-direction: column; align-items: flex-start; }
+}

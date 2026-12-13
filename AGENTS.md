@@ -267,11 +267,11 @@ curl -I http://127.0.0.1:3130/healthz
 | GET | `/api/torrents/organize-preview` | Prévisualiser le rangement Jellyfin coordonné à partir des fichiers connus par qBittorrent |
 | POST | `/api/torrents/organize` | Ranger via qBittorrent (`renameFile` + `setLocation`), sans revérification par défaut (`TORRENT_PANEL_ORGANIZER_RECHECK_ENABLED`), pause conservée |
 | GET | `/api/torrents/organize-status` | État des torrents en attente de reprise sécurisée après revérification |
-| GET | `/api/dashboard` | Snapshot vue d'ensemble |
+| GET | `/api/dashboard` | Snapshot vue d'ensemble (inclut `processingSummary` carte Traitements compacte) |
 | GET | `/api/health` | État de santé complet |
 | GET | `/api/activity` | Activité récente |
 | GET | `/api/storage` | Statistiques stockage |
-| GET | `/api/stats` | Statistiques persistantes (volumes, disque, activité, ratio) |
+| GET | `/api/stats` | Statistiques persistantes (volumes, disque, activité, ratio) + `automationPerformance` (24h/7j/30j, rétention 90 j) |
 | GET | `/api/media-workflows` | Snapshot historique des workflows médias (rétrocompatible : ajouts additifs `processing.runId/entryId/events/...` et état `interrupted` au redémarrage uniquement) |
 | GET | `/api/media-workflows/processing` | Projection publique lecture seule de la page Traitements (entrées sanitizées + runs provisoires actifs en mémoire) incluant `historyRevision` ; le topic SSE `processing` envoie une forme réduite `{enabled, activeItems, historyRevision, generatedAt}` (lignes actives et provisoires uniquement, mémoire uniquement, aucun appel distant) et les clients refont un GET complet quand `historyRevision` change |
 | GET | `/api/data` | Flux serveur (qBittorrent, rclone, réseau hôte) et flux de la page (HTTP/SSE) |
@@ -375,6 +375,8 @@ La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
 | `TORRENT_PANEL_STATS_PUBLIC_PREFIX` | Préfixe public page Statistiques (défaut `/stats-panel`) |
 | `TORRENT_PANEL_PROCESSING_PUBLIC_PREFIX` | Préfixe public page Traitements (défaut `/processing-panel`) ; le bloc Caddy correspondant doit suivre si le préfixe change |
 | `TORRENT_PANEL_LIVE_PROCESSING_INTERVAL_SECONDS` | Cadence du topic SSE `processing` (défaut 1 s, minimum 0.5 s) ; seuls les changements d'état actif ou de `historyRevision` sont diffusés (fingerprint) |
+| `TORRENT_PANEL_AUTOMATION_METRICS_STATE_PATH` | Métriques compactes d’automatisation persistées (défaut `data/automation-metrics-state.json`) |
+| `TORRENT_PANEL_AUTOMATION_METRICS_RETENTION_DAYS` | Rétention des métriques compactes d’automatisation (défaut 90 jours, distincte de l’historique Traitements limité en nombre d’entrées) |
 | `TORRENT_PANEL_STATS_STATE_PATH` | Fichier d'état des statistiques (défaut `data/stats-state.json`) |
 | `TORRENT_PANEL_STATS_HISTORY_DAYS` | Fenêtre d'historique en jours (défaut 60) |
 | `TORRENT_PANEL_RATIO_MONITOR_STATE_PATH` | Fichier d'état du seuil de ratio (défaut `data/ratio-monitor-state.json`) |

@@ -73,6 +73,10 @@ _VOLATILE_FINGERPRINT_KEYS = frozenset(
         "checkedAt",
         "lastSuccessfulCheckAt",
         "lastSuccessfulRefreshAt",
+        # Sliding window bounds of automation performance: series buckets
+        # are UTC-aligned, so only these bounds move on every collect.
+        "since",
+        "until",
     }
 )
 

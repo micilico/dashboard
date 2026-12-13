@@ -47,7 +47,20 @@ la projection complète. L'historique conserve les entrées les plus récentes
 dans la limite `TORRENT_PANEL_MEDIA_AUTOMATION_HISTORY_LIMIT` (60 par
 défaut) ; une entrée coupée par un redémarrage y figure comme interrompue,
 sans jamais être relancée automatiquement. Aucune opération métier (pause,
-rangement, relance, scan) n'est déclenchée depuis cette page.
+rangement, relance, scan) n'est déclenchée depuis cette page. La vue
+d'ensemble affiche une carte **Traitements** compacte (compteurs et
+traitements récents ou à vérifier, liens vers le détail) alimentée par le
+même snapshot, en lecture seule également.
+
+La section **Performances des automatisations** de la page Statistiques
+(24 h, 7 j, 30 j) agrège des métriques compactes persistées séparément
+(`TORRENT_PANEL_AUTOMATION_METRICS_STATE_PATH`, rétention
+`TORRENT_PANEL_AUTOMATION_METRICS_RETENTION_DAYS`, 90 jours par défaut) :
+taux de réussite, médiane/P95/maximum du temps avant partage, de la pause,
+du renommage, du rangement, du stockage rclone et de la durée totale, avec
+les effectifs de mesures. Ces métriques ne contiennent ni chronologie ni
+chemins et ne prolongent pas l'historique Traitements, qui reste borné en
+nombre d'entrées.
 
 La page Statistiques propose un classement des dix torrents ayant envoyé le plus
 de données sur une période (aujourd’hui, 7 jours, 30 jours ou dates personnalisées).

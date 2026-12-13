@@ -55,6 +55,7 @@ const state = {
     storage: {},
     quickActions: [],
     mediaAutomation: { enabled: false, entries: [], notification: null },
+    processingSummary: null,
   },
   storage: { disk: {}, rclone: {} },
   activity: { summary: {}, timeline: [] },
@@ -144,6 +145,12 @@ const els = {
   activitySummary: document.querySelector("#activitySummary"),
   activityList: document.querySelector("#activityList"),
   overviewMetrics: document.querySelector("#overviewMetrics"),
+  processingCard: document.querySelector("#processingCard"),
+  processingCardSummary: document.querySelector("#processingCardSummary"),
+  processingCardCounts: document.querySelector("#processingCardCounts"),
+  processingCardList: document.querySelector("#processingCardList"),
+  processingCardEmpty: document.querySelector("#processingCardEmpty"),
+  processingCardAllLink: document.querySelector("#processingCardAllLink"),
   homeNavLink: document.querySelector("#homeLink, #homeNavLink"),
   bottomHomeNavLink: document.querySelector("#bottomHomeLink"),
   bottomTorrentsNavLink: document.querySelector("#bottomTorrentLink"),
@@ -1917,8 +1924,92 @@ function renderActiveDownloads() {
   }));
 }
 
+function processingCardDuration(item) {
+  var raw = item ? item.durationSeconds : null;
+  if (raw === null || raw === undefined || raw === "" || !Number.isFinite(Number(raw))) return "Non mesurée";
+  return formatProcessingDuration(Number(raw));
+}
+function processingCardMotif(item) {
+  if (!item) return "";
+  if (item.category === "verify" || item.category === "skipped") {
+    var reason = String(item.reason || "").trim().split(" \u2014 ")[0].split(" ; ")[0].trim();
+    if (reason) return reason;
+  }
+  return String(item.stageLabel || item.statusLabel || item.reason || "");
+}
+function processingCardUrl(item) {
+  var prefix = String(state.processingPrefix || "/processing-panel").replace(/\/$/, "");
+  if (item && typeof item.url === "string" && item.url.trim()) {
+    var candidate = item.url.trim();
+    // Only accept same-panel relative URLs under the configured prefix.
+    if (candidate === prefix + "/" || candidate.startsWith(prefix + "/?")) return candidate;
+  }
+  if (item && item.entryId) return prefix + "/?id=" + encodeURIComponent(item.entryId);
+  if (item && item.runId) return prefix + "/?id=" + encodeURIComponent(item.runId);
+  return prefix + "/";
+}
+function renderProcessingCard() {
+  if (!els.processingCard || !els.processingCardCounts || !els.processingCardList) return;
+  var summary = state.dashboard.processingSummary;
+  var counts = els.processingCardCounts;
+  var list = els.processingCardList;
+  if (els.processingCardAllLink) {
+    els.processingCardAllLink.href = String(state.processingPrefix || "/processing-panel").replace(/\/$/, "") + "/";
+  }
+  if (!summary || typeof summary !== "object") {
+    counts.replaceChildren();
+    list.replaceChildren();
+    if (els.processingCardEmpty) els.processingCardEmpty.hidden = false;
+    if (els.processingCardSummary) els.processingCardSummary.textContent = "Données de traitement indisponibles.";
+    return;
+  }
+  var active = Number(summary.activeCount) || 0;
+  var completed = Number(summary.completedCount) || 0;
+  var verify = Number(summary.verifyCount) || 0;
+  function chip(label, value, tone) {
+    var node = document.createElement("span");
+    node.className = "processing-card-chip is-" + tone;
+    node.dataset.processingCount = label;
+    node.textContent = value + " " + label;
+    return node;
+  }
+  counts.replaceChildren(
+    chip("en cours", active, "active"),
+    chip(completed === 1 ? "terminé" : "terminés", completed, "completed"),
+    chip("à vérifier", verify, "verify")
+  );
+  var items = Array.isArray(summary.items) ? summary.items.slice(0, 3) : [];
+  list.replaceChildren(...items.map(function (item) {
+    var li = document.createElement("li");
+    li.className = "processing-card-item is-" + (item.category || "unknown");
+    li.dataset.processingCardItem = "";
+    var link = document.createElement("a");
+    link.className = "processing-card-link";
+    link.href = processingCardUrl(item);
+    link.dataset.processingId = String(item.entryId || item.runId || item.id || "");
+    var name = document.createElement("strong");
+    name.className = "processing-card-name";
+    name.textContent = item.name || "Torrent";
+    var meta = document.createElement("span");
+    meta.className = "processing-card-meta";
+    meta.textContent = [processingCardMotif(item), processingCardDuration(item)].filter(Boolean).join(" \u00b7 ");
+    link.append(name, meta);
+    link.setAttribute("aria-label", "Voir le détail de " + (item.name || "ce traitement"));
+    li.append(link);
+    return li;
+  }));
+  if (els.processingCardEmpty) els.processingCardEmpty.hidden = items.length > 0;
+  if (els.processingCardSummary) {
+    if (summary.enabled === false) els.processingCardSummary.textContent = "Automatisation désactivée : historique consultable.";
+    else if (verify > 0) els.processingCardSummary.textContent = verify + (verify > 1 ? " traitements nécessitent" : " traitement nécessite") + " une vérification.";
+    else if (active > 0) els.processingCardSummary.textContent = active + (active > 1 ? " traitements en cours" : " traitement en cours") + ".";
+    else els.processingCardSummary.textContent = "Aucun traitement en cours.";
+  }
+}
+
 function renderHome() {
   renderActiveDownloads();
+  renderProcessingCard();
   const backendStatus = state.backendStatus || BACKEND_STATES.loading;
   if (backendStatus === BACKEND_STATES.loading || backendStatus === BACKEND_STATES.unavailable || backendStatus === BACKEND_STATES.empty) {
     const unavailable = backendStatus === BACKEND_STATES.unavailable;
@@ -2155,6 +2246,7 @@ function applyDashboardPayload(payload) {
     mediaAutomation: payload.mediaAutomation && typeof payload.mediaAutomation === "object"
       ? payload.mediaAutomation
       : { enabled: false, entries: [], notification: null },
+    processingSummary: payload.processingSummary && typeof payload.processingSummary === "object" ? payload.processingSummary : null,
   };
   if (state.activeView === "home") scheduleRender();
 }

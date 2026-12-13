@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import httpx
@@ -39,9 +40,12 @@ from ..config import (
     SSH_PROWLARR_HOST,
     SSH_PROWLARR_PORT,
     STORAGE_PUBLIC_PREFIX,
+    AUTOMATION_METRICS_RETENTION_DAYS,
 )
 from ..qbittorrent import AsyncTTLCache, QbitError
 from .media_automation import now_iso
+
+logger = logging.getLogger(__name__)
 
 
 _PROWLARR_CACHE = AsyncTTLCache(MONITOR_PROWLARR_CACHE_TTL_SECONDS)
@@ -535,6 +539,7 @@ async def _dashboard_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
         "recentActivity": recent_activity,
         "storage": storage.get("disk", {}),
         "mediaAutomation": media_automation.snapshot(),
+        "processingSummary": _processing_summary_snapshot(app),
         "quickActions": [
             {"id": "add-torrent", "label": "Ajouter un torrent", "url": f"{torrents_url}&add=1"},
             {"id": "search-release", "label": "Rechercher une release", "url": prowlarr_search_url},
@@ -780,6 +785,37 @@ async def _activity_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
     }
 
 
+def _processing_summary_snapshot(app: FastAPI) -> dict[str, Any]:
+    """Home processing card payload, isolated like the stats perf snapshot:
+    a projection failure must never take down the whole dashboard."""
+    try:
+        manager = getattr(app.state, "media_automation", None)
+        factory = getattr(manager, "processing_summary", None) if manager is not None else None
+        if not callable(factory):
+            return {}
+        result = factory()
+        return result if isinstance(result, dict) else {}
+    except Exception:
+        logger.warning("processing summary snapshot failed", exc_info=True)
+        return {}
+
+
+def _automation_performance_snapshot(app: FastAPI) -> dict[str, Any]:
+    """Performance snapshot isolated from core stats: any failure here
+    returns an empty-but-valid payload instead of breaking /stats."""
+    empty: dict[str, Any] = {"generatedAt": None, "timezone": "UTC", "retentionDays": AUTOMATION_METRICS_RETENTION_DAYS, "coverage": {}, "windows": {}}
+    try:
+        manager = getattr(app.state, "media_automation", None)
+        factory = getattr(manager, "automation_performance", None) if manager is not None else None
+        if not callable(factory):
+            return empty
+        result = factory()
+        return result if isinstance(result, dict) else empty
+    except Exception:
+        logger.warning("automation performance snapshot failed", exc_info=True)
+        return empty
+
+
 async def _stats_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
     qbit = app.state.qbit
     torrents: list[dict[str, Any]] = []
@@ -806,6 +842,7 @@ async def _stats_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
     )
     return {
         "generatedAt": dashboard.get("generatedAt"),
+        "automationPerformance": _automation_performance_snapshot(app),
         "stats": stats,
         "ratioThreshold": ratio_monitor.settings() if ratio_monitor is not None else {},
         "ratioAlerts": ratio_monitor.evaluate(torrents) if ratio_monitor is not None else [],

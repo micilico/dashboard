@@ -1,7 +1,8 @@
 .env
 
-# Local agent scratch (change briefs)
-.opencode/briefs/
+# Local agent scratch (change briefs, skills locales)
+.opencode/
+.DS_Store
 
 # Local runtimes and generated caches
 .venv*/
@@ -17,6 +18,8 @@ logs/
 **/logs/
 cloud-panel/data/
 torrent-panel/data/media-automation-state.json
+torrent-panel/data/automation-metrics-state.json
+torrent-panel/data/jobs-state.json
 torrent-panel/data/notification-state.json
 torrent-panel/data/stats-state.json
 torrent-panel/data/ratio-monitor-state.json

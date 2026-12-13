@@ -47,6 +47,8 @@ from ..config import (
     MEDIA_AUTOMATION_MAX_MOUNT_RETRIES,
     MEDIA_AUTOMATION_MAX_RCLONE_RETRIES,
     MEDIA_AUTOMATION_POLL_SECONDS,
+    AUTOMATION_METRICS_RETENTION_DAYS,
+    AUTOMATION_METRICS_STATE_PATH,
     MEDIA_AUTOMATION_STATE_PATH,
     MEDIA_MOUNT_PATH,
     MONITOR_HTTP_TIMEOUT_SECONDS,
@@ -63,6 +65,7 @@ from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
 from .auto_organize import _REFRESH_ATTEMPTS, _mount_relative_dir, _refresh_with_ancestors, organize_completed_torrent
 from .processing_progress import PROCESSING_STAGES, STAGE_LABELS, ProcessingProgressRegistry
+from .automation_metrics import AutomationMetricsStore
 from .request_stats import record_rclone_coalesced, record_rclone_request
 
 logger = logging.getLogger("torrent_panel.media_automation")
@@ -226,6 +229,8 @@ class MediaAutomationConfig:
     auto_organize_inventory_concurrency: int = 2
     auto_organize_preanalysis_enabled: bool = False
     auto_organize_preanalysis_threshold: float = 0.95
+    automation_metrics_path: Path | None = None
+    automation_metrics_retention_days: int = 90
     auto_organize_manifest_index_enabled: bool = False
 
 
@@ -270,6 +275,8 @@ def build_media_automation_config() -> MediaAutomationConfig:
             0.5, min(1.0, AUTO_ORGANIZE_PREANALYSIS_THRESHOLD)
         ),
         auto_organize_manifest_index_enabled=AUTO_ORGANIZE_MANIFEST_INDEX_ENABLED,
+        automation_metrics_path=AUTOMATION_METRICS_STATE_PATH,
+        automation_metrics_retention_days=max(1, AUTOMATION_METRICS_RETENTION_DAYS),
     )
 
 
@@ -300,6 +307,8 @@ class MediaAutomationManager:
         self._inventory_cache = inventory_cache
         self._processed_hashes: dict[str, dict[str, Any]] = {}
         self._history: list[dict[str, Any]] = []
+        _metrics_path = getattr(config, "automation_metrics_path", None) or (config.state_path.parent / "automation-metrics-state.json")
+        self._automation_metrics = AutomationMetricsStore(_metrics_path, retention_days=int(getattr(config, "automation_metrics_retention_days", 90) or 90))
         self._history_revision_cache: tuple[str, tuple[str, ...]] | None = None
         self._known_completion: dict[str, bool] = {}
         # Every hash ever observed by this manager instance. Unlike
@@ -474,6 +483,11 @@ class MediaAutomationManager:
             if not record or record.get("status") != "active":
                 if record is None:
                     self._touch_history_revision(entry)
+                try:
+                    if str(entry.get("state") or "") in TERMINAL_ENTRY_STATES:
+                        self._automation_metrics.record_entry(entry)
+                except Exception:
+                    logger.debug("automation metric record failed", exc_info=True)
                 continue
             organize = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
             state = str(entry.get("state") or "")
@@ -514,6 +528,11 @@ class MediaAutomationManager:
                 self._copy_processing_measures(entry, final_record)
             else:
                 self._touch_history_revision(entry)
+            try:
+                if str(entry.get("state") or "") in TERMINAL_ENTRY_STATES:
+                    self._automation_metrics.record_entry(entry)
+            except Exception:
+                logger.debug("automation metric record failed", exc_info=True)
 
     async def start(self) -> None:
         self._load_state()
@@ -546,6 +565,7 @@ class MediaAutomationManager:
         # No stuck indicator after a restart: restored pending torrents are
         # republished as queued when the manager starts again.
         self._processing.interrupt_active("Traitement interrompu par l'arrêt du service.")
+        self._automation_metrics.flush()
         self._save_state()
 
     async def bootstrap(self) -> None:
@@ -599,6 +619,10 @@ class MediaAutomationManager:
                         if not str(entry.get("errorMessage") or "").strip():
                             entry["errorMessage"] = "Traitement interrompu par le redémarrage du service."
                         entry["retry"] = {"full": True, "jellyfin": False}
+            try:
+                self._automation_metrics.observe_entries(self._history, seed=not self._automation_metrics.seeded)
+            except Exception:
+                logger.debug("automation metrics seed failed", exc_info=True)
             if isinstance(pending, dict):
                 # Torrents enqueued before a restart keep their pending
                 # snapshot (taken at completion detection) so the workflow,
@@ -1814,7 +1838,8 @@ class MediaAutomationManager:
             status_label = str(entry.get("stateLabel") or "") if entry else ""
             status_label = status_label or stage_label or PROCESSING_CATEGORY_LABELS[category]
         stage_durations: dict[str, float] = {}
-        for key, value in (proc.get("stageDurations") or {}).items():
+        raw_stage_durations = proc.get("stageDurations")
+        for key, value in (raw_stage_durations.items() if isinstance(raw_stage_durations, dict) else []):
             number = _finite_number(value)
             if str(key) in STAGE_LABELS and number is not None:
                 stage_durations[str(key)] = number
@@ -1866,7 +1891,11 @@ class MediaAutomationManager:
             "completedAt": str(entry.get("completedAt") or "") if entry else "",
             "durationSeconds": total_seconds,
             "stageDurations": stage_durations,
-            "stages": [str(s) for s in (proc.get("stages") or []) if str(s) in STAGE_LABELS],
+            "stages": [
+                str(s)
+                for s in (proc.get("stages") if isinstance(proc.get("stages"), list) else [])
+                if str(s) in STAGE_LABELS
+            ],
             "events": self._project_events(proc),
             "eventsTruncated": bool(proc.get("eventsTruncated")),
             "durations": {
@@ -1995,6 +2024,69 @@ class MediaAutomationManager:
             "generatedAt": now_iso(),
         }
 
+    def processing_summary(self) -> dict[str, Any]:
+        view = self.processing_view()
+        items_all = view["items"]
+        counts = {"active": 0, "completed": 0, "verify": 0, "skipped": 0}
+        for item in items_all:
+            category = str(item.get("category") or "")
+            if category in counts:
+                counts[category] += 1
+        grouped: list[dict[str, Any]] = []
+        for category in ("verify", "active", "completed", "skipped"):
+            group = [item for item in items_all if item.get("category") == category]
+            group.sort(key=lambda item: str(item.get("updatedAt") or item.get("startedAt") or ""), reverse=True)
+            grouped.extend(group)
+        top: list[dict[str, Any]] = []
+        for item in grouped[:3]:
+            entry_id = item.get("entryId")
+            run_id = item.get("runId")
+            selection = entry_id or run_id or item.get("id")
+            url = f"{PROCESSING_PUBLIC_PREFIX or ''}/?id={selection}" if selection else f"{PROCESSING_PUBLIC_PREFIX or ''}/"
+            top.append(
+                {
+                    "id": item.get("id"),
+                    "entryId": entry_id,
+                    "runId": run_id,
+                    "hash": item.get("hash"),
+                    "name": item.get("name"),
+                    "category": item.get("category"),
+                    "statusLabel": item.get("statusLabel"),
+                    "stage": item.get("stage"),
+                    "stageLabel": item.get("stageLabel"),
+                    "reason": item.get("reason") or "",
+                    "durationSeconds": item.get("durationSeconds"),
+                    "startedAt": item.get("startedAt"),
+                    "finishedAt": item.get("finishedAt"),
+                    "updatedAt": item.get("updatedAt"),
+                    "attempt": item.get("attempt"),
+                    "maxAttempts": item.get("maxAttempts"),
+                    "failedStage": item.get("failedStage"),
+                    "url": url,
+                }
+            )
+        return {
+            "enabled": self._config.enabled,
+            "activeCount": counts["active"],
+            "completedCount": counts["completed"],
+            "verifyCount": counts["verify"],
+            "skippedCount": counts["skipped"],
+            "totalCount": len(items_all),
+            "historyRevision": view["historyRevision"],
+            "generatedAt": view["generatedAt"],
+            "items": top,
+        }
+
+    def automation_performance(self) -> dict[str, Any]:
+        retention = int(getattr(self._automation_metrics, "retention_days", 90) or 90)
+        empty = {"generatedAt": None, "timezone": "UTC", "retentionDays": retention, "coverage": {}, "windows": {}}
+        try:
+            result = self._automation_metrics.snapshot()
+        except Exception:
+            logger.warning("automation performance snapshot failed", exc_info=True)
+            return empty
+        return result if isinstance(result, dict) else empty
+
     def snapshot(self) -> dict[str, Any]:
         entries = [dict(item) for item in self._history[: min(len(self._history), self._config.history_limit)]]
         return {
@@ -2057,6 +2149,16 @@ class MediaAutomationManager:
                         reason="Traitement interrompu." if isinstance(exc, asyncio.CancelledError) else sanitize_error_message(str(exc)),
                         code="interrupted" if isinstance(exc, asyncio.CancelledError) else "unexpected_error",
                     )
+                    if str(entry.get("state") or "") in ACTIVE_ENTRY_STATES:
+                        entry["errorMessage"] = (
+                            "Traitement interrompu."
+                            if isinstance(exc, asyncio.CancelledError)
+                            else sanitize_error_message(str(exc))
+                        )
+                        self._update_entry_state(entry, "failed", "Échec définitif")
+                    # Refresh copied measures + compact metric on the terminal
+                    # record just published (never reopens it as completed).
+                    self._close_processing_records([entry])
                     raise
             else:
                 self._update_entry_state(entry, "jellyfin_requested", "Scan Jellyfin demandé")
@@ -2069,7 +2171,20 @@ class MediaAutomationManager:
                         reason="Traitement interrompu." if isinstance(exc, asyncio.CancelledError) else sanitize_error_message(str(exc)),
                         code="interrupted" if isinstance(exc, asyncio.CancelledError) else "unexpected_error",
                     )
+                    if str(entry.get("state") or "") in ACTIVE_ENTRY_STATES:
+                        entry["errorMessage"] = (
+                            "Traitement interrompu."
+                            if isinstance(exc, asyncio.CancelledError)
+                            else sanitize_error_message(str(exc))
+                        )
+                        self._update_entry_state(entry, "failed", "Échec définitif")
+                    self._close_processing_records([entry])
                     raise
+                # The Jellyfin attempt publishes its own terminal stage but
+                # does not close/copy measures or record the compact metric;
+                # do it here so a Jellyfin-only retry cannot leave stale
+                # durations behind (re-seeded under a new timestamp later).
+                self._close_processing_records([entry])
             self._save_state()
             return dict(entry)
 

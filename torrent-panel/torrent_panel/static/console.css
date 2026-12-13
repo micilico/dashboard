@@ -950,3 +950,25 @@
     transition: none;
   }
 }
+
+/* Lot 5 : performances des automatisations (Statistiques) */
+.automation-perf-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-16);
+  align-items: end;
+  margin-bottom: var(--space-16);
+}
+.automation-perf-controls label { display: grid; gap: var(--space-8); font-weight: 600; }
+.automation-perf-summary { margin: 0 0 var(--space-16); font-variant-numeric: tabular-nums; }
+.automation-perf-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-16); }
+.automation-perf-coverage { margin-top: var(--space-16); }
+.automation-perf-steps { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.automation-perf-steps th, .automation-perf-steps td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+@media (max-width: 1023px) { .automation-perf-charts { grid-template-columns: 1fr; } }
+.automation-chart-scroll { overflow-x: auto; }
+.automation-time-chart { width: 100%; height: auto; }
+.automation-step-chart { width: 100%; height: auto; }
+.automation-step-chart .chart-y-label { fill: var(--muted); font-size: 10px; }
+.automation-step-median { fill: var(--accent); opacity: .9; }
+.automation-step-max { fill: var(--accent); opacity: .22; }

@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Dashboard · Centre de contrôle</title>
-    <link rel="stylesheet" href="./static/dist/app.min.css?v=789ffda514f9">
+    <link rel="stylesheet" href="./static/dist/app.min.css?v=89bec37f1504">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -191,6 +191,18 @@
 
         <div class="overview-grid">
           <div id="overviewMetrics" class="metrics-grid" aria-label="Indicateurs clés" data-od-id="metrics-row"></div>
+          <section class="overview-card processing-card" id="processingCard" aria-labelledby="processingCardTitle" data-od-id="processing-card">
+            <div class="card-head card-head-spread">
+              <div>
+                <h3 id="processingCardTitle">Traitements</h3>
+                <p id="processingCardSummary">Suivi des rangements automatiques.</p>
+              </div>
+              <a id="processingCardAllLink" class="card-link" href="/processing-panel/">Tous les traitements</a>
+            </div>
+            <div id="processingCardCounts" class="processing-card-counts" aria-live="polite"></div>
+            <ul id="processingCardList" class="processing-card-list"></ul>
+            <p id="processingCardEmpty" class="muted processing-card-empty" hidden>Aucun traitement pour le moment.</p>
+          </section>
           <div class="overview-lower-grid">
             <section class="overview-card services-card" aria-labelledby="servicesTitle" data-od-id="services-section">
               <div class="card-head card-head-spread">
@@ -559,7 +571,7 @@
     </aside>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="./config.js?v=789ffda514f9"></script>
-    <script src="./static/dist/app.min.js?v=789ffda514f9" defer></script>
+    <script src="./config.js?v=89bec37f1504"></script>
+    <script src="./static/dist/app.min.js?v=89bec37f1504" defer></script>
   </body>
 </html>

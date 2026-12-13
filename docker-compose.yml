@@ -51,6 +51,7 @@ services:
       TORRENT_PANEL_HOST: 127.0.0.1
       TORRENT_PANEL_PORT: ${TORRENT_PANEL_PORT:-3110}
       TORRENT_PANEL_MEDIA_AUTOMATION_STATE_PATH: /app/data/media-automation-state.json
+      TORRENT_PANEL_AUTOMATION_METRICS_STATE_PATH: /app/data/automation-metrics-state.json
       TORRENT_PANEL_NOTIFICATION_STATE_PATH: /app/data/notification-state.json
       TORRENT_PANEL_AUTOMATION_RULES_STATE_PATH: /app/data/automation-rules.json
     volumes:
