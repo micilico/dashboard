@@ -40,9 +40,12 @@ class StatsStore:
         self._state_path = state_path
         self._history_days = max(7, int(history_days))
         self._state = self._load()
-        self._last_save_at = 0.0
         self._dirty = False
         self._persist_debounce_seconds = max(0.0, persist_debounce_seconds)
+        # monotonic() can be arbitrarily small on a freshly booted host: anchor
+        # the debounce window in the past so the first dirty observation always
+        # persists.
+        self._last_save_at = time.monotonic() - max(60.0, self._persist_debounce_seconds)
         self._lock = threading.RLock()
 
     def observe(
