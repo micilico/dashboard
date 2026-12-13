@@ -12,6 +12,7 @@
   --border: rgba(255, 255, 255, 0.09);
   --accent: #7c6cff;
   --accent-strong: #9a8fff;
+  --accent-hover: #9a8fff;
   --accent-action: #6958ed;
   --accent-action-hover: #5f4ddb;
   --accent-soft: color-mix(in oklab, var(--accent), transparent 82%);

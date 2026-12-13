@@ -361,7 +361,10 @@ API** : le visiteur choisit un dossier parent, le script recrée le sous-dossier
 du partage et streame chaque fichier dedans (progression + annulation). Aucun
 ZIP ni temporaire serveur. Repli « téléchargement multiple » pour les
 navigateurs sans `showDirectoryPicker` (fichiers à plat, sous-dossiers perdus).
-La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
+La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`
+et `/cloud-panel/static/dist/share.min.css` (bundle `tokens.css` + `share.css`
+servi par la page publique ; `share.css` reste dans la whitelist pour les
+visiteurs en cache).
 
 ## Variables d'environnement clés
 

@@ -43,10 +43,11 @@ def _share_asset_version() -> str:
 
     The folder page and ``share.js`` share ids and data attributes; forgetting
     to bump a hand-written version would run stale JS against new markup.
+    ``dist/share.min.css`` is the built bundle (tokens.css + share.css).
     """
     digest = hashlib.sha256()
     static_dir = Path(__file__).resolve().parent.parent / "static"
-    for name in ("share.css", "share.js"):
+    for name in ("dist/share.min.css", "share.js"):
         try:
             digest.update((static_dir / name).read_bytes())
         except OSError:
@@ -56,7 +57,7 @@ def _share_asset_version() -> str:
 
 _SHARE_ASSET_VERSION = _share_asset_version()
 
-_BASE = """<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · Cloud</title><link rel="stylesheet" href="{assets}/static/share.css?v=""" + _SHARE_ASSET_VERSION + """"><script src="{assets}/static/share.js?v=""" + _SHARE_ASSET_VERSION + """" defer></script></head><body class="{body_class}"><main class="share-shell">{body}</main></body></html>"""
+_BASE = """<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · Cloud</title><link rel="stylesheet" href="{assets}/static/dist/share.min.css?v=""" + _SHARE_ASSET_VERSION + """"><script src="{assets}/static/share.js?v=""" + _SHARE_ASSET_VERSION + """" defer></script></head><body class="{body_class}"><main class="share-shell">{body}</main></body></html>"""
 
 
 def _asset_prefix() -> str:

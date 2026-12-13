@@ -187,8 +187,9 @@ validation fonctionnelle, responsive et accessible sont dans
   annulation), avec un repli « téléchargement multiple » sur les navigateurs
   non compatibles. Le cookie de mot de passe dure 12 h
   (`CLOUD_PANEL_SHARE_PASSWORD_COOKIE_SECONDS`) pour ne pas casser un long
-  transfert. `/cloud-panel/static/share.js` doit rester dans la whitelist
-  `basic_auth` de Caddy, comme `share.css`.
+  transfert. `/cloud-panel/static/share.js` et `/cloud-panel/static/dist/share.min.css`
+  (bundle `tokens.css` + `share.css`) doivent rester dans la whitelist `basic_auth`
+  de Caddy, comme `share.css` (conservé pour les visiteurs en cache).
 - Toute mutation exige un jeton CSRF et passe par une limite de débit.
 - La CSP interdit les scripts inline, les CDN et l’encapsulation.
 - Les erreurs sont structurées et nettoyées avant de parvenir au navigateur.

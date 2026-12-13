@@ -67,6 +67,22 @@ css_content = re.sub(
 
 (DIST / "app.min.css").write_text(css_content, encoding="utf-8")
 (DIST / "app.min.js").write_text(js_content, encoding="utf-8")
+
+# Public share page: served from dist/ only (never the app bundle), so emit a
+# dedicated bundle -- tokens.css (:root source of truth) + share.css, which
+# carries no token definitions of its own.
+share_css_content = (
+    resolve_css_imports(COMMON / "css" / "tokens.css")
+    + "\n"
+    + resolve_css_imports(STATIC / "share.css")
+)
+# share.css lives in static/ but the bundle lives in static/dist/: the
+# @font-face relative URL must climb one level back to static/fonts/.
+share_css_content = share_css_content.replace(
+    "./fonts/Inter-Variable.woff2",
+    f"../fonts/Inter-Variable.woff2?v={asset_version}",
+)
+(DIST / "share.min.css").write_text(share_css_content, encoding="utf-8")
 (DIST / "asset-version.txt").write_text(asset_version + "\n", encoding="ascii")
 manifest_files = {
     "dist/app.min.css": hashlib.sha256((DIST / "app.min.css").read_bytes()).hexdigest(),
@@ -87,4 +103,4 @@ index_html = re.sub(
 )
 index_path.write_text(index_html, encoding="utf-8")
 
-print(f"Build complete: {DIST}/app.min.css + app.min.js")
+print(f"Build complete: {DIST}/app.min.css + app.min.js + share.min.css")

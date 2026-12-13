@@ -435,6 +435,8 @@ suite('Caddy share-link access', () => {
     assert.ok(matcher.includes("not path"));
     assert.ok(matcher.includes("/cloud-panel/download/*"));
     assert.ok(matcher.includes("/cloud-panel/static/share.css"));
+    assert.ok(matcher.includes("/cloud-panel/static/dist/share.min.css"));
+    assert.ok(matcher.includes("/cloud-panel/static/share.js"));
     assert.ok(matcher.includes("/cloud-panel/static/fonts/Inter-Variable.woff2"));
     assert.ok(!matcher.includes("/cloud-panel/api/*"), "Cloud Panel APIs must remain protected");
   });
