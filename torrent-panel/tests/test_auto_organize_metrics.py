@@ -173,7 +173,14 @@ class AutoOrganizeMetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("destinationAfterSeconds", result)
 
     async def test_slow_refresh_fast_resume_timing_corrected(self):
-        mount, qbit, torrent, refresh_calls, _fake = self.build()
+        # SlowForceQbit keeps the confirmed-pause -> forced-confirmation
+        # window open for a fixed number of confirmation polls, so
+        # pausedDurationSeconds is a real measured interval (> 1 ms after
+        # rounding) instead of depending on wall-clock scheduling between
+        # the immediate fake pause and the immediate fake force-start.
+        # The destination refresh stays blocked on the gate well past that
+        # (still fast) confirmation, preserving the refresh > resume split.
+        mount, qbit, torrent, refresh_calls, _fake = self.build(qbit=SlowForceQbit(polls=25))
         gate = asyncio.Event()
         dest_refresh_started = asyncio.Event()
 
@@ -188,12 +195,12 @@ class AutoOrganizeMetricsTests(unittest.IsolatedAsyncioTestCase):
         )
         await asyncio.wait_for(dest_refresh_started.wait(), timeout=5)
         for _ in range(500):
-            if any(call[0] == "force_start" for call in qbit.calls):
+            if torrent["state"] == "forcedUP":
                 break
             await asyncio.sleep(0.01)
         self.assertTrue(any(call[0] == "force_start" for call in qbit.calls))
         self.assertEqual(torrent["state"], "forcedUP")
-        # Hold the destination refresh blocked well past the (instant)
+        # Hold the destination refresh blocked well past the (fast)
         # resume confirmation so the two durations separate clearly.
         await asyncio.sleep(0.25)
         gate.set()

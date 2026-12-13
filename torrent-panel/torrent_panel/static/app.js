@@ -41,6 +41,8 @@ const state = {
   storagePrefix: String(panelConfig.storagePrefix || "/storage-panel").replace(/\/$/, ""),
   mediaPrefix: String(panelConfig.mediaPrefix || "/media-panel").replace(/\/$/, ""),
   healthPrefix: String(panelConfig.healthPrefix || "/health").replace(/\/$/, ""),
+  statsPrefix: String(panelConfig.statsPrefix || "/stats-panel").replace(/\/$/, ""),
+  processingPrefix: String(panelConfig.processingPrefix || "/processing-panel").replace(/\/$/, ""),
   csrfToken: "",
   activeView: "home",
   torrents: [],
@@ -85,6 +87,9 @@ const state = {
   organizeProgressItems: new Map(),
   organizeRunSelection: null,
   detailHash: "",
+  pendingTargetHash: "",
+  targetHashNotified: false,
+  torrentsLoaded: false,
   lastFocus: null,
   refreshTimer: null,
   liveSubscription: null,
@@ -771,7 +776,10 @@ function currentUrl() {
 
 function updateUrl(replace = true) {
   const url = currentUrl();
+  const targetHash = String(state.pendingTargetHash || "").trim().toLowerCase();
   url.searchParams.set("view", state.activeView);
+  if (targetHash) url.searchParams.set("hash", targetHash);
+  else url.searchParams.delete("hash");
   if (state.activeView === "torrents") {
     for (const [key, value] of Object.entries({
       search: state.prefs.search,
@@ -805,6 +813,10 @@ function applyUrlState() {
   const direction = url.searchParams.get("direction");
   state.pendingReleaseTitle = url.searchParams.get("pendingRelease") || "";
   state.sourceHint = url.searchParams.get("source") || "";
+  const targetHash = String(url.searchParams.get("hash") || "").trim().toLowerCase();
+  state.pendingTargetHash = targetHash;
+  if (targetHash) state.targetHashNotified = false;
+  if (url.searchParams.get("view") === "torrents") state.activeView = "torrents";
   if (search !== null) state.prefs.search = search;
   if (status !== null) state.prefs.status = status;
   if (category !== null) state.prefs.category = category;
@@ -812,6 +824,40 @@ function applyUrlState() {
   if (tracker !== null) state.prefs.tracker = tracker;
   if (sort !== null) state.prefs.sort = sort;
   if (direction !== null) state.prefs.direction = direction;
+}
+
+function clearPendingTargetHash() {
+  if (!state.pendingTargetHash) return;
+  state.pendingTargetHash = "";
+  state.targetHashNotified = false;
+}
+
+function openPendingTargetHash() {
+  const hash = String(state.pendingTargetHash || "").trim().toLowerCase();
+  if (!hash) return false;
+  const torrent = state.torrents.find((item) => String(item.hash || "").trim().toLowerCase() === hash);
+  if (!torrent) return false;
+  state.detailHash = torrent.hash;
+  // Deep-link entry has no trigger in this document; focus returns to the
+  // torrents heading control on close via lastFocus fallback below.
+  state.lastFocus = document.querySelector?.("#torrentLink, #torrentsNavLink") || document.activeElement;
+  updateDetails();
+  if (typeof trapFocus === "function") trapFocus(els.detailDialog);
+  if (!els.detailDialog.open) els.detailDialog.showModal();
+  clearPendingTargetHash();
+  updateUrl(true);
+  return true;
+}
+
+function notifyPendingTargetMissing() {
+  if (!state.pendingTargetHash || state.targetHashNotified) return;
+  if (!state.torrentsLoaded) return;
+  if (!state.torrents.length && state.backendStatus === BACKEND_STATES.loading) return;
+  state.targetHashNotified = true;
+  if (typeof showToast === "function") showToast("Torrent introuvable pour ce hash.");
+  else if (typeof showError === "function") showError(new Error("Torrent introuvable pour ce hash."));
+  clearPendingTargetHash();
+  updateUrl(true);
 }
 
 function setView(view, { push = true } = {}) {
@@ -1989,7 +2035,11 @@ function render() {
   renderProcessingIndicator();
   renderRelinkButton();
   renderSortHeaders();
-  updateDetails();
+  if (state.pendingTargetHash) {
+    if (!openPendingTargetHash()) notifyPendingTargetMissing();
+  } else {
+    updateDetails();
+  }
 }
 
 function renderTrackerStats() {
@@ -2110,6 +2160,7 @@ function applyDashboardPayload(payload) {
 }
 
 function applyTorrentPayload(payload) {
+  state.torrentsLoaded = true;
   if (payload?.processing) applyProcessingPayload(payload.processing);
   const torrents = Array.isArray(payload?.torrents) ? payload.torrents : [];
   const signature = JSON.stringify(torrents);
@@ -3980,6 +4031,7 @@ function resetFilters() {
   window.clearTimeout(state.searchTimer);
   state.searchTimer = null;
   state.processingFilter = false;
+  clearPendingTargetHash();
   state.prefs = { ...state.prefs, search: "", status: "all", category: "all", tag: "all", tracker: "all", sort: "default", direction: "asc" };
   resetTorrentWindow();
   savePrefs();
@@ -4136,6 +4188,7 @@ function bindEvents() {
   els.deleteDialog.addEventListener("close", () => state.lastFocus?.focus?.());
   els.detailDialog.addEventListener("close", () => {
     state.detailHash = "";
+    clearPendingTargetHash();
     state.lastFocus?.focus?.();
   });
   document.addEventListener("visibilitychange", () => {
@@ -4204,6 +4257,7 @@ async function init() {
     await refreshSession();
     startLive();
     await loadTorrents({ force: true });
+    openPendingTargetHash();
     loadTrackerIndex();
     const url = currentUrl();
     if (url.searchParams.get("add") === "1") openAddPanel();

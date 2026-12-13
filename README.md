@@ -16,7 +16,8 @@ Internet
       ├─ /prowlarr-panel/  → Prowlarr      :3120
       ├─ /cloud-panel/     → Cloud Panel   :3130
       │                        (pages console: /activity, /storage-panel,
-      │                         /media-panel, /health, /stats-panel)
+      │                         /media-panel, /health, /stats-panel,
+      │                         /processing-panel)
                               │
             autossh ──────────┼─ qBittorrent :16141
                               └─ Prowlarr    :16124
@@ -32,6 +33,21 @@ Internet
 - Les secrets et URL internes restent exclusivement côté serveur.
 
 ## Démarrage
+
+La page **Traitements** (`/processing-panel`, préfixe réglable via
+`TORRENT_PANEL_PROCESSING_PUBLIC_PREFIX`) suit en lecture seule les
+traitements médias : ce qui tourne en direct (topic SSE `processing`, sans
+aucun appel aux services distants), ce qui demande une vérification et
+l'historique persistant des workflows. Chaque traitement ouvre un détail
+avec ses étapes observées, ses tentatives, ses durées mesurées (la durée
+totale est globale : les étapes simultanées ne s'additionnent jamais) et le
+motif d'arrêt éventuel. Le flux SSE `processing` ne diffuse que les lignes actives et une
+`historyRevision` ; un changement de révision invite le client à relire
+la projection complète. L'historique conserve les entrées les plus récentes
+dans la limite `TORRENT_PANEL_MEDIA_AUTOMATION_HISTORY_LIMIT` (60 par
+défaut) ; une entrée coupée par un redémarrage y figure comme interrompue,
+sans jamais être relancée automatiquement. Aucune opération métier (pause,
+rangement, relance, scan) n'est déclenchée depuis cette page.
 
 La page Statistiques propose un classement des dix torrents ayant envoyé le plus
 de données sur une période (aujourd’hui, 7 jours, 30 jours ou dates personnalisées).

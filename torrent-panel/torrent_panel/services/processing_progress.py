@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+import secrets
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -64,6 +65,10 @@ PROCESSING_STAGES: tuple[str, ...] = (
 TERMINAL_STAGES = frozenset({"completed", "skipped", "partial_failure", "failed"})
 WAITING_STAGES = frozenset({"queued", "waiting_lock"})
 
+# Per-record chronology bound (Lot 2): transitions beyond this drop the
+# oldest events and flag the truncation instead of growing without limit.
+PROCESSING_MAX_EVENTS = 50
+
 _URL_RE = re.compile(r"https?://\S+")
 _LONG_HEX_RE = re.compile(r"[A-Fa-f0-9]{32,}")
 
@@ -90,6 +95,13 @@ class ProcessingProgressRegistry:
     def __init__(self, *, max_records: int = 50) -> None:
         self._max_records = max(10, int(max_records))
         self._records: dict[str, dict[str, Any]] = {}
+        # Monotonic counter bumped on every accepted publish/bind so the
+        # Traitements view can discard stale HTTP responses (Lot 1).
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        return self._revision
 
     def publish(
         self,
@@ -115,6 +127,11 @@ class ProcessingProgressRegistry:
             now_iso = _now_iso()
             record = {
                 "hash": torrent_hash,
+                # Provisional run identity (Lot 3): stable before the
+                # history entry exists, then bound to its entryId without
+                # changing runId, so a UI selection survives the binding.
+                "runId": secrets.token_hex(8),
+                "entryId": None,
                 "name": "",
                 "stage": "",
                 "stageLabel": "",
@@ -133,6 +150,8 @@ class ProcessingProgressRegistry:
                 "failedStage": None,
                 "stages": [],
                 "stageDurations": {},
+                "events": [],
+                "eventsTruncated": False,
                 "_startedMono": now_mono,
                 "_stageStartedMono": now_mono,
                 "_activeStageStartedMono": {},
@@ -142,6 +161,46 @@ class ProcessingProgressRegistry:
         previous_stage = str(record.get("stage") or "")
         is_terminal = stage in TERMINAL_STAGES
         was_terminal = previous_stage in TERMINAL_STAGES
+        previous_attempt = record.get("attempt")
+
+        if was_terminal and stage == "queued":
+            # A fresh detection after a terminal outcome is a new execution
+            # of this hash (Lot 3): start a distinct run/chronology instead
+            # of merging it into the finished one. Reopens by any other
+            # stage (e.g. the organizer's terminal followed by the wider
+            # workflow's Jellyfin step) stay within the same run.
+            now_iso = _now_iso()
+            record.update(
+                {
+                    "runId": secrets.token_hex(8),
+                    "entryId": None,
+                    "stage": "",
+                    "status": "active",
+                    "startedAt": now_iso,
+                    "stageStartedAt": now_iso,
+                    "activeStages": [],
+                    "updatedAt": now_iso,
+                    "finishedAt": None,
+                    "durationSeconds": None,
+                    "attempt": None,
+                    "maxAttempts": None,
+                    "destinationLabel": "",
+                    "name": "",
+                    "reason": "",
+                    "code": "",
+                    "failedStage": None,
+                    "stages": [],
+                    "stageDurations": {},
+                    "events": [],
+                    "eventsTruncated": False,
+                    "_startedMono": now_mono,
+                    "_stageStartedMono": now_mono,
+                    "_activeStageStartedMono": {},
+                }
+            )
+            previous_stage = ""
+            was_terminal = False
+            previous_attempt = None
 
         # Parallel-safe active-stage segments (display durations only;
         # operation durations are measured separately by callers). The
@@ -287,7 +346,65 @@ class ProcessingProgressRegistry:
         if name:
             record["name"] = _sanitize(str(name), limit=160)
 
+        # Chronology (Lot 2): record every observable transition with UTC
+        # timestamps. A transition is a primary-stage change, an attempt
+        # change, or a change of the active-branch set even when the
+        # primary stage stays the same (parallel branches joining/leaving).
+        # Each event opens a segment; when the next transition arrives the
+        # previous segment is closed with endedAt and a monotone-clock
+        # durationSeconds. Segments still open have only "at" (no invented
+        # end/duration), and legacy events without those fields stay as-is.
+        attempt_changed = attempt is not None and record.get("attempt") != previous_attempt
+        active_changed = list(record.get("activeStages") or []) != previous_active
+        if stage != previous_stage or attempt_changed or active_changed:
+            events = record.setdefault("events", [])
+            # Close the previous open segment at this transition instant.
+            # Only the last event can be open; earlier ones were closed when
+            # their successor arrived. Legacy events lacking a monotone
+            # start are left untouched rather than backfilled.
+            if events:
+                previous_event = events[-1]
+                if isinstance(previous_event, dict) and "endedAt" not in previous_event:
+                    seg_started = previous_event.get("_mono")
+                    if isinstance(seg_started, (int, float)) and not isinstance(seg_started, bool):
+                        previous_event["endedAt"] = str(record.get("updatedAt") or _now_iso())
+                        previous_event["durationSeconds"] = round(max(0.0, now_mono - float(seg_started)), 3)
+            event: dict[str, Any] = {
+                "stage": stage,
+                "at": str(record.get("updatedAt") or _now_iso()),
+                "attempt": record.get("attempt"),
+                "maxAttempts": record.get("maxAttempts"),
+                "activeStages": list(record.get("activeStages") or []),
+                "kind": (
+                    "terminal"
+                    if is_terminal
+                    else ("attempt" if attempt_changed and stage == previous_stage and not active_changed else ("active_stages" if active_changed and stage == previous_stage else "stage"))
+                ),
+                "_mono": now_mono,
+            }
+            events.append(event)
+            while len(events) > PROCESSING_MAX_EVENTS:
+                events.pop(0)
+                record["eventsTruncated"] = True
+
+        self._revision += 1
         self._prune()
+        return self._public(record)
+
+    def bind_entry(self, torrent_hash: str, entry_id: str) -> dict[str, Any] | None:
+        """Associate the current run of a hash with its history entry id.
+
+        The registry may publish (``queued``) before the history entry is
+        created; binding keeps the same ``runId`` so selections made on the
+        provisional identity resolve to the persisted entry afterwards.
+        """
+        record = self._records.get(str(torrent_hash or "").strip().lower())
+        entry_id = str(entry_id or "").strip()
+        if record is None or not entry_id:
+            return None
+        if record.get("entryId") != entry_id:
+            record["entryId"] = entry_id
+            self._revision += 1
         return self._public(record)
 
     def fail(
@@ -338,8 +455,11 @@ class ProcessingProgressRegistry:
         return self._public(record) if record is not None else None
 
     def snapshot(self) -> dict[str, Any]:
+        # The chronology events are only consumed via get()/the Traitements
+        # projection; keep them out of the high-cadence Torrents/dashboard
+        # payloads to bound their size.
         records = {
-            torrent_hash: self._public(record)
+            torrent_hash: {k: v for k, v in self._public(record).items() if k != "events"}
             for torrent_hash, record in self._records.items()
         }
         active = 0
@@ -356,6 +476,7 @@ class ProcessingProgressRegistry:
             "activeCount": active,
             "waitingCount": waiting,
             "totalActive": active + waiting,
+            "revision": self._revision,
         }
 
     def _prune(self) -> None:
@@ -371,13 +492,21 @@ class ProcessingProgressRegistry:
 
     @staticmethod
     def _public(record: dict[str, Any]) -> dict[str, Any]:
+        def copy_value(value: Any) -> Any:
+            if isinstance(value, list):
+                return [dict(item) if isinstance(item, dict) else item for item in value]
+            if isinstance(value, dict):
+                return dict(value)
+            return value
+
+        def clean_event(event: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in event.items() if not str(k).startswith("_")}
+
         return {
             key: (
-                list(value)
-                if isinstance(value, list)
-                else dict(value)
-                if isinstance(value, dict)
-                else value
+                [clean_event(item) if isinstance(item, dict) else item for item in value]
+                if key == "events" and isinstance(value, list)
+                else copy_value(value)
             )
             for key, value in record.items()
             if not key.startswith("_")

@@ -12,6 +12,7 @@ from ..config import (
     LIVE_DASHBOARD_INTERVAL_SECONDS,
     LIVE_DATA_INTERVAL_SECONDS,
     LIVE_MEDIA_INTERVAL_SECONDS,
+    LIVE_PROCESSING_INTERVAL_SECONDS,
     LIVE_SLOW_INTERVAL_SECONDS,
     LIVE_STATUS_INTERVAL_SECONDS,
     LIVE_TORRENTS_INTERVAL_SECONDS,
@@ -40,8 +41,28 @@ VALID_TOPICS = frozenset(
         "stats",
         "data",
         "relink",
+        "processing",
     }
 )
+
+# Per-item volatile fields of the processing live payload: a republish of
+# the same active stage refreshes updatedAt without changing anything
+# displayable, so the fingerprint ignores it and the hub only broadcasts
+# real changes. historyRevision is deliberately kept: it is the signal
+# for clients to refetch the full GET projection.
+_PROCESSING_VOLATILE_KEYS = frozenset({"updatedAt", "generatedAt"})
+
+
+def _processing_fingerprint(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _processing_fingerprint(item)
+            for key, item in value.items()
+            if key not in _PROCESSING_VOLATILE_KEYS
+        }
+    if isinstance(value, list):
+        return [_processing_fingerprint(item) for item in value]
+    return value
 DEFAULT_TOPICS = ("torrents", "dashboard", "relink")
 
 _VOLATILE_FINGERPRINT_KEYS = frozenset(
@@ -139,6 +160,38 @@ def build_live_hub(app: FastAPI, job_manager: JobManager) -> SharedSectionHub:
     async def relink() -> dict[str, int]:
         return await relink_status(app.state.qbit)
 
+    async def processing() -> dict[str, Any]:
+        # In-memory only (registry + persisted-in-memory history): opening
+        # this topic never calls qBittorrent, rclone or Jellyfin, however
+        # many tabs subscribe (shared-section hub de-duplicates). Only
+        # active rows are sent; historyRevision tells clients to refetch
+        # the full GET projection when terminal history changes.
+        media_automation = getattr(app.state, "media_automation", None)
+        live_factory = getattr(media_automation, "processing_live_view", None)
+        if callable(live_factory):
+            result = live_factory()
+        else:
+            view_factory = getattr(media_automation, "processing_view", None)
+            if callable(view_factory):
+                view = view_factory()
+                result = {
+                    "enabled": bool(view.get("enabled")),
+                    "activeItems": [
+                        item for item in (view.get("items") or []) if item.get("category") == "active"
+                    ],
+                    "historyRevision": str(view.get("historyRevision") or ""),
+                    "generatedAt": now_iso(),
+                }
+            else:
+                result = {
+                    "enabled": False,
+                    "activeItems": [],
+                    "historyRevision": "0:",
+                    "generatedAt": now_iso(),
+                }
+        fingerprints["processing"] = _processing_fingerprint(result)
+        return result
+
     hub.register(
         "torrents", torrents, interval=LIVE_TORRENTS_INTERVAL_SECONDS,
         fingerprint_factory=lambda: fingerprints.get("torrents"),
@@ -172,4 +225,10 @@ def build_live_hub(app: FastAPI, job_manager: JobManager) -> SharedSectionHub:
         fingerprint_factory=lambda: fingerprints.get("data"),
     )
     hub.register("relink", relink, interval=LIVE_STATUS_INTERVAL_SECONDS)
+    hub.register(
+        "processing",
+        processing,
+        interval=LIVE_PROCESSING_INTERVAL_SECONDS,
+        fingerprint_factory=lambda: fingerprints.get("processing"),
+    )
     return hub

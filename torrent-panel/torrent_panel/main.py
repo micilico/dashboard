@@ -41,6 +41,7 @@ from .config import (
     LIBRARY_INVENTORY_CACHE_TTL_SECONDS,
     ORGANIZER_RESUME_POLL_SECONDS,
     ORGANIZER_RESUME_STATE_PATH,
+    PROCESSING_PUBLIC_PREFIX,
     PROWLARR_PANEL_PUBLIC_PREFIX,
     PUBLIC_PREFIX,
     RATE_LIMIT_CALLS,
@@ -356,6 +357,7 @@ async def config_js() -> PlainTextResponse:
                 f'  mediaPrefix: "{MEDIA_PUBLIC_PREFIX or ""}",',
                 f'  healthPrefix: "{HEALTH_PUBLIC_PREFIX or ""}",',
                 f'  statsPrefix: "{STATS_PUBLIC_PREFIX or ""}",',
+                f'  processingPrefix: "{PROCESSING_PUBLIC_PREFIX or ""}",',
                 "};",
             ]
         ),
@@ -379,6 +381,7 @@ def _console_config_js(section: str, prefix: str) -> PlainTextResponse:
                 f'  mediaPrefix: "{MEDIA_PUBLIC_PREFIX or ""}",',
                 f'  healthPrefix: "{HEALTH_PUBLIC_PREFIX or ""}",',
                 f'  statsPrefix: "{STATS_PUBLIC_PREFIX or ""}",',
+                f'  processingPrefix: "{PROCESSING_PUBLIC_PREFIX or ""}",',
                 "};",
             ]
         ),
@@ -423,6 +426,7 @@ register_console_page(STORAGE_PUBLIC_PREFIX, "storage", "storage.html")
 register_console_page(MEDIA_PUBLIC_PREFIX, "media", "media.html")
 register_console_page(HEALTH_PUBLIC_PREFIX, "health", "health.html")
 register_console_page(STATS_PUBLIC_PREFIX, "stats", "stats.html")
+register_console_page(PROCESSING_PUBLIC_PREFIX, "processing", "processing.html")
 
 
 @app.get("/healthz")

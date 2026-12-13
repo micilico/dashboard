@@ -81,6 +81,7 @@ const context = {
     hidden: false,
     activeElement: createElement("active"),
     createElement,
+    createTextNode(text) { const n = createElement(); n.textContent = String(text); return n; },
     querySelector(selector) {
       if (!elements.has(selector)) elements.set(selector, createElement(selector));
       return elements.get(selector);
@@ -237,7 +238,7 @@ assert.match(overviewCss, /\.metric-card\.unavailable/);
 vm.runInNewContext(
   `${commonApiSource}
 ${source}
-globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail, processingBlocksTransfers };`,
+globalThis.__testApi = { formatBytes, formatSpeed, formatRatio, formatEta, stateMeta, filteredTorrents, renderFollowNotice, renderSelection, formatFreshness, showUndoToast, torrentRowSignature, updateTorrentRowValues, resetTorrentWindow, torrentWindow, applyUrlState, applyLiveFrame, applyLiveFrameForRevision, applyActivityPayload, applyTrackerStatsPayload, scheduleRender, awaitPrimaryRender, openPendingTargetHash, notifyPendingTargetMissing, clearPendingTargetHash, resetFilters, state, els, processingFor, processingStageLabel, processingLineLabel, formatProcessingDuration, visibleProcessingRecord, processingCounts, applyProcessingPayload, tickProcessingClock, renderProcessingLine, renderProcessingDetail, processingBlocksTransfers };`,
   context,
 );
 
@@ -904,3 +905,34 @@ console.log("frontend logic ok");
   console.error(error);
   process.exitCode = 1;
 });
+// --- Hash-targeted torrent link (Traitements -> Torrents) ---
+{
+  const sameName = [
+    { hash: "aaaa1111", name: "Same Name", state: "downloading", progress: 0.5, tags: "", category: "Films" },
+    { hash: "BBBB2222", name: "Same Name", state: "downloading", progress: 0.5, tags: "", category: "Films" },
+  ];
+  api.state.torrents = sameName;
+  api.state.torrentsLoaded = true;
+  api.state.prefs.search = "Same Name";
+  api.state.prefs.status = "all"; api.state.prefs.category = "all"; api.state.prefs.tag = "all"; api.state.prefs.tracker = "all";
+  api.state.processingFilter = false;
+  context.window.location.href = "http://localhost/torrent-panel/?view=torrents&hash=bbbb2222";
+  api.applyUrlState();
+  assert.equal(api.state.pendingTargetHash, "bbbb2222");
+  assert.equal(api.state.activeView, "torrents");
+  assert.equal(api.openPendingTargetHash(), true);
+  assert.equal(api.state.detailHash, "BBBB2222", "hash selects exact torrent among same-name torrents");
+  assert.equal(api.state.pendingTargetHash, "", "pending cleared after open");
+  api.state.detailHash = "";
+  context.window.location.href = "http://localhost/torrent-panel/?view=torrents&hash=missing99";
+  api.applyUrlState();
+  assert.equal(api.openPendingTargetHash(), false);
+  api.notifyPendingTargetMissing();
+  assert.equal(api.state.pendingTargetHash, "", "missing hash cleared after notify");
+  api.notifyPendingTargetMissing();
+  context.window.location.href = "http://localhost/torrent-panel/?view=torrents&hash=aaaa1111";
+  api.applyUrlState();
+  assert.equal(api.state.pendingTargetHash, "aaaa1111");
+  api.resetFilters();
+  assert.equal(api.state.pendingTargetHash, "", "resetFilters clears pending hash");
+}

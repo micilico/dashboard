@@ -20,6 +20,7 @@ Caddy (reverse proxy, basic_auth, HTTPS)
   ├── /storage-panel/*     → torrent-panel
   ├── /media-panel/*       → torrent-panel
   ├── /stats-panel/*       → torrent-panel
+  ├── /processing-panel/*  → torrent-panel
   └── /health/*            → torrent-panel
 ```
 
@@ -271,6 +272,8 @@ curl -I http://127.0.0.1:3130/healthz
 | GET | `/api/activity` | Activité récente |
 | GET | `/api/storage` | Statistiques stockage |
 | GET | `/api/stats` | Statistiques persistantes (volumes, disque, activité, ratio) |
+| GET | `/api/media-workflows` | Snapshot historique des workflows médias (rétrocompatible : ajouts additifs `processing.runId/entryId/events/...` et état `interrupted` au redémarrage uniquement) |
+| GET | `/api/media-workflows/processing` | Projection publique lecture seule de la page Traitements (entrées sanitizées + runs provisoires actifs en mémoire) incluant `historyRevision` ; le topic SSE `processing` envoie une forme réduite `{enabled, activeItems, historyRevision, generatedAt}` (lignes actives et provisoires uniquement, mémoire uniquement, aucun appel distant) et les clients refont un GET complet quand `historyRevision` change |
 | GET | `/api/data` | Flux serveur (qBittorrent, rclone, réseau hôte) et flux de la page (HTTP/SSE) |
 | POST | `/api/stats/ratio-threshold` | Modifier le seuil du moniteur de ratio UP/DL |
 | GET | `/healthz` | Liveness |
@@ -370,6 +373,8 @@ La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
 | `TORRENT_PANEL_JELLYFIN_LIBRARY_MAP` | Mapping catégories → IDs Jellyfin |
 | `TORRENT_PANEL_JELLYFIN_API_URL/API_KEY` | Backend uniquement |
 | `TORRENT_PANEL_STATS_PUBLIC_PREFIX` | Préfixe public page Statistiques (défaut `/stats-panel`) |
+| `TORRENT_PANEL_PROCESSING_PUBLIC_PREFIX` | Préfixe public page Traitements (défaut `/processing-panel`) ; le bloc Caddy correspondant doit suivre si le préfixe change |
+| `TORRENT_PANEL_LIVE_PROCESSING_INTERVAL_SECONDS` | Cadence du topic SSE `processing` (défaut 1 s, minimum 0.5 s) ; seuls les changements d'état actif ou de `historyRevision` sont diffusés (fingerprint) |
 | `TORRENT_PANEL_STATS_STATE_PATH` | Fichier d'état des statistiques (défaut `data/stats-state.json`) |
 | `TORRENT_PANEL_STATS_HISTORY_DAYS` | Fenêtre d'historique en jours (défaut 60) |
 | `TORRENT_PANEL_RATIO_MONITOR_STATE_PATH` | Fichier d'état du seuil de ratio (défaut `data/ratio-monitor-state.json`) |
@@ -395,6 +400,7 @@ La whitelist `basic_auth` de Caddy doit inclure `/cloud-panel/static/share.js`.
 | `TORRENT_PANEL_AUTO_ORGANIZE_PREANALYSIS_ENABLED` / `TORRENT_PANEL_AUTO_ORGANIZE_PREANALYSIS_THRESHOLD` | **Non opérationnel** : pré-analyse pendant le téléchargement non implémentée (défaut `false`, seuil 0.95 borné 0.5..1.0) — ces variables n'ont aucun effet tant que la fonctionnalité n'est pas développée |
 | `TORRENT_PANEL_AUTO_ORGANIZE_MANIFEST_INDEX_ENABLED` | **Non opérationnel** : index incrémental des manifestes non implémenté (défaut `false`) — aucun effet ; le snapshot ciblé par torrent (sans index) est le comportement actuel |
 | `TORRENT_PANEL_MEDIA_AUTOMATION_POLL_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_DEBOUNCE_SECONDS` / `TORRENT_PANEL_MEDIA_AUTOMATION_JELLYFIN_DELAY_SECONDS` | Détection des fins de téléchargement (défauts 2 / 0.5 / 0) : le suivi de traitement est publié dès la détection dans le topic SSE `torrents` (`processing`, par hash) et dans `GET /api/torrents` |
+| `TORRENT_PANEL_MEDIA_AUTOMATION_HISTORY_LIMIT` | Entrées d'historique conservées (défaut 60, minimum 10) : les plus récentes (tête de liste) survivent aux redémarrages et aux réductions de limite. Les entrées non terminales relues au démarrage sont marquées `interrupted` (« À vérifier »), jamais relancées pour reconstruire l'historique |
 
 ### Relink des torrents (réparation sans re-téléchargement)
 

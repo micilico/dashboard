@@ -3,9 +3,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const root = path.resolve(__dirname, "..", "..");
-const navOrder = ["home", "torrent", "prowlarr", "cloud", "media", "storage", "health", "activity", "stats"];
-const navIds = ["homeLink", "torrentLink", "prowlarrLink", "cloudLink", "mediaLink", "storageLink", "healthLink", "activityLink", "statsLink"];
-const navLabels = ["Vue d’ensemble", "Torrents", "Prowlarr", "Cloud", "Médias", "Système", "Santé", "Activité", "Statistiques"];
+const navOrder = ["home", "torrent", "prowlarr", "cloud", "media", "storage", "health", "activity", "stats", "processing"];
+const navIds = ["homeLink", "torrentLink", "prowlarrLink", "cloudLink", "mediaLink", "storageLink", "healthLink", "activityLink", "statsLink", "processingLink"];
+const navLabels = ["Vue d’ensemble", "Torrents", "Prowlarr", "Cloud", "Médias", "Système", "Santé", "Activité", "Statistiques", "Traitements"];
 const htmlFiles = [
   "torrent-panel/torrent_panel/static/index.html",
   "torrent-panel/torrent_panel/static/activity.html",
@@ -13,6 +13,7 @@ const htmlFiles = [
   "torrent-panel/torrent_panel/static/media.html",
   "torrent-panel/torrent_panel/static/health.html",
   "torrent-panel/torrent_panel/static/stats.html",
+  "torrent-panel/torrent_panel/static/processing.html",
   "prowlarr-panel/prowlarr_panel/static/index.html",
   "cloud-panel/cloud_panel/static/index.html",
 ];
@@ -62,9 +63,9 @@ for (const file of htmlFiles) {
   assert.deepEqual(bottomKeys, navOrder, `${file}: bottom nav order changed`);
   assert.deepEqual(bottomIds, [
     "bottomHomeLink", "bottomTorrentLink", "bottomProwlarrLink", "bottomCloudLink",
-    "bottomMediaLink", "bottomStorageLink", "bottomHealthLink", "bottomActivityLink", "bottomStatsLink",
+    "bottomMediaLink", "bottomStorageLink", "bottomHealthLink", "bottomActivityLink", "bottomStatsLink", "bottomProcessingLink",
   ], `${file}: bottom nav ids must be unique and prefixed`);
-  assert.deepEqual(bottomLabels, ["Accueil", "Torrents", "Recherche", "Cloud", "Médias", "Système", "Santé", "Activité", "Statistiques"], `${file}: bottom nav labels changed`);
+  assert.deepEqual(bottomLabels, ["Accueil", "Torrents", "Recherche", "Cloud", "Médias", "Système", "Santé", "Activité", "Statistiques", "Traitements"], `${file}: bottom nav labels changed`);
   assert.equal((bottom.match(/aria-current="page"/g) || []).length, 1, `${file}: expected exactly one current page in bottom nav`);
   assert.equal((bottom.match(/aria-controls="bottom-nav-more-panel"/g) || []).length, 1, `${file}: bottom Plus must control its own panel`);
   assert.equal((bottom.match(/id="bottom-nav-more-panel"/g) || []).length, 1, `${file}: bottom secondary panel id must be unique`);

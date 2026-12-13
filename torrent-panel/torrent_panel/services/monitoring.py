@@ -30,6 +30,7 @@ from ..config import (
     PROWLARR_PANEL_HEALTH_URL,
     PROWLARR_PANEL_OVERVIEW_URL,
     PROWLARR_PANEL_PUBLIC_PREFIX,
+    PROCESSING_PUBLIC_PREFIX,
     PROWLARR_PANEL_READY_URL,
     PUBLIC_PREFIX,
     RCLONE_RC_URL,
@@ -554,7 +555,7 @@ async def _dashboard_snapshot_uncached(app: FastAPI) -> dict[str, Any]:
                 "actionId": "jellyfin-refresh",
                 "description": "Déclenche un scan manuel des bibliothèques Jellyfin.",
             },
-            {"id": "media-history", "label": "Historique médias", "url": f"{home_url}#mediaAutomation"},
+            {"id": "media-history", "label": "Traitements", "url": f"{PROCESSING_PUBLIC_PREFIX or ''}/"},
             {"id": "refresh-all", "label": "Actualiser tous les services", "url": f"{home_url}&refresh=1"},
         ],
     }

@@ -318,6 +318,11 @@ class AutoOrganizePerfTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.01)
         self.assertFalse(lock.locked())
+        # Hold the blocked destination refresh for a real interval after
+        # the lock is released, so refreshDurationSeconds is a genuine
+        # measured duration clearly above the near-instant resume and
+        # never collapses to 0.000 after rounding.
+        await asyncio.sleep(0.25)
         gate.set()
         result = await asyncio.wait_for(task, timeout=5)
         self.assertEqual(result["status"], "organized")

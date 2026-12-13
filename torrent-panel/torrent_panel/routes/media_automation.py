@@ -19,6 +19,14 @@ async def media_workflows(request: Request) -> dict[str, Any]:
     return request.app.state.media_automation.snapshot()
 
 
+@router.get("/media-workflows/processing")
+async def processing_workflows(request: Request) -> dict[str, Any]:
+    # Sanitized read-only projection for the Traitements page (Lots 1-3).
+    # The legacy /media-workflows payload above is unchanged for its
+    # existing consumers.
+    return request.app.state.media_automation.processing_view()
+
+
 @router.post("/media-workflows/{entry_id}/retry", dependencies=[Depends(require_action_guard)])
 async def retry_media_workflow(request: Request, entry_id: str, payload: RetryMediaWorkflow) -> dict[str, Any]:
     return {"entry": await request.app.state.media_automation.retry(entry_id, payload.scope)}

@@ -8,6 +8,8 @@ const state = {
   storagePrefix: String(config.storagePrefix || "/storage-panel").replace(/\/$/, ""),
   mediaPrefix: String(config.mediaPrefix || "/media-panel").replace(/\/$/, ""),
   healthPrefix: String(config.healthPrefix || "/health").replace(/\/$/, ""),
+  statsPrefix: String(config.statsPrefix || "/stats-panel").replace(/\/$/, ""),
+  processingPrefix: String(config.processingPrefix || "/processing-panel").replace(/\/$/, ""),
   csrfToken: "",
   indexers: [],
   results: [],

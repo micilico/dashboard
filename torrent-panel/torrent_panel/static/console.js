@@ -12,6 +12,8 @@ const state = {
   mediaPrefix: consoleConfig.mediaPrefix || "/media-panel",
   healthPrefix: consoleConfig.healthPrefix || "/health",
   statsPrefix: consoleConfig.statsPrefix || "/stats-panel",
+  processingPrefix: consoleConfig.processingPrefix || "/processing-panel",
+  processingConfigured: false,
   csrfToken: "",
   loadPromise: null,
   loadQueued: false,
@@ -1541,9 +1543,33 @@ async function renderStats(payloadOverride) {
   els.cardsGrid.replaceChildren();
 }
 
+function renderProcessing(payloadOverride) {
+  const page = window.ProcessingPage;
+  if (!page) return Promise.resolve();
+  if (!state.processingConfigured) {
+    state.processingConfigured = true;
+    page.configure({
+      state,
+      els,
+      api,
+      reload: load,
+      text,
+      formatDuration,
+      formatDate,
+      card,
+      configureSummaryGrid,
+      setSidebarStatus,
+      setPageStatus,
+      systemState,
+      showToast,
+    });
+  }
+  return page.render(payloadOverride);
+}
+
 function setPageBusy(busy) {
   if (els.refreshButton) els.refreshButton.disabled = busy;
-  if (els.primaryButton && ["activity", "health", "stats"].includes(state.section)) {
+  if (els.primaryButton && ["activity", "health", "stats", "processing"].includes(state.section)) {
     els.primaryButton.disabled = busy;
   }
   ["contentA", "contentB", "summaryGrid", "cardsGrid", "flowsGrid"].forEach((key) => {
@@ -1566,6 +1592,7 @@ async function load() {
       if (state.section === "media") await renderMedia();
       if (state.section === "health") await renderHealth();
       if (state.section === "stats") await renderStats();
+      if (state.section === "processing") await renderProcessing();
       setRefreshStamp();
     } catch (error) {
       setSidebarStatus("Erreur de synchronisation", error.message || "Erreur", "unavailable");
@@ -1585,7 +1612,7 @@ async function load() {
 }
 
 function consoleLiveTopic() {
-  return ({ activity: "activity", storage: "storage", media: "media", health: "health", stats: "stats" })[state.section];
+  return ({ activity: "activity", storage: "storage", media: "media", health: "health", stats: "stats", processing: "processing" })[state.section];
 }
 
 function consoleLiveTopics() {
@@ -1599,6 +1626,7 @@ function renderLiveSection(frame) {
   if (frame?.stale || (payload && typeof payload === "object" && payload.error)) {
     setSidebarStatus("Données conservées", "La dernière actualisation a échoué; la vue affichée reste disponible.", "degraded");
     setPageStatus("Flux indisponible. Les dernières données valides sont conservées.", "warn");
+    if (state.section === "processing") window.ProcessingPage?.setStale(true);
     return;
   }
   if (frame?.type === "freshness") {
@@ -1614,7 +1642,7 @@ function renderLiveSection(frame) {
   }
   if (!payload || !consoleLiveTopics().includes(topic)) return;
   if (topic === "data") state.lastFlows = payload;
-  const renderers = { activity: renderActivity, storage: renderStorage, media: renderMedia, health: renderHealth, stats: renderStats, data: renderFlows };
+  const renderers = { activity: renderActivity, storage: renderStorage, media: renderMedia, health: renderHealth, stats: renderStats, processing: renderProcessing, data: renderFlows };
   Promise.resolve(renderers[topic]?.(payload)).then(() => {
     const sourceUpdatedAt = frame.sourceUpdatedAt || payload.refreshedAt || payload.generatedAt || payload.observedAt || payload.source_scanned_at;
     if (!sourceUpdatedAt) return;
@@ -1638,7 +1666,7 @@ async function pollConsoleSection({ signal } = {}) {
     return { sections: data ? { stats, data } : { stats } };
   }
   const topic = consoleLiveTopic();
-  const paths = { activity: "activity", storage: "storage", media: "media", health: "health/overview", stats: "stats" };
+  const paths = { activity: "activity", storage: "storage", media: "media", health: "health/overview", stats: "stats", processing: "media-workflows/processing" };
   const data = await api(`${state.apiPrefix}/${paths[topic]}`, { cache: "no-store", retry: false, signal });
   return { sections: { [topic]: data } };
 }
@@ -1672,14 +1700,33 @@ function startConsoleLive() {
       },
       status(value) {
         const nextMode = value?.mode || "idle";
-        if (pageTelemetry.mode === "sse" && nextMode === "polling") {
+        const previousMode = pageTelemetry.mode;
+        if (previousMode === "sse" && nextMode === "polling") {
           pageTelemetry.reconnects += 1;
         }
         pageTelemetry.mode = nextMode;
         if (els.refreshStatus) els.refreshStatus.textContent = value?.mode === "sse" ? "Flux actif" : "Actualisation";
         if (state.section === "stats" && state.lastFlows) renderFlows(state.lastFlows);
+        if (state.section === "processing") {
+          if (nextMode === "sse") {
+            if (previousMode !== "sse") {
+              const reconnected = window.ProcessingPage?.noteLiveReconnect?.();
+              if (reconnected && typeof reconnected.catch === "function") {
+                reconnected.catch(() => window.ProcessingPage?.setStale(true));
+              } else {
+                window.ProcessingPage?.setStale(false);
+              }
+            } else {
+              window.ProcessingPage?.setStale(false);
+            }
+          }
+          else if (nextMode === "paused" || nextMode === "stopped") window.ProcessingPage?.setStale(true);
+        }
       },
-      error(error) { setPageStatus(error.message || "Flux interrompu, nouvelle tentative…", "warn"); },
+      error(error) {
+        setPageStatus(error.message || "Flux interrompu, nouvelle tentative…", "warn");
+        if (state.section === "processing") window.ProcessingPage?.setStale(true);
+      },
     },
   });
   subscription.start();

@@ -26,6 +26,7 @@ render_shell_files(
         "media.html": "media",
         "health.html": "health",
         "stats.html": "stats",
+        "processing.html": "processing",
     },
 )
 
@@ -60,7 +61,7 @@ js_content_app = "\n".join(
 )
 (DIST / "app.min.js").write_text(js_content_app, encoding="utf-8")
 
-# JS - console.min.js (pour les pages console: activity, storage, media, health)
+# JS - console.min.js (pages console + module Traitements, inerte hors section)
 js_files_console = [
     COMMON / "js" / "api.js",
     COMMON / "js" / "dom.js",
@@ -68,6 +69,7 @@ js_files_console = [
     COMMON / "js" / "navigation.js",
     COMMON / "js" / "focus-trap.js",
     STATIC / "console.js",
+    STATIC / "processing.js",
 ]
 js_content_console = "\n".join(
     f.read_text(encoding="utf-8") for f in js_files_console if f.exists()

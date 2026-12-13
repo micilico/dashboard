@@ -88,6 +88,14 @@ NAV_ITEMS = (
         '<path d="M5 19V9M12 19V5M19 19v-7"></path>',
         primary=False,
     ),
+    NavItem(
+        "processing",
+        "processingLink",
+        "Traitements",
+        "/processing-panel/",
+        '<path d="M4 6h16M4 12h10M4 18h13"></path>',
+        primary=False,
+    ),
 )
 
 
@@ -153,6 +161,13 @@ SHELL_DEFAULTS = {
     "stats": {
         "status": "Service prêt",
         "detail": "Historique des métriques.",
+        "meta_label": "Dernière mise a jour",
+        "meta_id": "refreshStatus",
+        "time_id": "lastCheck",
+    },
+    "processing": {
+        "status": "Service prêt",
+        "detail": "Suivi des traitements en direct.",
         "meta_label": "Dernière mise a jour",
         "meta_id": "refreshStatus",
         "time_id": "lastCheck",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -50,7 +51,7 @@ from ..config import (
     MEDIA_MOUNT_PATH,
     MONITOR_HTTP_TIMEOUT_SECONDS,
     ORGANIZER_RECHECK_ENABLED,
-    PUBLIC_PREFIX,
+    PROCESSING_PUBLIC_PREFIX,
     QBIT_SAVE_PATH,
     RCLONE_RC_REFRESH_DIR,
     RCLONE_RC_REFRESH_URL,
@@ -61,7 +62,7 @@ from ..config import (
 from ..qbittorrent import QbitError, QBittorrentClient
 from common import error_detail
 from .auto_organize import _REFRESH_ATTEMPTS, _mount_relative_dir, _refresh_with_ancestors, organize_completed_torrent
-from .processing_progress import ProcessingProgressRegistry
+from .processing_progress import PROCESSING_STAGES, STAGE_LABELS, ProcessingProgressRegistry
 from .request_stats import record_rclone_coalesced, record_rclone_request
 
 logger = logging.getLogger("torrent_panel.media_automation")
@@ -75,6 +76,73 @@ def sanitize_error_message(message: str) -> str:
     cleaned = re.sub(r"https?://\S+", "[url masquée]", str(message or ""))
     cleaned = re.sub(r"[A-Fa-f0-9]{32,}", "[identifiant masqué]", cleaned)
     return cleaned[:240] or "Erreur non détaillée."
+
+
+# Entry states that only exist while a workflow is actually running in this
+# process. A persisted entry in one of these states at load time was cut off
+# by a restart: it is interrupted, never silently resumed (Lot 3).
+ACTIVE_ENTRY_STATES = frozenset(
+    {"pending", "organizing", "rclone_refresh", "mount_wait", "jellyfin_requested"}
+)
+TERMINAL_ENTRY_STATES = frozenset({"completed", "failed", "partial_failure", "interrupted"})
+
+PROCESSING_CATEGORY_LABELS = {
+    "active": "En cours",
+    "completed": "Terminé",
+    "verify": "À vérifier",
+    "skipped": "Ignoré",
+}
+
+
+def processing_category(
+    *,
+    entry_state: str = "",
+    processing: dict[str, Any] | None = None,
+    organize_status: str = "",
+) -> str:
+    """Map a workflow entry/live record to a filter category (Lot 3).
+
+    Priority: an error (failed/partial/interrupted, at any level) wins over
+    a skipped automatic organization ("À vérifier" beats "Ignorés"), while
+    a genuinely active treatment is reported as in progress first.
+    """
+    proc = processing if isinstance(processing, dict) else {}
+    if str(proc.get("status") or "") == "active" or entry_state in ACTIVE_ENTRY_STATES:
+        return "active"
+    proc_stage = str(proc.get("stage") or "")
+    if (
+        entry_state in {"failed", "partial_failure", "interrupted"}
+        or proc_stage in {"failed", "partial_failure"}
+        or organize_status in {"failed", "partial_failure"}
+    ):
+        return "verify"
+    if proc_stage == "skipped" or organize_status == "skipped":
+        return "skipped"
+    return "completed"
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w/])/(?:[\w.\-]+/)+[\w.\-]*")
+
+
+def _short_text(value: Any, limit: int = 240) -> str:
+    """Projection-only text: mask URLs, identifiers AND absolute paths.
+
+    Organizer/exception messages can embed seedbox paths (e.g. a refused
+    rename mentioning ``/home/<user>/downloads/...``); the public
+    Traitements projection must never carry them, even though the legacy
+    authenticated snapshot historically did.
+    """
+    if not str(value or "").strip():
+        return ""
+    cleaned = _ABSOLUTE_PATH_RE.sub("[chemin masqué]", sanitize_error_message(str(value)))
+    return cleaned.strip()[:limit]
 
 
 def _rc_refresh_error(payload: Any) -> str | None:
@@ -232,6 +300,7 @@ class MediaAutomationManager:
         self._inventory_cache = inventory_cache
         self._processed_hashes: dict[str, dict[str, Any]] = {}
         self._history: list[dict[str, Any]] = []
+        self._history_revision_cache: tuple[str, tuple[str, ...]] | None = None
         self._known_completion: dict[str, bool] = {}
         # Every hash ever observed by this manager instance. Unlike
         # _known_completion it is NOT pruned when a torrent temporarily
@@ -282,6 +351,102 @@ class MediaAutomationManager:
     def processing_snapshot(self) -> dict[str, Any]:
         return self._processing.snapshot()
 
+    def _history_revision(self) -> str:
+        """Stable revision over retained terminal entries only.
+
+        Active entries and their progression never change this value, so
+        SSE clients do not refetch the full history on every stage. The
+        hash is over the retained terminal entries in order; a cached
+        value is reused while the tuple of terminal entry ids and their
+        updatedAt/state fingerprints is unchanged. No counter is mixed
+        in: identical terminal content always yields the same revision.
+        """
+        retained_terminal = [
+            entry
+            for entry in self._history[: self._config.history_limit]
+            if str(entry.get("state") or "") in TERMINAL_ENTRY_STATES
+        ]
+        cache_key = tuple(
+            (str(entry.get("id") or ""), str(entry.get("updatedAt") or ""), str(entry.get("state") or ""))
+            for entry in retained_terminal
+        )
+        cached = self._history_revision_cache
+        if cached is not None and cached[0] is not None and cache_key == cached[1]:
+            return cached[0]
+        payload = json.dumps(
+            retained_terminal,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(',', ':'),
+            default=str,
+        )
+        digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]
+        self._history_revision_cache = (digest, cache_key)
+        return digest
+
+    def _touch_history_revision(self, entry: dict[str, Any] | None = None) -> None:
+        # Terminal content is hashed on read; invalidation is only needed
+        # when a retained terminal entry may have been rewritten in place
+        # without its updatedAt/state changing. Active-only mutations
+        # keep the cached revision untouched (next read reuses the cache
+        # because terminal ids/updatedAt/state are unchanged).
+        if entry is not None and str(entry.get("state") or "") not in TERMINAL_ENTRY_STATES:
+            return
+        self._history_revision_cache = None
+
+    def _trim_history(self) -> None:
+        """Drop entries beyond the retention limit and note the change."""
+        if len(self._history) > self._config.history_limit:
+            del self._history[self._config.history_limit :]
+            self._touch_history_revision()
+
+    def _bind_processing_entry(self, torrent_hash: str, entry_id: str) -> None:
+        """Bind the live run to its history entry; telemetry never breaks."""
+        try:
+            self._processing.bind_entry(str(torrent_hash or "").lower(), str(entry_id or ""))
+        except Exception:
+            logger.debug("media automation: processing bind failed", exc_info=True)
+
+    def _copy_processing_measures(self, entry: dict[str, Any], record: dict[str, Any]) -> float | None:
+        """Persist the latest registry measures on the history entry (Lot 3).
+
+        Called before the terminal publication below and again after it, so
+        the saved entry always carries the final durations/chronology —
+        including on the error paths that close through here.
+        """
+        entry["processing"] = {
+            "stage": record.get("stage"),
+            "status": record.get("status"),
+            "runId": record.get("runId"),
+            "entryId": record.get("entryId") or entry.get("id"),
+            "startedAt": record.get("startedAt"),
+            "finishedAt": record.get("finishedAt"),
+            "durationSeconds": record.get("durationSeconds"),
+            "stageDurations": dict(record.get("stageDurations") or {}),
+            "stages": list(record.get("stages") or []),
+            "failedStage": record.get("failedStage"),
+            "reason": record.get("reason"),
+            "code": record.get("code"),
+            "stageLabel": record.get("stageLabel"),
+            "stageStartedAt": record.get("stageStartedAt"),
+            "activeStages": list(record.get("activeStages") or []),
+            "attempt": record.get("attempt"),
+            "maxAttempts": record.get("maxAttempts"),
+            "destinationLabel": record.get("destinationLabel"),
+            "name": record.get("name"),
+            "events": [dict(event) for event in (record.get("events") or []) if isinstance(event, dict)],
+            "eventsTruncated": bool(record.get("eventsTruncated")),
+        }
+        # Preserve the historical raw value (float or None) for existing
+        # consumers of snapshot()/organize timings.
+        workflow_duration = record.get("durationSeconds")
+        entry["processing"]["workflowDurationSeconds"] = workflow_duration
+        organize_step = entry.get("organize")
+        if isinstance(organize_step, dict):
+            organize_step["workflowDurationSeconds"] = workflow_duration
+        self._touch_history_revision(entry)
+        return workflow_duration if isinstance(workflow_duration, (int, float)) else None
+
     def _close_processing_records(self, entries: list[dict[str, Any]]) -> None:
         """Guarantee no record stays active when a workflow exits.
 
@@ -293,25 +458,9 @@ class MediaAutomationManager:
             torrent_hash = str(entry.get("torrentHash") or "").lower()
             record = self._processing.get(torrent_hash)
             if record:
-                entry["processing"] = {
-                    "stage": record.get("stage"),
-                    "status": record.get("status"),
-                    "startedAt": record.get("startedAt"),
-                    "finishedAt": record.get("finishedAt"),
-                    "durationSeconds": record.get("durationSeconds"),
-                    "stageDurations": dict(record.get("stageDurations") or {}),
-                    "stages": list(record.get("stages") or []),
-                    "failedStage": record.get("failedStage"),
-                    "reason": record.get("reason"),
-                    "code": record.get("code"),
-                }
-                workflow_duration = record.get("durationSeconds")
-                entry["processing"]["workflowDurationSeconds"] = workflow_duration
-                organize_step = entry.get("organize")
-                if isinstance(organize_step, dict):
-                    organize_step["workflowDurationSeconds"] = workflow_duration
+                workflow_duration = self._copy_processing_measures(entry, record)
                 # Compact end-of-workflow synthesis (one INFO line/entry).
-                _org = organize_step if isinstance(organize_step, dict) else {}
+                _org = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
                 logger.info(
                     "media-workflow[%s]: phase=workflow-completed state=%s "
                     "workflow_seconds=%s time_to_seed_seconds=%s "
@@ -323,6 +472,8 @@ class MediaAutomationManager:
                     _org.get("detectionToSeedSeconds"),
                 )
             if not record or record.get("status") != "active":
+                if record is None:
+                    self._touch_history_revision(entry)
                 continue
             organize = entry.get("organize") if isinstance(entry.get("organize"), dict) else {}
             state = str(entry.get("state") or "")
@@ -355,6 +506,14 @@ class MediaAutomationManager:
                     "completed",
                     reason="Traitement terminé.",
                 )
+            # Recopy final measures after the terminal publication so the
+            # persisted entry (saved by the caller) is not left with the
+            # pre-close active snapshot.
+            final_record = self._processing.get(torrent_hash)
+            if final_record:
+                self._copy_processing_measures(entry, final_record)
+            else:
+                self._touch_history_revision(entry)
 
     async def start(self) -> None:
         self._load_state()
@@ -415,7 +574,31 @@ class MediaAutomationManager:
             if isinstance(processed, dict):
                 self._processed_hashes = {str(key): value for key, value in processed.items() if isinstance(value, dict)}
             if isinstance(history, list):
-                self._history = [item for item in history if isinstance(item, dict)][-self._config.history_limit :]
+                loaded = [item for item in history if isinstance(item, dict)]
+                # Entries are inserted at the head (insert(0)) so the head is
+                # the most recent end: keep the head on load/save. (The
+                # former tail slices kept the oldest entries instead.)
+                # Order defensively by last update (stable for ties) so
+                # files written by the former tail-slice code still read
+                # newest-first; no entry is dropped beyond the limit.
+                loaded.sort(
+                    key=lambda item: str(item.get("updatedAt") or item.get("completedAt") or ""),
+                    reverse=True,
+                )
+                self._history = loaded[: self._config.history_limit]
+                self._touch_history_revision()
+                for entry in self._history:
+                    if str(entry.get("state") or "") in ACTIVE_ENTRY_STATES:
+                        # Cut off by a restart mid-workflow: surface it as
+                        # interrupted instead of eternally "pending". It is
+                        # never relaunched here to rebuild its history;
+                        # pending hashes without an entry keep their own
+                        # restored-queue behaviour in start().
+                        entry["state"] = "interrupted"
+                        entry["stateLabel"] = "Interrompu"
+                        if not str(entry.get("errorMessage") or "").strip():
+                            entry["errorMessage"] = "Traitement interrompu par le redémarrage du service."
+                        entry["retry"] = {"full": True, "jellyfin": False}
             if isinstance(pending, dict):
                 # Torrents enqueued before a restart keep their pending
                 # snapshot (taken at completion detection) so the workflow,
@@ -440,7 +623,7 @@ class MediaAutomationManager:
     def _save_state(self) -> None:
         payload = {
             "processed": self._processed_hashes,
-            "history": self._history[-self._config.history_limit :],
+            "history": self._history[: self._config.history_limit],
             "pending": {
                 torrent_hash: self._pending_torrents[torrent_hash]
                 for torrent_hash in self._pending_hashes
@@ -624,7 +807,11 @@ class MediaAutomationManager:
             "retry": {"full": False, "jellyfin": False},
         }
         self._history.insert(0, entry)
-        del self._history[self._config.history_limit :]
+        self._touch_history_revision(entry)
+        self._trim_history()
+        # The hash-keyed live run may predate this entry (published at
+        # detection); bind it to the entry id without changing its run id.
+        self._bind_processing_entry(entry["torrentHash"], str(entry.get("id") or ""))
         return entry
 
     def _set_notification(self, message: str, severity: str = "info", *, entry_id: str | None = None) -> None:
@@ -639,10 +826,12 @@ class MediaAutomationManager:
         entry["state"] = state
         entry["stateLabel"] = label
         entry["updatedAt"] = now_iso()
+        self._touch_history_revision(entry)
 
     def _mark_step(self, entry: dict[str, Any], step: str, status: str, result: str, **extra: Any) -> None:
         entry[step] = {"status": status, "result": sanitize_error_message(result), **extra}
         entry["updatedAt"] = now_iso()
+        self._touch_history_revision(entry)
 
     def _library_for_category(self, category: str) -> str:
         return self._config.jellyfin_library_map.get(category.strip().lower(), "")
@@ -885,6 +1074,7 @@ class MediaAutomationManager:
                         jellyfin_step = {}
                         entry["jellyfin"] = jellyfin_step
                     jellyfin_step["library"] = self._library_for_category(category_by_kind[kind])
+                    self._touch_history_revision(entry)
                 if status in {"organized", "already_organized"}:
                     # The wrapper closed its sub-steps; the wider workflow
                     # continues with the destination refresh (when not already
@@ -1513,6 +1703,298 @@ class MediaAutomationManager:
         except httpx.HTTPError as exc:
             raise MediaAutomationError("API Jellyfin indisponible.") from exc
 
+    # -- Public projection for the Traitements page (Lots 1-3)------------
+    # One sanitized shape shared by the initial HTTP load and the SSE
+    # `processing` topic. Only render-useful fields are exposed: no absolute
+    # save/target paths, no internal URLs, no secrets, no raw traces.
+
+    def _validated_relative_destination(self, target_path: Any) -> str | None:
+        raw = str(target_path or "").strip()
+        if not raw:
+            return None
+        path = posixpath.normpath(raw.replace("\\", "/"))
+        mount = posixpath.normpath(str(self._config.mount_path or "").replace("\\", "/"))
+        root = posixpath.normpath(str(self._config.auto_organize_qbit_root or "").replace("\\", "/"))
+        anchor = posixpath.basename(root) if root and root != "." else "qbittorrent"
+        relative: str | None = None
+        if mount and mount != "." and (path == mount or path.startswith(mount + "/")):
+            relative = path[len(mount) :].lstrip("/") or anchor
+        elif root and root != "." and (path == root or path.startswith(root + "/")):
+            relative = path[len(root) :].lstrip("/")
+            relative = posixpath.join(anchor, relative) if relative else anchor
+        elif not posixpath.isabs(path) and (path == anchor or path.startswith(anchor + "/")):
+            relative = path
+        if not relative or relative == ".":
+            return None
+        segments = relative.split("/")
+        if any(segment in {"", ".", ".."} for segment in segments):
+            return None
+        if len(relative) > 500:
+            return None
+        return relative
+
+    @staticmethod
+    def _project_step(step: Any) -> dict[str, Any] | None:
+        if not isinstance(step, dict):
+            return None
+        projected: dict[str, Any] = {
+            "status": str(step.get("status") or ""),
+            "result": _short_text(step.get("result")),
+        }
+        attempts = _finite_number(step.get("attempts"))
+        if attempts is not None:
+            projected["attempts"] = int(attempts)
+        if isinstance(step.get("scope"), str) and step["scope"]:
+            projected["scope"] = str(step["scope"])[:40]
+        if isinstance(step.get("organizeStatus"), str) and step["organizeStatus"]:
+            projected["organizeStatus"] = str(step["organizeStatus"])[:40]
+        return projected
+
+    @staticmethod
+    def _project_events(processing: dict[str, Any]) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        for event in processing.get("events") or []:
+            if not isinstance(event, dict):
+                continue
+            stage = str(event.get("stage") or "")
+            if stage not in STAGE_LABELS:
+                continue
+            projected: dict[str, Any] = {
+                "stage": stage,
+                "label": STAGE_LABELS[stage],
+                "at": str(event.get("at") or ""),
+                "activeStages": [
+                    str(item) for item in (event.get("activeStages") or []) if str(item) in STAGE_LABELS
+                ][:4],
+            }
+            attempt = _finite_number(event.get("attempt"))
+            if attempt is not None:
+                projected["attempt"] = int(attempt)
+            max_attempts = _finite_number(event.get("maxAttempts"))
+            if max_attempts is not None:
+                projected["maxAttempts"] = int(max_attempts)
+            if isinstance(event.get("kind"), str) and event["kind"]:
+                projected["kind"] = str(event["kind"])[:20]
+            # Segment bounds are only exposed when the registry actually
+            # measured them; legacy events without them stay untouched
+            # (no invented end times or durations).
+            if isinstance(event.get("endedAt"), str) and event["endedAt"]:
+                projected["endedAt"] = str(event["endedAt"])[:64]
+            ended_duration = _finite_number(event.get("durationSeconds"))
+            if ended_duration is not None:
+                projected["durationSeconds"] = ended_duration
+            events.append(projected)
+        return events
+
+    def _processing_item(
+        self,
+        entry: dict[str, Any] | None,
+        processing: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        proc = processing if isinstance(processing, dict) else {}
+        entry_state = str(entry.get("state") or "") if entry else ""
+        organize_step = entry.get("organize") if entry and isinstance(entry.get("organize"), dict) else {}
+        organize_status = str(organize_step.get("organizeStatus") or "")
+        category = processing_category(
+            entry_state=entry_state,
+            processing=proc or None,
+            organize_status=organize_status,
+        )
+        stage = str(proc.get("stage") or "")
+        stage_label = str(proc.get("stageLabel") or STAGE_LABELS.get(stage, ""))
+        if entry_state == "interrupted":
+            status_label = "Interrompu"
+        elif category == "active":
+            status_label = stage_label or "En cours"
+        elif category == "completed":
+            status_label = "Terminé"
+        elif category == "skipped":
+            status_label = "Ignoré"
+        else:
+            status_label = str(entry.get("stateLabel") or "") if entry else ""
+            status_label = status_label or stage_label or PROCESSING_CATEGORY_LABELS[category]
+        stage_durations: dict[str, float] = {}
+        for key, value in (proc.get("stageDurations") or {}).items():
+            number = _finite_number(value)
+            if str(key) in STAGE_LABELS and number is not None:
+                stage_durations[str(key)] = number
+        total_seconds = _finite_number(proc.get("durationSeconds"))
+        if total_seconds is None and proc:
+            total_seconds = _finite_number(proc.get("workflowDurationSeconds"))
+        organize_seconds = _finite_number(organize_step.get("organizationDurationSeconds"))
+        if organize_seconds is None:
+            organize_seconds = _finite_number(organize_step.get("totalDurationSeconds"))
+        paused_complete = organize_step.get("pausedDurationComplete")
+        reason = _short_text(proc.get("reason")) or _short_text(entry.get("errorMessage") if entry else "")
+        entry_id = str(entry.get("id") or "") if entry else ""
+        run_id = str(proc.get("runId") or "")
+        name = str(
+            (entry.get("torrentName") if entry else "") or proc.get("name") or "Torrent"
+        ).strip()[:300]
+        torrent_hash = str(
+            (entry.get("torrentHash") if entry else "") or proc.get("hash") or ""
+        ).strip().lower()
+        item: dict[str, Any] = {
+            "id": entry_id or (f"run:{run_id}" if run_id else f"live:{torrent_hash}"),
+            "entryId": entry_id or None,
+            "runId": run_id or None,
+            "hash": torrent_hash or None,
+            "name": name,
+            "category": category,
+            "statusLabel": status_label,
+            "state": entry_state or None,
+            "stage": stage or None,
+            "stageLabel": stage_label or None,
+            "activeStages": [
+                str(item_) for item_ in (proc.get("activeStages") or []) if str(item_) in STAGE_LABELS
+            ][:4],
+            "failedStage": str(proc.get("failedStage")) if proc.get("failedStage") in PROCESSING_STAGES else None,
+            "reason": reason,
+            "attempt": int(proc["attempt"]) if isinstance(proc.get("attempt"), int) else None,
+            "maxAttempts": int(proc["maxAttempts"]) if isinstance(proc.get("maxAttempts"), int) else None,
+            "destinationLabel": _short_text(proc.get("destinationLabel"), limit=40) or None,
+            "destinationPath": (
+                self._validated_relative_destination(organize_step.get("targetPath"))
+                if entry
+                else None
+            ),
+            "startedAt": str(proc.get("startedAt") or (entry.get("completedAt") if entry else "") or ""),
+            "finishedAt": str(proc.get("finishedAt") or ""),
+            "updatedAt": str(
+                proc.get("updatedAt") or (entry.get("updatedAt") if entry else "") or ""
+            ),
+            "completedAt": str(entry.get("completedAt") or "") if entry else "",
+            "durationSeconds": total_seconds,
+            "stageDurations": stage_durations,
+            "stages": [str(s) for s in (proc.get("stages") or []) if str(s) in STAGE_LABELS],
+            "events": self._project_events(proc),
+            "eventsTruncated": bool(proc.get("eventsTruncated")),
+            "durations": {
+                "totalSeconds": total_seconds,
+                "beforeSeedSeconds": _finite_number(organize_step.get("detectionToSeedSeconds")),
+                "timeToSeedSeconds": _finite_number(organize_step.get("timeToSeedSeconds")),
+                "pausedSeconds": _finite_number(organize_step.get("pausedDurationSeconds")),
+                "pausedComplete": paused_complete if isinstance(paused_complete, bool) else None,
+                "organizeSeconds": organize_seconds,
+                "lockWaitSeconds": _finite_number(organize_step.get("lockWaitSeconds")),
+            },
+            "steps": (
+                {
+                    "organize": self._project_step(entry.get("organize")),
+                    "rclone": self._project_step(entry.get("rclone")),
+                    "mount": self._project_step(entry.get("mount")),
+                    "jellyfin": self._project_step(entry.get("jellyfin")),
+                }
+                if entry
+                else {"organize": None, "rclone": None, "mount": None, "jellyfin": None}
+            ),
+            "live": bool(entry is None or str(proc.get("status") or "") == "active"),
+        }
+        return item
+
+    def _build_processing_items(self, *, include_terminal: bool) -> list[dict[str, Any]]:
+        """Project retained entries (and optionally terminal history).
+
+        The live SSE path passes include_terminal=False so terminal
+        chronologies are never reprojected every second; only active
+        retained/provisional rows are built there.
+        """
+        live_records = {
+            torrent_hash: record
+            for torrent_hash in self._processing.snapshot()["records"]
+            if (record := self._processing.get(torrent_hash)) is not None
+        }
+        items: list[dict[str, Any]] = []
+        consumed_runs: set[str] = set()
+        consumed_entries: set[str] = set()
+        active_entry_counts: dict[str, int] = {}
+        for candidate_entry in self._history[: self._config.history_limit]:
+            if str(candidate_entry.get("state") or "") in ACTIVE_ENTRY_STATES:
+                key = str(candidate_entry.get("torrentHash") or "").lower()
+                active_entry_counts[key] = active_entry_counts.get(key, 0) + 1
+        for entry in self._history[: self._config.history_limit]:
+            entry_id = str(entry.get("id") or "")
+            entry_state = str(entry.get("state") or "")
+            is_active_entry = entry_state in ACTIVE_ENTRY_STATES
+            if entry_id:
+                consumed_entries.add(entry_id)
+            if not include_terminal and not is_active_entry:
+                # Still consume a matching live run so it cannot reappear
+                # as a provisional row below.
+                torrent_hash = str(entry.get("torrentHash") or "").lower()
+                candidate = live_records.get(torrent_hash)
+                if candidate and str(candidate.get("entryId") or "") == entry_id:
+                    if str(candidate.get("runId") or ""):
+                        consumed_runs.add(str(candidate["runId"]))
+                continue
+            stored = entry.get("processing") if isinstance(entry.get("processing"), dict) else None
+            live = None
+            torrent_hash = str(entry.get("torrentHash") or "").lower()
+            candidate = live_records.get(torrent_hash)
+            if candidate:
+                candidate_entry = str(candidate.get("entryId") or "")
+                same_run = bool(
+                    stored
+                    and candidate.get("startedAt")
+                    and str(candidate.get("startedAt")) == str(stored.get("startedAt") or "")
+                )
+                unbound_active_retry = (
+                    not candidate_entry
+                    and str(candidate.get("status") or "") == "active"
+                    and entry_state in ACTIVE_ENTRY_STATES
+                    and active_entry_counts.get(torrent_hash, 0) == 1
+                )
+                if (candidate_entry and candidate_entry == entry_id) or same_run or unbound_active_retry:
+                    live = candidate
+            if live is not None and str(live.get("runId") or ""):
+                consumed_runs.add(str(live["runId"]))
+            items.append(self._processing_item(entry, live or stored))
+        for torrent_hash, record in live_records.items():
+            run_id = str(record.get("runId") or "")
+            if run_id and run_id in consumed_runs:
+                continue
+            record_entry = str(record.get("entryId") or "")
+            if record_entry and record_entry in consumed_entries:
+                continue
+            # Live-only rows are provisional (published before an entry
+            # exists) or active retries. Terminal records whose entry is
+            # no longer retained were evicted from history; resurrecting
+            # them here would break the configured retention limit.
+            if str(record.get("status") or "") != "active":
+                continue
+            items.append(self._processing_item(None, record))
+        return items
+
+    def processing_view(self) -> dict[str, Any]:
+        """Sanitized, merged view of history entries + live provisional runs.
+
+        Reads only in-memory state: no qBittorrent/rclone/Jellyfin calls, so
+        the SSE topic and this endpoint stay cheap with several tabs open.
+        """
+        return {
+            "enabled": self._config.enabled,
+            "items": self._build_processing_items(include_terminal=True),
+            "historyLimit": self._config.history_limit,
+            "revision": self._processing.revision,
+            "historyRevision": self._history_revision(),
+            "generatedAt": now_iso(),
+        }
+
+    def processing_live_view(self) -> dict[str, Any]:
+        """SSE payload for the Traitements topic.
+
+        Only active rows (retained active entries plus live provisional
+        runs) are built and sent, with the terminal-only history revision
+        so clients can refetch the full GET projection when terminal
+        history changes. Terminal chronologies are not reprojected here.
+        """
+        return {
+            "enabled": self._config.enabled,
+            "activeItems": self._build_processing_items(include_terminal=False),
+            "historyRevision": self._history_revision(),
+            "generatedAt": now_iso(),
+        }
+
     def snapshot(self) -> dict[str, Any]:
         entries = [dict(item) for item in self._history[: min(len(self._history), self._config.history_limit)]]
         return {
@@ -1527,13 +2009,17 @@ class MediaAutomationManager:
         
         alerts: list[dict[str, Any]] = []
         for entry in self._history[:5]:
-            if entry["state"] in {"failed", "partial_failure"}:
+            if entry["state"] in {"failed", "partial_failure", "interrupted"}:
                 alerts.append(
                     build_alert(
                         "critical" if entry["state"] == "failed" else "warning",
                         "Automatisation médias",
                         f"{entry['torrentName']} : {entry['errorMessage'] or entry['stateLabel']}",
-                        action={"kind": "open", "label": "Afficher", "url": f"{PUBLIC_PREFIX or ''}/?view=home#mediaAutomation"},
+                        action={
+                            "kind": "open",
+                            "label": "Afficher",
+                            "url": f"{PROCESSING_PUBLIC_PREFIX or ''}/?id={entry['id']}",
+                        },
                         code=f"media_{entry['id']}",
                     )
                 )
@@ -1550,7 +2036,9 @@ class MediaAutomationManager:
                 raise HTTPException(status_code=409, detail=error_detail("workflow_retry_forbidden", "Scan Jellyfin non relançable seul.", "Réessayer"))
             if scope == "full" and not entry.get("retry", {}).get("full"):
                 raise HTTPException(status_code=409, detail=error_detail("workflow_retry_forbidden", "Workflow complet non relançable.", "Réessayer"))
+            self._bind_processing_entry(str(entry.get("torrentHash") or ""), str(entry.get("id") or ""))
             entry["errorMessage"] = ""
+            self._touch_history_revision(entry)
             if scope == "full":
                 entry["rclone"] = {"status": "pending", "result": "Nouvelle tentative demandée."}
                 entry["mount"] = {"status": "pending", "result": "En attente"}
