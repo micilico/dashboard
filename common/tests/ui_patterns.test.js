@@ -27,7 +27,8 @@ assert.match(formsCss, /@media \(max-width: 1180px\)[\s\S]*\.filters, \.search-f
 assert.match(tablesCss, /@media \(max-width: 767px\)[\s\S]*\.data-table td::before/);
 assert.match(utilitiesCss, /\.split\s*\{[\s\S]*grid-template-columns: 7fr 5fr/);
 assert.match(utilitiesCss, /\.card-grid\s*\{[\s\S]*repeat\(2, minmax\(0, 1fr\)\)/);
-assert.equal(/--space-(6|10|20)([^0-9]|$)/.test(tokensCss), false);
+assert.equal(/--space-(6|10)([^0-9]|$)/.test(tokensCss), false);
+assert.match(tokensCss, /--space-2: 2px/);
 assert.match(tokensCss, /--motion-transition: 160ms/);
 assert.match(tokensCss, /--motion-feedback: 120ms/);
 assert.match(baseCss, /@media \(prefers-reduced-motion: reduce\)[\s\S]*transition-duration: 0\.01ms !important/);

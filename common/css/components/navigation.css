@@ -8,8 +8,8 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 24px;
-  padding: 40px 18px 28px;
+  gap: var(--space-24);
+  padding: var(--space-40) 18px var(--space-28);
   border-right: 1px solid var(--border-faint);
   background: var(--bg-secondary);
   border-radius: 0;
@@ -19,7 +19,7 @@
 .brand-block {
   display: grid;
   gap: 18px;
-  padding: 4px 6px 12px;
+  padding: var(--space-4) 6px var(--space-12);
 }
 
 .brand-mark {
@@ -63,7 +63,7 @@
   width: 100%;
   justify-content: flex-start;
   border-color: transparent;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   padding: 11px 14px;
   background: transparent;
   color: var(--muted);
@@ -73,7 +73,7 @@
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 12px;
+  column-gap: var(--space-12);
   min-height: 48px;
   border: 1px solid transparent;
   appearance: none;
@@ -126,11 +126,11 @@
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 12px;
+  column-gap: var(--space-12);
   min-height: 48px;
   padding: 11px 14px;
   border: 1px solid transparent;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   color: var(--muted);
   cursor: pointer;
   list-style: none;
@@ -181,15 +181,15 @@
 
 .nav a.is-upcoming { border-style: dashed; color: var(--muted); }
 .nav a.is-upcoming::after {
-  content: "Bientôt"; margin-left: 8px; padding: 2px 6px;
-  border-radius: 999px; background: var(--neutral-soft);
+  content: "Bientôt"; margin-left: var(--space-8); padding: 2px 6px;
+  border-radius: var(--radius-pill); background: var(--neutral-soft);
   color: var(--muted); font-size: var(--fs-xs);
 }
 
 .topbar-actions {
   margin-top: auto;
   display: grid;
-  gap: 8px;
+  gap: var(--space-8);
 }
 
 .sidebar-footer {
@@ -218,7 +218,7 @@
 .status-dot {
   width: 9px;
   height: 9px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--success);
   box-shadow: 0 0 0 5px var(--success-ring);
 }
@@ -239,20 +239,20 @@
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 24px;
-  padding: 44px 0 0 40px;
+  gap: var(--space-24);
+  padding: var(--space-40) 0 0 var(--space-40);
 }
 
 .page-header-copy {
   display: grid;
-  gap: 12px;
+  gap: var(--space-12);
   min-width: 0;
 }
 
 .page-header h1,
 .page-header h2 {
   margin: 0;
-  font-size: clamp(2.5rem, 3vw, 3rem);
+  font-size: var(--fs-page-title);
   line-height: 1.08;
   letter-spacing: var(--tracking-heading);
 }
@@ -260,7 +260,7 @@
 .page-header-actions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-12);
   flex: 0 0 auto;
 }
 
@@ -276,9 +276,9 @@
   align-items: center;
   min-height: 44px;
   width: fit-content;
-  padding: 9px 16px;
+  padding: 9px var(--space-16);
   border: 1px solid var(--info-border);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--info-soft);
   color: var(--info-text);
 }
@@ -305,7 +305,7 @@
   width: 56px;
   height: 56px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-soft);
   color: var(--text);
   display: inline-flex;
@@ -331,8 +331,8 @@
 
 .tabs {
   display: flex;
-  gap: 4px;
-  padding: 16px 24px 0;
+  gap: var(--space-4);
+  padding: var(--space-16) var(--space-24) 0;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
 }
@@ -361,7 +361,7 @@
 .button:active, .tab:active { transform: translateY(1px); }
 
 .topbar-actions, .dialog-actions, .action-row {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap;
 }
 
 .nav a[title]:hover::after {
@@ -385,7 +385,7 @@
 .sidebar-disk-ring {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-12);
   padding-top: 14px;
   border-top: 1px solid var(--border);
   min-width: 0;
@@ -438,13 +438,13 @@
     width: 100%;
     grid-template-columns: 92px minmax(0, 1fr);
     gap: 0;
-    padding: 0 clamp(24px, 3vw, 36px) 48px 0;
+    padding: 0 clamp(24px, 3vw, 36px) var(--space-48) 0;
   }
 
   .topbar {
     top: 0;
     min-height: 100dvh;
-    padding: 24px 14px 18px;
+    padding: var(--space-24) 14px 18px;
   }
 
   .brand-copy,
@@ -540,9 +540,9 @@
     display: grid;
     gap: 10px;
     margin-bottom: 14px;
-    padding: 10px 12px;
+    padding: 10px var(--space-12);
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: var(--radius-lg);
   }
 
   .topbar .nav {
@@ -606,7 +606,7 @@
     gap: 3px;
     padding: 5px 2px;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: var(--radius-md);
     background: transparent;
     color: var(--muted);
     text-decoration: none;
@@ -644,7 +644,7 @@
     min-width: 17px;
     min-height: 17px;
     margin: 0;
-    padding: 0 4px;
+    padding: 0 var(--space-4);
     font-size: var(--fs-2xs);
   }
 
@@ -661,9 +661,9 @@
     width: auto;
     max-height: min(56dvh, 420px);
     overflow-y: auto;
-    padding: 8px;
+    padding: var(--space-8);
     border: 1px solid var(--border);
-    border-radius: 16px;
+    border-radius: var(--radius-xl);
     background: var(--bg-secondary);
     box-shadow: var(--shadow-dialog);
   }
@@ -677,8 +677,8 @@
     justify-content: flex-start;
     gap: 10px;
     min-height: 48px;
-    padding: 10px 12px;
-    border-radius: 10px;
+    padding: 10px var(--space-12);
+    border-radius: var(--radius-md);
   }
 
   .bottom-nav .nav-more-panel .nav-label {

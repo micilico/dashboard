@@ -31,7 +31,7 @@ button:disabled, input:disabled, select:disabled {
   position: fixed; left: 16px; top: 16px; z-index: 10;
   transform: translateY(-160%);
   background: var(--focus); color: var(--bg);
-  padding: 10px 14px; border-radius: 6px; font-weight: 700;
+  padding: 10px 14px; border-radius: var(--radius-xs); font-weight: 700;
   transition: transform var(--motion-transition) var(--ease-standard), opacity var(--motion-transition) var(--ease-standard);
 }
 .skip-link:focus { transform: translateY(0); }
@@ -43,7 +43,7 @@ button:disabled, input:disabled, select:disabled {
   grid-template-columns: 224px minmax(0, 1fr);
   align-content: start;
   gap: 0;
-  padding: 0 clamp(28px, 3.25vw, 52px) 48px 0;
+  padding: 0 clamp(28px, 3.25vw, 52px) var(--space-48) 0;
 }
 
 .eyebrow, h1, h2, h3, p { margin: 0; }
@@ -55,7 +55,7 @@ h1, h2 { font-family: var(--font-display); }
 h3 { font-family: var(--font-display); }
 
 .display {
-  font-size: clamp(2.5rem, 5vw, 4rem);
+  font-size: var(--fs-display);
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: var(--tracking-display);

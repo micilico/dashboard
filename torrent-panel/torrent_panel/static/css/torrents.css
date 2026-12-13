@@ -3,11 +3,11 @@
 }
 
 .page-header-panel {
-  padding: 24px 24px 8px;
+  padding: var(--space-24) var(--space-24) var(--space-8);
 }
 
 .secondary-panel {
-  margin: 0 20px 16px;
+  margin: 0 var(--space-20) var(--space-16);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
@@ -18,22 +18,22 @@
   min-height: 52px;
   display: flex;
   align-items: center;
-  padding: 0 16px;
+  padding: 0 var(--space-16);
   cursor: pointer;
   font-weight: 700;
 }
 
 .secondary-panel-body {
-  padding: 0 16px 16px;
+  padding: 0 var(--space-16) var(--space-16);
 }
 
 .selection-toolbar {
   min-height: 60px;
-  margin: 0 20px 12px;
-  padding: 8px 12px;
+  margin: 0 var(--space-20) var(--space-12);
+  padding: var(--space-8) var(--space-12);
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
@@ -44,7 +44,7 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface-3);
@@ -77,12 +77,12 @@
 }
 
 .bulk-bar {
-  margin: 0 20px 12px;
-  padding: 12px;
+  margin: 0 var(--space-20) var(--space-12);
+  padding: var(--space-12);
 }
 
 .tracker-stats-panel {
-  margin: 0 20px 16px;
+  margin: 0 var(--space-20) var(--space-16);
   padding: 18px;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
@@ -92,8 +92,8 @@
 .tracker-stats-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 16px;
+  gap: var(--space-12);
+  margin-top: var(--space-16);
 }
 
 .tracker-stat-card {
@@ -116,7 +116,7 @@
 }
 
 .tracker-stat-card span {
-  margin-top: 4px;
+  margin-top: var(--space-4);
   color: var(--muted);
   font-size: var(--fs-sm);
 }
@@ -124,7 +124,7 @@
 .tracker-stat-card dl {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--space-8);
   margin: 14px 0 0;
 }
 
@@ -136,7 +136,7 @@
 }
 
 .tracker-stat-card dd {
-  margin: 4px 0 0;
+  margin: var(--space-4) 0 0;
   color: var(--text);
   font-size: var(--fs-md);
   font-weight: 700;
@@ -144,7 +144,7 @@
 }
 
 .tracker-stats-table-shell {
-  margin-top: 16px;
+  margin-top: var(--space-16);
   overflow-x: auto;
 }
 
@@ -154,7 +154,7 @@
 }
 
 .torrent-table-shell {
-  padding: 0 20px 20px;
+  padding: 0 var(--space-20) var(--space-20);
   overflow-x: auto;
 }
 
@@ -199,7 +199,7 @@
   width: 18px;
   height: 18px;
   border: 1px solid currentColor;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: var(--fs-xs);
   line-height: 1;
 }
@@ -230,7 +230,7 @@
 .progress-track {
   height: 8px;
   overflow: hidden;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-3);
 }
 
@@ -251,7 +251,7 @@
   align-items: center;
   justify-content: center;
   min-height: 40px;
-  padding: 8px 10px;
+  padding: var(--space-8) 10px;
   text-align: center;
 }
 
@@ -266,7 +266,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 4px;
+  margin-top: var(--space-4);
   max-width: 380px;
   font-size: var(--fs-sm);
   line-height: 1.35;
@@ -305,12 +305,12 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
 .processing-indicator {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-8);
   min-height: 44px;
-  margin-top: 8px;
-  padding: 8px 14px;
+  margin-top: var(--space-8);
+  padding: var(--space-8) 14px;
   border: 1px solid color-mix(in oklab, var(--accent), transparent 55%);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-size: var(--fs-md);
@@ -332,7 +332,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-12);
 }
 .processing-total-elapsed {
   color: var(--accent-strong);
@@ -342,8 +342,8 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
 }
 .processing-steps {
   display: grid;
-  gap: 8px;
-  margin: 12px 0 0;
+  gap: var(--space-8);
+  margin: var(--space-12) 0 0;
   padding: 0;
   list-style: none;
 }
@@ -361,7 +361,7 @@ button.processing-line:focus-visible { outline: 2px solid var(--accent); outline
   width: 22px;
   height: 22px;
   border: 1px solid currentColor;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: var(--fs-xs);
   line-height: 1;
 }
@@ -411,7 +411,7 @@ tr:hover { background: var(--row-hover); }
 .name-button mark.search-hit {
   background: color-mix(in oklab, var(--accent), transparent 45%);
   color: var(--text);
-  border-radius: 3px;
+  border-radius: var(--radius-micro);
   padding: 0 1px;
 }
 
@@ -436,8 +436,8 @@ tr:hover { background: var(--row-hover); }
 /* ── Barre de recherche et panneau de filtres ── */
 .torrent-search-bar {
   display: flex;
-  gap: 8px;
-  margin: 0 20px 12px;
+  gap: var(--space-8);
+  margin: 0 var(--space-20) var(--space-12);
 }
 
 .torrent-search-bar .search-field {
@@ -445,7 +445,7 @@ tr:hover { background: var(--row-hover); }
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-8);
   min-height: 48px;
   padding: 0 14px;
   border: 1px solid var(--border);
@@ -466,7 +466,7 @@ tr:hover { background: var(--row-hover); }
 }
 
 .torrents-panel .filters-panel {
-  margin: 0 20px 16px;
+  margin: 0 var(--space-20) var(--space-16);
   padding: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
@@ -479,8 +479,8 @@ tr:hover { background: var(--row-hover); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
+  gap: var(--space-12);
+  padding: 10px var(--space-16);
   cursor: pointer;
   font-weight: 700;
   list-style: none;
@@ -504,7 +504,7 @@ tr:hover { background: var(--row-hover); }
   min-width: 22px;
   min-height: 22px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-size: var(--fs-xs);
@@ -536,12 +536,12 @@ tr:hover { background: var(--row-hover); }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-12);
 }
 .toast .toast-action {
-  margin-left: 12px;
+  margin-left: var(--space-12);
   min-height: 44px;
-  padding: 6px 12px;
+  padding: 6px var(--space-12);
   border: 0;
   border-radius: var(--radius-control);
   background: var(--accent-soft);
@@ -564,14 +564,14 @@ tr:hover { background: var(--row-hover); }
 
 /* Plan de réparation des torrents manquants */
 .relink-plan ul {
-  margin: 0 0 8px;
+  margin: 0 0 var(--space-8);
   padding: 0;
   list-style: none;
   display: grid;
   gap: 6px;
 }
 .relink-plan li {
-  padding: 8px 12px;
+  padding: var(--space-8) var(--space-12);
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
@@ -583,7 +583,7 @@ tr:hover { background: var(--row-hover); }
   display: block;
 }
 .organize-plan-detail {
-  margin-top: 4px;
+  margin-top: var(--space-4);
   color: var(--muted);
   font-size: var(--fs-sm);
 }
@@ -602,7 +602,7 @@ tr:hover { background: var(--row-hover); }
 }
 .organize-route-place {
   min-width: 0;
-  padding: 10px 12px;
+  padding: 10px var(--space-12);
   border: 1px solid var(--border-faint);
   border-radius: var(--radius-control);
   background: var(--surface);
@@ -611,7 +611,7 @@ tr:hover { background: var(--row-hover); }
 }
 .organize-route-place::before {
   display: block;
-  margin-bottom: 4px;
+  margin-bottom: var(--space-4);
   color: var(--muted);
   font-size: var(--fs-2xs);
   font-weight: 700;
@@ -631,7 +631,7 @@ tr:hover { background: var(--row-hover); }
   .organize-route-arrow { display: none; }
 }
 .organize-operations {
-  margin-top: 8px;
+  margin-top: var(--space-8);
   font-size: var(--fs-xs);
 }
 .organize-operations summary {
@@ -656,14 +656,14 @@ tr:hover { background: var(--row-hover); }
   color: var(--warning-text);
 }
 .relink-plan .organize-warning-list .organize-classify-game {
-  margin-top: 8px;
+  margin-top: var(--space-8);
 }
 
 .torrent-table-more {
   display: flex;
-  gap: 8px;
+  gap: var(--space-8);
   justify-content: center;
-  padding-top: 12px;
+  padding-top: var(--space-12);
 }
 
 .torrent-table-more [hidden] {
@@ -682,7 +682,7 @@ tr:hover { background: var(--row-hover); }
   --organize-workflow-radius: var(--radius-panel);
   display: grid;
   gap: 14px;
-  padding: 16px;
+  padding: var(--space-16);
   border: 1px solid var(--border);
   border-radius: var(--organize-workflow-radius);
   background: var(--surface-2);
@@ -691,7 +691,7 @@ tr:hover { background: var(--row-hover); }
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-12);
 }
 .organize-workflow-head > div {
   min-width: 0;
@@ -712,7 +712,7 @@ tr:hover { background: var(--row-hover); }
   outline: none;
 }
 .organize-workflow-detail {
-  margin: 4px 0 0;
+  margin: var(--space-4) 0 0;
   color: var(--muted);
   font-size: var(--fs-md);
 }
@@ -720,7 +720,7 @@ tr:hover { background: var(--row-hover); }
   flex: none;
   padding: 6px 10px;
   border: 1px solid var(--border-faint);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface);
   font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
@@ -729,7 +729,7 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-steps {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: var(--space-8);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -778,7 +778,7 @@ tr:hover { background: var(--row-hover); }
   right: 0;
   bottom: -1px;
   height: 2px;
-  border-radius: 0 0 8px 8px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   background: linear-gradient(90deg, transparent, var(--accent), transparent);
   background-size: 200% 100%;
   animation: organize-step-sheen 1.6s linear infinite;
@@ -805,15 +805,15 @@ tr:hover { background: var(--row-hover); }
 }
 .organize-workflow-routes {
   display: grid;
-  gap: 8px;
+  gap: var(--space-8);
   max-height: 280px;
   overflow: auto;
   padding-right: 2px;
 }
 .organize-workflow-item {
   display: grid;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: var(--space-8);
+  padding: 10px var(--space-12);
   border: 1px solid var(--border-faint);
   border-radius: var(--radius-control);
   background: var(--surface);
@@ -840,9 +840,9 @@ tr:hover { background: var(--row-hover); }
 }
 .organize-workflow-chip {
   flex: none;
-  padding: 3px 8px;
+  padding: 3px var(--space-8);
   border: 1px solid var(--border-faint);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-2);
   color: var(--muted);
   font-size: var(--fs-xs);
@@ -872,12 +872,12 @@ tr:hover { background: var(--row-hover); }
   display: grid;
   grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: var(--space-8);
 }
 .organize-workflow-place {
   min-width: 0;
-  padding: 6px 8px;
-  border-radius: 8px;
+  padding: 6px var(--space-8);
+  border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--muted);
   font-size: var(--fs-xs);
@@ -890,7 +890,7 @@ tr:hover { background: var(--row-hover); }
 .organize-workflow-track {
   position: relative;
   height: 2px;
-  border-radius: 2px;
+  border-radius: var(--radius-hairline);
   background: var(--border);
 }
 .organize-workflow-dot {
@@ -926,8 +926,8 @@ tr:hover { background: var(--row-hover); }
 }
 .organize-workflow-result {
   display: grid;
-  gap: 4px;
-  padding: 10px 12px;
+  gap: var(--space-4);
+  padding: 10px var(--space-12);
   border: 1px solid var(--border-faint);
   border-radius: var(--radius-control);
   background: var(--surface);
@@ -1021,7 +1021,7 @@ tr:hover { background: var(--row-hover); }
   min-width: 260px;
   display: grid;
   gap: 6px;
-  padding: 8px;
+  padding: var(--space-8);
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--bg-secondary);

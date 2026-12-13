@@ -32,13 +32,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 0 20px 20px;
+  gap: var(--space-16);
+  padding: 0 var(--space-20) var(--space-20);
 }
 
 .result-page-actions {
   display: flex;
-  gap: 8px;
+  gap: var(--space-8);
   margin-left: auto;
 }
 
@@ -55,15 +55,15 @@
 }
 
 .tabs {
-  padding: 0 24px;
-  margin: 0 24px;
+  padding: 0 var(--space-24);
+  margin: 0 var(--space-24);
   border-bottom: 0;
   scrollbar-width: thin;
 }
 
 .tab {
-  border-radius: 999px;
-  padding-inline: 16px;
+  border-radius: var(--radius-pill);
+  padding-inline: var(--space-16);
 }
 
 .tab[aria-selected="true"] {
@@ -74,13 +74,13 @@
 
 .view > .empty,
 .inline-stack {
-  margin-inline: 20px;
+  margin-inline: var(--space-20);
 }
 
 @media (max-width: 1439px) and (min-width: 768px) {
   .page-header,
   .summary-grid-console {
-    padding-left: 36px;
+    padding-left: var(--space-36);
   }
 }
 
@@ -100,12 +100,12 @@
   .page-header {
     padding: 0;
     display: grid;
-    gap: 16px;
+    gap: var(--space-16);
   }
 
   .page-header h1,
   .page-header h2 {
-    font-size: clamp(2.375rem, 11vw, 2.625rem);
+    font-size: var(--fs-page-title-mobile);
   }
 
   .page-header-actions {
@@ -120,7 +120,7 @@
   .tabs {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    gap: var(--space-8);
     margin-inline: 0;
     padding-inline: 0;
     overflow: visible;
@@ -129,7 +129,7 @@
   .tab {
     width: 100%;
     min-width: 0;
-    padding-inline: 8px;
+    padding-inline: var(--space-8);
     text-align: center;
   }
 

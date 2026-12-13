@@ -50,25 +50,25 @@
   block-size: 6px;
   overflow: hidden;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-3);
   color: var(--accent);
   appearance: none;
 }
 
 .job-status-bar-progress::-webkit-progress-bar {
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-3);
 }
 
 .job-status-bar-progress::-webkit-progress-value {
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
   transition: inline-size var(--motion-base) var(--ease-standard);
 }
 
 .job-status-bar-progress::-moz-progress-bar {
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
   transition: inline-size var(--motion-base) var(--ease-standard);
 }

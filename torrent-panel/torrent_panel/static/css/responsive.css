@@ -7,11 +7,11 @@
   }
 
   .overview-view {
-    padding: 40px 0 0 clamp(28px, 3vw, 40px);
+    padding: var(--space-40) 0 0 clamp(28px, 3vw, 40px);
   }
 
   .overview-title {
-    font-size: clamp(3rem, 4.8vw, 3.7rem);
+    font-size: var(--fs-overview-title-lg);
   }
 
   .metric-card {
@@ -71,16 +71,16 @@
   }
 
   .overview-view {
-    padding: 32px 0 0 clamp(20px, 3vw, 28px);
+    padding: var(--space-32) 0 0 clamp(20px, 3vw, 28px);
   }
 
   .overview-header {
     display: grid;
-    gap: 16px;
+    gap: var(--space-16);
   }
 
   .overview-title {
-    font-size: clamp(2.5rem, 6.4vw, 3.3rem);
+    font-size: var(--fs-overview-title-md);
   }
 
   .overview-actions {
@@ -115,20 +115,20 @@
 
 @media (max-width: 767px) {
   .nav-count { right: 4px; top: 4px; }
-  .summary-grid, .toolbar, .content-panel { margin-top: 16px; }
-  .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
-  .stat { min-height: 96px; padding: 16px; }
+  .summary-grid, .toolbar, .content-panel { margin-top: var(--space-16); }
+  .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--space-8); }
+  .stat { min-height: 96px; padding: var(--space-16); }
   .stat strong { font-size: var(--fs-2xl); }
   .overview-view { padding: 0; }
   .overview-header { display: grid; }
   .overview-actions { justify-content: flex-start; }
   .icon-button { width: 52px; height: 52px; }
-  .overview-title { font-size: clamp(2.05rem, 9.5vw, 2.35rem); }
+  .overview-title { font-size: var(--fs-overview-title-sm); }
   .overview-badge { width: fit-content; max-width: 100%; }
   .overview-grid, .metrics-grid, .overview-lower-grid { grid-template-columns: 1fr; }
-  .metric-card, .services-card, .activity-card, .panel-head, .home-grid, .home-card { padding: 16px; }
+  .metric-card, .services-card, .activity-card, .panel-head, .home-grid, .home-card { padding: var(--space-16); }
   .metric-card { min-height: 128px; grid-column: 1; }
-  .service-card { margin: 0 20px 16px; padding: 20px; }
+  .service-card { margin: 0 var(--space-20) var(--space-16); padding: var(--space-20); }
   .quick-actions, .services-grid { grid-template-columns: 1fr; }
   .service-row { align-items: flex-start; }
   .service-row-status { white-space: normal; }
@@ -136,11 +136,11 @@
   .page-header-panel {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-    padding: 22px 18px 8px;
+    gap: var(--space-16);
+    padding: 22px 18px var(--space-8);
   }
   .page-header-copy { width: 100%; }
-  .page-header-panel h2 { font-size: clamp(2rem, 10vw, 2.5rem); }
+  .page-header-panel h2 { font-size: var(--fs-fluid-mobile); }
   .page-header-actions { width: 100%; flex-wrap: wrap; }
   .page-header-actions .button { flex: 1 1 180px; }
   .toolbar summary { align-items: center; }
@@ -172,11 +172,11 @@
 
 @media (max-width: 430px) {
   .overview-title {
-    font-size: clamp(2.15rem, 11vw, 2.5rem);
+    font-size: var(--fs-overview-title-xs);
   }
 
   .metric-value {
-    font-size: clamp(2rem, 10vw, 2.5rem);
+    font-size: var(--fs-fluid-mobile);
   }
 
   .metric-card,
@@ -238,13 +238,13 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: stretch;
-    gap: 8px;
+    gap: var(--space-8);
   }
 
   .torrent-table .action-row .button {
     min-width: 0;
     min-height: 44px;
-    padding: 8px 10px;
+    padding: var(--space-8) 10px;
     white-space: normal;
   }
 }
@@ -271,15 +271,15 @@
 
   .torrent-table tbody {
     display: grid;
-    gap: 16px;
-    padding: 0 20px 24px;
+    gap: var(--space-16);
+    padding: 0 var(--space-20) var(--space-24);
   }
 
   .torrent-table tr {
     position: relative;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 18px 24px;
+    gap: 18px var(--space-24);
     margin: 0;
     padding: 22px;
     border: 1px solid var(--border);
@@ -326,7 +326,7 @@
   }
 
   .torrent-table td:nth-child(2) {
-    padding-right: 56px;
+    padding-right: var(--space-48);
   }
 
   .torrent-table .name-button {
@@ -353,7 +353,7 @@
   .torrent-table .action-row {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
+    gap: var(--space-8);
   }
 
   .torrent-table .action-row .button {
@@ -375,7 +375,7 @@
   .selection-toolbar {
     align-items: stretch;
     flex-wrap: wrap;
-    margin-inline: 12px;
+    margin-inline: var(--space-12);
   }
 
   .select-visible-control {
@@ -390,13 +390,13 @@
   }
 
   .torrent-table tbody {
-    gap: 12px;
-    padding: 0 12px 16px;
+    gap: var(--space-12);
+    padding: 0 var(--space-12) var(--space-16);
   }
 
   .torrent-table tr {
     grid-template-columns: 1fr;
-    gap: 16px;
+    gap: var(--space-16);
     padding: 18px;
   }
 
@@ -409,24 +409,24 @@
   }
 
   .torrent-table td:nth-child(2) {
-    padding-right: 48px;
+    padding-right: var(--space-48);
   }
 }
 
 /* Compact torrent cards for medium-width and zoomed desktop layouts. */
 @media (min-width: 1101px) and (max-width: 1560px) {
   .torrent-table tbody {
-    gap: 8px;
-    padding: 0 20px 20px;
+    gap: var(--space-8);
+    padding: 0 var(--space-20) var(--space-20);
   }
 
   .torrent-table tr {
     grid-template-columns: 44px repeat(12, minmax(0, 1fr));
-    gap: 8px 14px;
+    gap: var(--space-8) 14px;
     min-height: 112px;
-    padding: 12px 16px;
+    padding: var(--space-12) var(--space-16);
     align-items: center;
-    border-radius: 14px;
+    border-radius: var(--radius-lg);
   }
 
   .torrent-table td::before {
@@ -481,7 +481,7 @@
   }
 
   .torrent-table .progress-text {
-    margin-top: 4px;
+    margin-top: var(--space-4);
   }
 
   .torrent-table .action-row .button {
@@ -497,17 +497,17 @@
 
 @media (min-width: 768px) and (max-width: 1100px) {
   .torrent-table tbody {
-    gap: 8px;
-    padding: 0 12px 16px;
+    gap: var(--space-8);
+    padding: 0 var(--space-12) var(--space-16);
   }
 
   .torrent-table tr {
     grid-template-columns: 44px repeat(12, minmax(0, 1fr));
-    gap: 8px 12px;
+    gap: var(--space-8) var(--space-12);
     min-height: 164px;
-    padding: 12px 14px;
+    padding: var(--space-12) 14px;
     align-items: center;
-    border-radius: 14px;
+    border-radius: var(--radius-lg);
   }
 
   .torrent-table td::before {
@@ -572,7 +572,7 @@
 
   .torrent-table .action-row .button {
     min-height: 44px;
-    padding: 6px 8px;
+    padding: 6px var(--space-8);
     font-size: var(--fs-sm);
   }
 
@@ -583,22 +583,22 @@
 
 @media (max-width: 375px) {
   .summary-grid { grid-template-columns: 1fr 1fr; gap: 6px; }
-  .stat { min-height: 80px; padding: 12px; }
+  .stat { min-height: 80px; padding: var(--space-12); }
   .stat strong { font-size: var(--fs-xl); }
-  .panel-head { padding: 16px; flex-direction: column; align-items: stretch; }
-  .home-grid, .home-card { padding: 12px; }
+  .panel-head { padding: var(--space-16); flex-direction: column; align-items: stretch; }
+  .home-grid, .home-card { padding: var(--space-12); }
   .quick-actions { grid-template-columns: 1fr; }
-  .torrent-table tbody { padding: 0 8px 12px; gap: 8px; }
-  .torrent-table tr { padding: 12px; }
+  .torrent-table tbody { padding: 0 var(--space-8) var(--space-12); gap: var(--space-8); }
+  .torrent-table tr { padding: var(--space-12); }
   .torrent-table .name-button { font-size: var(--fs-lg); }
   .dialog, .detail-dialog { width: calc(100% - 16px); }
 }
 
 @media (min-width: 1440px) {
-  .overview-view { padding: 48px 0 0 clamp(48px, 3.75vw, 72px); }
-  .summary-grid { gap: 16px; }
-  .home-grid { gap: 24px; }
-  .stat { min-height: 128px; padding: 28px; }
+  .overview-view { padding: var(--space-48) 0 0 clamp(48px, 3.75vw, 72px); }
+  .summary-grid { gap: var(--space-16); }
+  .home-grid { gap: var(--space-24); }
+  .stat { min-height: 128px; padding: var(--space-28); }
   .stat strong { font-size: var(--fs-4xl); }
 }
 
@@ -606,17 +606,17 @@
 @media (max-width: 767px) {
   .torrent-search-bar,
   .torrents-panel .filters-panel {
-    margin-inline: 12px;
+    margin-inline: var(--space-12);
   }
 
   .torrents-panel .filters-panel .filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 12px;
+    padding: var(--space-12);
   }
 
   .torrent-table tbody {
     gap: 10px;
-    padding: 0 12px 16px;
+    padding: 0 var(--space-12) var(--space-16);
   }
 
   .torrents-panel .torrent-table tr {
@@ -627,7 +627,7 @@
       "select progress progress"
       "select down eta"
       "select actions actions";
-    gap: 8px 10px;
+    gap: var(--space-8) 10px;
     min-height: 0;
     padding: 14px;
     border-radius: var(--radius-panel);
@@ -698,7 +698,7 @@
 
   .torrents-panel .torrent-table .action-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
+    gap: var(--space-8);
   }
 
   .torrents-panel .torrent-table .action-row .button[data-advanced] {
@@ -707,7 +707,7 @@
 
   .torrents-panel .torrent-table .action-row .button {
     min-height: 44px;
-    padding: 8px 10px;
+    padding: var(--space-8) 10px;
     font-size: var(--fs-sm);
   }
 
@@ -727,7 +727,7 @@
   .torrents-panel .torrent-table td[data-cell="eta"]::before {
     display: inline;
     margin-bottom: 0;
-    margin-right: 4px;
+    margin-right: var(--space-4);
     font-size: var(--fs-2xs);
     color: var(--text-subtle);
   }

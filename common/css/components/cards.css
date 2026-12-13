@@ -18,14 +18,14 @@
   margin-top: 0;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 16px;
+  gap: var(--space-16);
 }
 
 .stat {
   min-height: 128px;
   gap: 10px;
   align-content: space-between;
-  padding: 24px;
+  padding: var(--space-24);
   border-radius: var(--radius-panel);
   background: var(--surface-2);
   display: grid;
@@ -38,12 +38,12 @@
 .stat span { color: var(--text-subtle); font-size: var(--fs-xs); letter-spacing: .04em; font-weight: 700; text-transform: uppercase; }
 
 .card, .list-item { padding: 14px; border-radius: var(--radius-card); }
-.card dl { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: 8px; margin: 10px 0 0; }
+.card dl { display: grid; grid-template-columns: 100px minmax(0, 1fr); gap: var(--space-8); margin: 10px 0 0; }
 .card dt { color: var(--muted); font-weight: 700; }
 .card dd { margin: 0; overflow-wrap: anywhere; }
-.card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 20px; }
+.card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-12); padding: var(--space-20); }
 .list { display: grid; gap: 10px; }
-.list-item { display: grid; gap: 4px; }
+.list-item { display: grid; gap: var(--space-4); }
 
 .panel,
 .table-wrap {
@@ -55,12 +55,12 @@
 }
 
 .panel-body {
-  padding: 20px 24px 24px;
+  padding: var(--space-20) var(--space-24) var(--space-24);
 }
 
 .card-hero {
   border-radius: var(--radius-hero);
-  padding: 32px;
+  padding: var(--space-32);
   border: 1px solid var(--border);
   background: var(--surface-2);
 }

@@ -5,15 +5,15 @@
   .status-pill { min-width: 0; text-align: left; }
   .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .picker-actions, .category-choices, .grab-actions { display: grid; grid-template-columns: 1fr; }
-  th, td { padding: 10px 8px; }
+  th, td { padding: 10px var(--space-8); }
 }
 @media (max-width: 375px) {
   .summary-grid { grid-template-columns: 1fr 1fr; gap: 6px; }
-  .stat { min-height: 80px; padding: 12px; }
+  .stat { min-height: 80px; padding: var(--space-12); }
   .stat strong { font-size: var(--fs-xl); }
 }
 @media (min-width: 1440px) {
-  .summary-grid { gap: 16px; }
-  .stat { min-height: 128px; padding: 28px; }
+  .summary-grid { gap: var(--space-16); }
+  .stat { min-height: 128px; padding: var(--space-28); }
   .stat strong { font-size: var(--fs-4xl); }
 }

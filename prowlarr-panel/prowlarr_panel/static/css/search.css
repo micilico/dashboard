@@ -1,16 +1,16 @@
 .category-picker, .indexer-picker, .advanced-inline {
-  margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-panel); min-width: 0;
+  margin: 0; padding: var(--space-12); border: 1px solid var(--border); border-radius: var(--radius-panel); min-width: 0;
 }
 .category-picker legend, .indexer-picker legend { padding: 0 6px; color: var(--muted); font-weight: 700; }
-.category-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.category-choices { display: flex; flex-wrap: wrap; gap: var(--space-8); }
 .choice-pill {
-  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px;
-  border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text);
+  display: inline-flex; align-items: center; gap: var(--space-8); min-height: 44px; padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--text);
 }
 .choice-pill input { width: 18px; min-height: 18px; margin: 0; }
-.advanced-inline { margin-top: 12px; }
+.advanced-inline { margin-top: var(--space-12); }
 .advanced-inline summary { cursor: pointer; font-weight: 700; color: var(--muted); }
-.picker-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.picker-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; margin: 10px 0; }
 .grab-notice {
   display: grid;
   gap: 10px;
@@ -48,8 +48,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
+  gap: var(--space-12);
+  padding: 10px var(--space-16);
   cursor: pointer;
   font-weight: 700;
   list-style: none;
@@ -74,11 +74,11 @@
 
 .search-options > .category-picker,
 .search-options > .indexer-picker {
-  margin: 0 12px 12px;
+  margin: 0 var(--space-12) var(--space-12);
 }
 
 .filters-panel {
-  margin: 0 20px 16px;
+  margin: 0 var(--space-20) var(--space-16);
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface-2);
@@ -99,7 +99,7 @@
   min-width: 22px;
   min-height: 22px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-strong);
   font-size: var(--fs-xs);
@@ -108,7 +108,7 @@
 .release-detail-dialog .props-list {
   display: grid;
   grid-template-columns: minmax(100px, .6fr) minmax(0, 1fr);
-  gap: 8px 16px;
+  gap: var(--space-8) var(--space-16);
   margin: 0;
 }
 
@@ -142,7 +142,7 @@
 
   .filters-panel .filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 12px;
+    padding: var(--space-12);
   }
 
   .result-table.data-table,
@@ -167,8 +167,8 @@
       "indexer size"
       "seeders seeders"
       "action action";
-    gap: 8px 12px;
-    margin: 0 12px 10px;
+    gap: var(--space-8) var(--space-12);
+    margin: 0 var(--space-12) 10px;
     padding: 14px;
     border: 1px solid var(--border);
     border-radius: var(--radius-panel);
@@ -220,7 +220,7 @@
     grid-area: action;
     display: grid;
     grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-    gap: 8px;
+    gap: var(--space-8);
   }
 
   .result-table.data-table td[data-field="action"] .button {

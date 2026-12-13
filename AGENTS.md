@@ -252,8 +252,8 @@ curl -I http://127.0.0.1:3130/healthz
   | `--fs-h1` / `--fs-h2` | clamps | h1 / h2 |
 
 - **Aucune valeur de `font-size` littérale en dehors de `tokens.css` — toujours `var(--fs-*)`.** Si une nouvelle taille est nécessaire : convertir en px (`rem × 16`), puis prendre le token le plus proche ; en cas d'égalité → token inférieur.
-- Espacement : `padding`/`margin`/`gap` utilisent `var(--space-4|8|12|16|24|32|48|64|96)` (échelle 4/8/12/16/24/32/48/64/96 px) ; valeurs px littérales interdites dans les CSS de composants.
-- Rayons : `border-radius` utilise `var(--radius-control|panel|card|hero)` (12 px contrôles, 18 px panneaux, 24 px cartes, 32 px cartes héro) ; valeurs px littérales interdites dans les CSS de composants.
+- Espacement : `padding`/`margin`/`gap` utilisent `var(--space-N)` — grille complète des multiples de 4 de 4 à 96 px (4/8/12/16/**20**/24/**28**/32/**36**/**40**/48/64/96 ; token `--space-N` créé dès qu'une valeur sert ≥ 3 fois, sinon valeur mappée au token le plus proche ; exception `--space-2: 2px`) ; valeurs px littérales interdites dans les CSS de composants.
+- Rayons : `border-radius` utilise `var(--radius-hairline|micro|xs|sm|md|control|lg|xl|panel|2xl|card|hero|pill)` (2/3/6/8/10/12/14/16/18/20/24/32/999 px) ; valeurs px littérales interdites dans les CSS de composants.
 - Breakpoints : 375, 768, 1024, 1440, 1600 px.
 - Style : minimalisme sombre premium, pas de néon, pas de glassmorphism, pas d'emojis comme icônes.
 - **Composant skeleton** (`common/css/components/skeleton.css`, en cours d'ajout) : classe `.skeleton` et variantes `.skeleton-text` / `.skeleton-card`, shimmer discret, `prefers-reduced-motion` respecté ; à utiliser au premier rendu des listes/grilles, avant l'arrivée des données.
