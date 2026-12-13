@@ -3,7 +3,7 @@ VENV ?= .venv
 VENV_PYTHON := $(VENV)/bin/python
 READY := $(VENV)/.dashboard-ready
 
-.PHONY: setup build compile test test-backend test-frontend audit verify-bundles check clean
+.PHONY: setup build compile test test-backend test-frontend audit verify-bundles check design-check clean
 
 setup: $(READY)
 
@@ -44,7 +44,13 @@ verify-bundles:
 		prowlarr-panel/prowlarr_panel/static/dist \
 		cloud-panel/cloud_panel/static/dist
 
+design-check:
+	$(VENV_PYTHON) scripts/design_check.py
+
 check: build compile test verify-bundles
+# Activé après finalisation des chantiers design (tokens) : ajouter
+# `design-check` en fin de dépendances, soit :
+# check: build compile test verify-bundles design-check
 
 clean:
 	@echo "L'environnement $(VENV) est conservé. Supprimez-le explicitement si nécessaire."
