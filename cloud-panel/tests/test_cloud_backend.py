@@ -3555,3 +3555,18 @@ class TestGofileImport:
             cancelled = client.post(f"/cloud-panel/api/jobs/{job_id}/cancel", headers=headers)
             assert cancelled.status_code == 200
             assert cancelled.json()["job"]["id"] == job_id
+
+    def test_run_import_logs_download_speed(self, tmp_path, monkeypatch, caplog):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_LOG_INTERVAL_SECONDS", 0.0)
+        (tmp_path / "qbittorrent").mkdir()
+        client = self._FakeClient([self._file("random.bin", size=4)])
+        with caplog.at_level("INFO", logger="cloud_panel.services.gofile"):
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(message.startswith("gofile_import_start") for message in messages)
+        speed = [message for message in messages if message.startswith("gofile_speed")]
+        assert speed, messages
+        assert "file='random.bin'" in speed[0]
+        assert "speed=" in speed[0] and "/s" in speed[0]
+        assert any(message.startswith("gofile_import_done") for message in messages)

@@ -648,6 +648,19 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
+def _format_bytes(value: float) -> str:
+    size = max(0.0, float(value))
+    for unit in ("o", "Ko", "Mo", "Go", "To"):
+        if size < 1024 or unit == "To":
+            return f"{size:.0f} {unit}" if unit == "o" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} To"
+
+
+def _format_rate(bytes_per_second: float) -> str:
+    return f"{_format_bytes(bytes_per_second)}/s"
+
+
 def _reserve_job_dir(staging_root_rel: str, content_id: str) -> tuple[str, str]:
     """Create ``<staging>/<content_id>[-n]`` and return (relative, absolute)."""
     mount_root = config.MOUNT_PATH
@@ -721,14 +734,41 @@ def run_gofile_import(
             )
         total_bytes = sum(item.size for item in files)
         file_count = len(files)
+        logger.info(
+            "gofile_import_start content=%s files=%d total=%s",
+            content_id,
+            file_count,
+            _format_bytes(total_bytes),
+        )
         job_dir_rel, job_dir_abs = _reserve_job_dir(staging_root_rel, content_id)
         stage = "downloading"
         done_bytes = 0
-        last_report = time.monotonic()
+        started_at = time.monotonic()
+        last_report = started_at
+        last_log = started_at
+        last_log_bytes = 0
 
         def emit_download(force: bool, *, index: int, name: str, file_bytes: int) -> None:
-            nonlocal last_report
+            nonlocal last_report, last_log, last_log_bytes
             now = time.monotonic()
+            log_elapsed = now - last_log
+            if log_elapsed >= config.GOFILE_LOG_INTERVAL_SECONDS:
+                instant = (done_bytes - last_log_bytes) / log_elapsed
+                average = done_bytes / max(now - started_at, 0.001)
+                percent = (done_bytes / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                logger.info(
+                    "gofile_speed file=%r index=%d/%d done=%s/%s (%.1f%%) speed=%s average=%s",
+                    name,
+                    index,
+                    file_count,
+                    _format_bytes(done_bytes),
+                    _format_bytes(total_bytes),
+                    percent,
+                    _format_rate(instant),
+                    _format_rate(average),
+                )
+                last_log = now
+                last_log_bytes = done_bytes
             if not force and now - last_report < 0.25:
                 return
             last_report = now
@@ -869,6 +909,13 @@ def run_gofile_import(
             "organized": _organize_summary(organize_result) if organize_result else None,
             "message": message,
         }
+        logger.info(
+            "gofile_import_done content=%s outcome=%s files=%d bytes=%d",
+            content_id,
+            outcome,
+            downloaded,
+            total_bytes,
+        )
         report(message=message)
         return result
     except GofileError:

@@ -505,6 +505,7 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_GOFILE_WT_SECRET` | Secret du jeton de site Gofile (`wt.obf.js`), à surcharger si Gofile le fait tourner |
 | `CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS` | Timeout des appels API/téléchargements Gofile (défaut 30 s) |
 | `CLOUD_PANEL_GOFILE_CHUNK_SIZE` | Taille des blocs de téléchargement Gofile (défaut 1 Mio) |
+| `CLOUD_PANEL_GOFILE_LOG_INTERVAL_SECONDS` | Intervalle des lignes de log `gofile_speed` (défaut 5 s, minimum 1 s) |
 
 ### Prowlarr Panel (`prowlarr-panel/.env`)
 

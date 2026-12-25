@@ -103,3 +103,7 @@ GOFILE_WT_SECRET = os.getenv("CLOUD_PANEL_GOFILE_WT_SECRET", "12af056dacea0b").s
 GOFILE_API_BASE = os.getenv("CLOUD_PANEL_GOFILE_API_BASE", "https://api.gofile.io").rstrip("/")
 GOFILE_TIMEOUT_SECONDS = float(os.getenv("CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS", "30"))
 GOFILE_CHUNK_SIZE = int(os.getenv("CLOUD_PANEL_GOFILE_CHUNK_SIZE", str(1024 * 1024)))
+# Interval between "gofile_speed" log lines (instant and average throughput).
+GOFILE_LOG_INTERVAL_SECONDS = max(
+    1.0, float(os.getenv("CLOUD_PANEL_GOFILE_LOG_INTERVAL_SECONDS", "5"))
+)
