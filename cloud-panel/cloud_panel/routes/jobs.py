@@ -13,6 +13,7 @@ from common.performance import JobContext, JobManager, JobNotFound, JobQueueFull
 
 from ..config import SEARCH_MAX_RESULTS, SEARCH_MIN_LENGTH
 from ..security import validate_public_id
+from ..services.gofile import GofileError, parse_gofile_url, run_gofile_import
 from ..services.media import apply_organization_plan, build_organization_plan, is_qbittorrent_tree
 from ..storage import copy_item, get_folder_sizes, search_files
 from .csrf_guard import require_action_guard
@@ -186,6 +187,31 @@ def _build_factory(kind: str, params: Mapping) -> Callable[[JobContext], object]
 
         return factory
 
+    if kind == "gofile_import":
+        raw_url = params.get("url")
+        raw_password = params.get("password", "")
+        if not isinstance(raw_url, str) or len(raw_url) > 512:
+            raise HTTPException(
+                status_code=422,
+                detail=error_detail("gofile_invalid_url", "Lien Gofile invalide.", "Coller un lien https://gofile.io/d/…"),
+            )
+        if not isinstance(raw_password, str) or len(raw_password) > 512:
+            raise HTTPException(
+                status_code=422,
+                detail=error_detail("gofile_invalid_url", "Mot de passe Gofile invalide.", "Vérifier le mot de passe du lien"),
+            )
+        try:
+            parse_gofile_url(raw_url)
+        except GofileError as exc:
+            raise HTTPException(status_code=422, detail=error_detail(exc.code, exc.message, exc.recovery)) from None
+        url = raw_url.strip()
+        password = raw_password
+
+        def factory(context: JobContext) -> dict:
+            return run_gofile_import(context, url=url, password=password)
+
+        return factory
+
     raise HTTPException(
         status_code=422,
         detail=error_detail("unknown_job_type", "Type de tâche inconnu.", "Choisir une action proposée"),
@@ -244,6 +270,24 @@ async def get_job(request: Request, job_id: str):
         )
     try:
         return await _manager(request).get(job_id)
+    except JobNotFound:
+        raise HTTPException(
+            status_code=404,
+            detail=error_detail("job_not_found", "Tâche introuvable.", "Relancer l’action si nécessaire"),
+        )
+
+
+@router.post("/jobs/{job_id}/cancel", dependencies=[Depends(require_action_guard)])
+async def cancel_job(request: Request, job_id: str):
+    try:
+        valid = validate_public_id(job_id, "identifiant de tâche")
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=error_detail("invalid_job_id", "Identifiant de tâche invalide.", "Recharger la page"),
+        )
+    try:
+        return {"job": await _manager(request).cancel(valid)}
     except JobNotFound:
         raise HTTPException(
             status_code=404,

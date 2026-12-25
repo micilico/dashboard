@@ -973,4 +973,53 @@ suite('Navigation mobile Cloud', () => {
   });
 });
 
+suite('Import Gofile', () => {
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "index.html"),
+    "utf8",
+  );
+  const appSource = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "app.js"),
+    "utf8",
+  );
+
+  test('la barre d’outils expose le bouton Lien Gofile', () => {
+    assert.ok(html.includes('id="btnGofile"'));
+    assert.ok(html.includes("Lien Gofile"));
+    assert.ok(appSource.includes("CFG.gofileEnabled === false"));
+  });
+
+  test('le dialogue Gofile contient lien, mot de passe, progression et actions', () => {
+    assert.ok(html.includes('id="gofileDialog"'));
+    assert.ok(html.includes('id="gofileUrl"'));
+    assert.ok(html.includes('id="gofilePassword"'));
+    assert.ok(html.includes('id="gofileProgress"'));
+    assert.ok(html.includes('id="gofileProgressBar"'));
+    assert.ok(html.includes('id="gofileOpenBtn"'));
+    assert.ok(html.includes('id="gofileAbortBtn"'));
+    assert.ok(html.includes('id="cancelGofileBtn"'));
+    assert.ok(html.includes('id="confirmGofileBtn"'));
+  });
+
+  test('le front valide le lien, lance la tâche et permet l’annulation', () => {
+    assert.ok(appSource.includes("function parseGofileLink"));
+    assert.ok(appSource.includes('type: "gofile_import"'));
+    assert.ok(appSource.includes("/cancel"));
+    assert.ok(appSource.includes("function renderGofileProgress"));
+    assert.ok(appSource.includes("function renderGofileResult"));
+  });
+
+  test('parseGofileLink accepte les liens gofile.io et refuse le reste', () => {
+    const fn = new Function(`${appSource.match(/function parseGofileLink\(value\) \{[\s\S]*?\n\}/)[0]}; return parseGofileLink;`)();
+    assert.strictEqual(fn("https://gofile.io/d/HqBuyo7R"), "HqBuyo7R");
+    assert.strictEqual(fn("gofile.io/d/abc-123_X"), "abc-123_X");
+    assert.strictEqual(fn("https://www.gofile.io/download/abcd"), "abcd");
+    assert.strictEqual(fn("http://gofile.io/d/HqBuyo7R"), null);
+    assert.strictEqual(fn("https://example.com/d/HqBuyo7R"), null);
+    assert.strictEqual(fn("https://gofile.io/d/"), null);
+    assert.strictEqual(fn("https://gofile.io/d/HqBuyo7R/extra"), null);
+    assert.strictEqual(fn(""), null);
+  });
+});
+
 console.log('\nTous les tests passes.');

@@ -1,0 +1,895 @@
+"""Gofile link import.
+
+A gofile.io share link is resolved through the public Gofile API, downloaded
+into a staging folder of the rclone mount, then handed to the media organizer.
+The organizer targets the same library folders as Torrent Panel, so imported
+content is sorted exactly like the rest of the library. Anything the organizer
+cannot classify safely (conflict, unknown media) stays in staging for review.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import posixpath
+import re
+import shutil
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from .. import config
+from ..security import resolve_path_within
+from ..storage import invalidate_after_mutation
+from . import media
+
+logger = logging.getLogger("cloud_panel.services.gofile")
+
+# Sent as both User-Agent and as the language/platform pair baked into the
+# website token: Gofile recomputes the hash server-side from these headers.
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_LANGUAGE = "en-US"
+_WEB_ORIGIN = "https://gofile.io"
+_CONTENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_UNSAFE_NAME_RE = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_MAX_NAME_LENGTH = 180
+_MAX_DEPTH = 20
+_ORGANIZE_EXPORT_KEYS = (
+    "success",
+    "series_count",
+    "series_moved",
+    "movies_moved",
+    "games_moved",
+    "books_moved",
+    "duplicates_skipped",
+    "duplicates_signaled",
+    "requested_items",
+    "completed_items",
+    "failed_items",
+)
+
+
+# Guest accounts are rate-limited, so reuse one across imports instead of
+# creating a throwaway account for every pasted link.
+_guest_token_lock = threading.Lock()
+_guest_token_cache = {"token": ""}
+
+
+def _invalidate_guest_token() -> None:
+    with _guest_token_lock:
+        _guest_token_cache["token"] = ""
+
+
+class GofileError(Exception):
+    """User-facing import failure with a stable public error envelope."""
+
+    def __init__(self, code: str, message: str, recovery: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.recovery = recovery
+
+    @property
+    def public_error(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message, "recovery": self.recovery}
+
+
+@dataclass(slots=True)
+class GofileFile:
+    parts: tuple[str, ...]
+    name: str
+    size: int
+    link: str
+    file_id: str
+
+    @property
+    def relative_path(self) -> str:
+        return "/".join((*self.parts, self.name))
+
+
+def parse_gofile_url(value: str) -> str:
+    """Return the Gofile content id (share code or UUID) of a gofile.io link."""
+    raw = (value or "").strip()
+    if not raw or len(raw) > 512:
+        raise GofileError(
+            "gofile_invalid_url",
+            "Lien Gofile invalide.",
+            "Coller un lien https://gofile.io/d/…",
+        )
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        raise GofileError(
+            "gofile_invalid_url",
+            "Lien Gofile invalide.",
+            "Coller un lien https://gofile.io/d/…",
+        ) from None
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    if (
+        parsed.scheme != "https"
+        or host not in {"gofile.io", "www.gofile.io"}
+        or len(parts) != 2
+        or parts[0] not in {"d", "download"}
+        or not _CONTENT_ID_RE.fullmatch(parts[1])
+    ):
+        raise GofileError(
+            "gofile_invalid_url",
+            "Lien Gofile invalide.",
+            "Coller un lien https://gofile.io/d/…",
+        )
+    return parts[1]
+
+
+def website_token(
+    account_token: str,
+    user_agent: str,
+    *,
+    language: str = _LANGUAGE,
+    secret: str | None = None,
+    now: float | None = None,
+) -> str:
+    """Reproduce gofile.io/js/wt.obf.js (globalThis.generateWT)."""
+    active_secret = config.GOFILE_WT_SECRET if secret is None else secret
+    slot = int((time.time() if now is None else now) // 14400)
+    payload = f"{user_agent}::{language}::{account_token}::{slot}::{active_secret}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def sanitize_entry_name(value: str, fallback: str = "fichier") -> str:
+    name = _UNSAFE_NAME_RE.sub("_", str(value or "")).strip().rstrip(". ")
+    if name in {"", ".", ".."}:
+        name = fallback
+    if len(name) > _MAX_NAME_LENGTH:
+        stem, ext = os.path.splitext(name)
+        ext = ext[:20]
+        name = stem[: _MAX_NAME_LENGTH - len(ext)] + ext
+    return name
+
+
+def _unique_name(used: set[str], name: str) -> str:
+    candidate = name
+    stem, ext = os.path.splitext(name)
+    suffix = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem} ({suffix}){ext}"
+        suffix += 1
+    used.add(candidate.casefold())
+    return candidate
+
+
+def _safe_relative(value: str, *, fallback: str) -> str:
+    raw = (value or "").strip().strip("/")
+    if not raw:
+        return fallback
+    normalized = posixpath.normpath(raw)
+    parts = normalized.split("/")
+    if (
+        normalized in {".", ".."}
+        or normalized.startswith("/")
+        or "\\" in normalized
+        or any(part in {"", ".", ".."} for part in parts)
+    ):
+        return fallback
+    return normalized
+
+
+def _ensure_download_url(link: str) -> None:
+    try:
+        parsed = urlsplit(link)
+    except ValueError:
+        parsed = None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    if parsed is None or parsed.scheme != "https" or not (host == "gofile.io" or host.endswith(".gofile.io")):
+        raise GofileError(
+            "gofile_bad_link",
+            "Lien de téléchargement Gofile inattendu.",
+            "Réessayer ; si cela persiste, vérifier le lien",
+        )
+
+
+def _as_size(value: object) -> int:
+    try:
+        return max(0, int(value))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+class GofileClient:
+    """Minimal Gofile API client (guest or configured account)."""
+
+    def __init__(
+        self,
+        *,
+        token: str = "",
+        user_agent: str = USER_AGENT,
+        timeout: float | None = None,
+        transport: httpx.BaseTransport | None = None,
+        api_base: str | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._token = token or ""
+        self._cached_token = ""
+        self._user_agent = user_agent
+        self._sleep = sleep
+        self._api_base = (api_base or config.GOFILE_API_BASE).rstrip("/")
+        effective_timeout = config.GOFILE_TIMEOUT_SECONDS if timeout is None else timeout
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(effective_timeout, connect=min(10.0, effective_timeout)),
+            follow_redirects=False,
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> "GofileClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _base_headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": self._user_agent,
+            "Origin": _WEB_ORIGIN,
+            "Referer": _WEB_ORIGIN + "/",
+            "Accept": "*/*",
+        }
+
+    def _signed_headers(self, token: str) -> dict[str, str]:
+        headers = {
+            "X-Website-Token": website_token(token, self._user_agent),
+            "X-BL": _LANGUAGE,
+            "Accept": "application/json",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    @staticmethod
+    def _raise_for_status(payload: dict[str, Any]) -> None:
+        status = payload.get("status")
+        if status == "ok":
+            return
+        if status in {"error-notFound", "error-contentNotFound", "error-noSuchContent"}:
+            raise GofileError(
+                "gofile_not_found",
+                "Lien Gofile introuvable ou supprimé.",
+                "Vérifier le lien",
+            )
+        if status in {"error-rateLimit", "error-tooManyRequests"}:
+            raise GofileError(
+                "gofile_rate_limited",
+                "Gofile limite les requêtes pour le moment.",
+                "Réessayer dans quelques minutes",
+            )
+        if status in {"error-password", "error-wrongPassword", "error-passwordRequired"}:
+            raise GofileError(
+                "gofile_wrong_password",
+                "Mot de passe Gofile incorrect.",
+                "Vérifier le mot de passe du lien",
+            )
+        if status == "error-notPremium":
+            raise GofileError(
+                "gofile_rejected",
+                "Gofile a refusé la requête (jeton du site expiré ou compte insuffisant).",
+                "Réessayer plus tard ; si cela persiste, renseigner CLOUD_PANEL_GOFILE_TOKEN ou CLOUD_PANEL_GOFILE_WT_SECRET",
+            )
+        if status in {"error-token", "error-wrongToken", "error-accountId"}:
+            raise GofileError(
+                "gofile_token_invalid",
+                "Session Gofile invalide.",
+                "Réessayer",
+            )
+        raise GofileError(
+            "gofile_api_error",
+            "Gofile a renvoyé une erreur.",
+            "Réessayer plus tard",
+        )
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str = "",
+        params: dict[str, str] | None = None,
+        retries: int = 2,
+    ) -> dict[str, Any]:
+        url = f"{self._api_base}{path}"
+        headers = {**self._base_headers(), **self._signed_headers(token)}
+        last_error: GofileError | None = None
+        for attempt in range(retries + 1):
+            if attempt:
+                self._sleep(0.5 * (2 ** (attempt - 1)))
+            try:
+                response = self._client.request(method, url, headers=headers, params=params)
+            except httpx.HTTPError:
+                last_error = GofileError(
+                    "gofile_unreachable",
+                    "Gofile est injoignable.",
+                    "Réessayer dans quelques minutes",
+                )
+                continue
+            if response.status_code == 429:
+                last_error = GofileError(
+                    "gofile_rate_limited",
+                    "Gofile limite les requêtes pour le moment.",
+                    "Réessayer dans quelques minutes",
+                )
+                continue
+            if response.status_code >= 500:
+                last_error = GofileError(
+                    "gofile_unavailable",
+                    "Gofile est temporairement indisponible.",
+                    "Réessayer dans quelques minutes",
+                )
+                continue
+            try:
+                payload = response.json()
+            except ValueError:
+                raise GofileError(
+                    "gofile_bad_response",
+                    "Réponse inattendue de Gofile.",
+                    "Réessayer plus tard",
+                ) from None
+            if not isinstance(payload, dict):
+                raise GofileError(
+                    "gofile_bad_response",
+                    "Réponse inattendue de Gofile.",
+                    "Réessayer plus tard",
+                )
+            return payload
+        raise last_error or GofileError(
+            "gofile_unreachable",
+            "Gofile est injoignable.",
+            "Réessayer dans quelques minutes",
+        )
+
+    def account_token(self) -> str:
+        if self._token:
+            return self._token
+        if self._cached_token:
+            return self._cached_token
+        with _guest_token_lock:
+            if _guest_token_cache["token"]:
+                self._cached_token = _guest_token_cache["token"]
+                return self._cached_token
+            payload = self._request_json("POST", "/accounts")
+            self._raise_for_status(payload)
+            data = payload.get("data")
+            token = data.get("token") if isinstance(data, dict) else None
+            if not isinstance(token, str) or not token:
+                raise GofileError(
+                    "gofile_bad_response",
+                    "Réponse inattendue de Gofile.",
+                    "Réessayer plus tard",
+                )
+            _guest_token_cache["token"] = token
+            self._cached_token = token
+            return token
+
+    @staticmethod
+    def _checked_data(payload: dict[str, Any], password_given: bool) -> dict[str, Any]:
+        GofileClient._raise_for_status(payload)
+        data = payload.get("data")
+        if not isinstance(data, dict) or not data:
+            raise GofileError(
+                "gofile_not_found",
+                "Lien Gofile introuvable ou supprimé.",
+                "Vérifier le lien",
+            )
+        protected = data.get("canAccess") is False or bool(
+            data.get("passwordStatus") and data.get("passwordStatus") != "passwordOk"
+        )
+        if protected:
+            if password_given:
+                raise GofileError(
+                    "gofile_wrong_password",
+                    "Mot de passe Gofile incorrect.",
+                    "Vérifier le mot de passe du lien",
+                )
+            raise GofileError(
+                "gofile_password_required",
+                "Ce lien Gofile est protégé par un mot de passe.",
+                "Renseigner le mot de passe du lien",
+            )
+        return data
+
+    def _get_contents(
+        self,
+        content_id: str,
+        *,
+        token: str,
+        password_hash: str | None,
+    ) -> dict[str, Any]:
+        def fetch(page: int) -> dict[str, Any]:
+            params = {
+                "cache": "true",
+                "sortField": "createTime",
+                "sortDirection": "1",
+                "page": str(page),
+                "pageSize": "1000",
+            }
+            if password_hash:
+                params["password"] = password_hash
+            payload = self._request_json(
+                "GET",
+                f"/contents/{quote(content_id, safe='')}",
+                token=token,
+                params=params,
+            )
+            GofileClient._raise_for_status(payload)
+            data = payload.get("data")
+            if not isinstance(data, dict) or not data:
+                raise GofileError(
+                    "gofile_not_found",
+                    "Lien Gofile introuvable ou supprimé.",
+                    "Vérifier le lien",
+                )
+            return payload
+
+        first = fetch(1)
+        data = first["data"]
+        metadata = first.get("metadata") if isinstance(first.get("metadata"), dict) else {}
+        try:
+            total_pages = int(metadata.get("totalPages") or 1)
+        except (TypeError, ValueError):
+            total_pages = 1
+        total_pages = max(1, min(total_pages, 1000))
+        if total_pages > 1 and isinstance(data.get("children"), dict):
+            children = dict(data["children"])
+            for page in range(2, total_pages + 1):
+                try:
+                    extra = fetch(page)["data"]
+                except GofileError:
+                    break
+                extra_children = extra.get("children")
+                if not isinstance(extra_children, dict):
+                    break
+                children.update(extra_children)
+            data["children"] = children
+        return data
+
+    def resolve(self, content_id: str, password: str | None = None) -> list[GofileFile]:
+        password_hash = (
+            hashlib.sha256(password.encode("utf-8")).hexdigest() if password else None
+        )
+        token = self.account_token()
+        try:
+            contents = self._get_contents(content_id, token=token, password_hash=password_hash)
+        except GofileError as exc:
+            if exc.code != "gofile_token_invalid" or self._token:
+                raise
+            # A cached guest account can be rotated server-side: retry once
+            # with a fresh one.
+            _invalidate_guest_token()
+            self._cached_token = ""
+            token = self.account_token()
+            contents = self._get_contents(content_id, token=token, password_hash=password_hash)
+        data = self._checked_data({"status": "ok", "data": contents}, bool(password))
+        files: list[GofileFile] = []
+        if data.get("type") == "file":
+            self._append_file(files, (), data, set())
+            return files
+        self._walk(
+            data,
+            (),
+            files,
+            token=token,
+            password_hash=password_hash,
+            password_given=bool(password),
+            depth=0,
+        )
+        return files
+
+    @staticmethod
+    def _append_file(
+        files: list[GofileFile],
+        parts: tuple[str, ...],
+        raw: dict[str, Any],
+        used_names: set[str],
+    ) -> None:
+        name = _unique_name(used_names, sanitize_entry_name(str(raw.get("name") or ""), "fichier"))
+        link = raw.get("link")
+        if not isinstance(link, str) or not link:
+            raise GofileError(
+                "gofile_file_unavailable",
+                f"Le fichier « {name} » n'est pas téléchargeable pour le moment.",
+                "Réessayer plus tard",
+            )
+        files.append(
+            GofileFile(
+                parts=parts,
+                name=name,
+                size=_as_size(raw.get("size")),
+                link=link,
+                file_id=str(raw.get("id") or ""),
+            )
+        )
+
+    def _walk(
+        self,
+        data: dict[str, Any],
+        parts: tuple[str, ...],
+        files: list[GofileFile],
+        *,
+        token: str,
+        password_hash: str | None,
+        password_given: bool,
+        depth: int,
+    ) -> None:
+        if depth > _MAX_DEPTH:
+            raise GofileError(
+                "gofile_too_deep",
+                "Arborescence Gofile trop profonde.",
+                "Réessayer avec un lien vers un sous-dossier",
+            )
+        raw_children = data.get("children")
+        if isinstance(raw_children, dict):
+            children = list(raw_children.values())
+        elif isinstance(raw_children, list):
+            children = raw_children
+        else:
+            children = []
+        children = [child for child in children if isinstance(child, dict)]
+        children.sort(key=lambda child: (str(child.get("name") or "").casefold(), str(child.get("id") or "")))
+        used_names: set[str] = set()
+        for child in children:
+            kind = child.get("type")
+            if kind == "folder":
+                folder_name = _unique_name(
+                    used_names, sanitize_entry_name(str(child.get("name") or ""), "dossier")
+                )
+                child_id = str(child.get("id") or "")
+                if not child_id:
+                    continue
+                sub_data = self._checked_data(
+                    {"status": "ok", "data": self._get_contents(child_id, token=token, password_hash=password_hash)},
+                    password_given,
+                )
+                self._walk(
+                    sub_data,
+                    (*parts, folder_name),
+                    files,
+                    token=token,
+                    password_hash=password_hash,
+                    password_given=password_given,
+                    depth=depth + 1,
+                )
+            elif kind == "file":
+                self._append_file(files, parts, child, used_names)
+
+    def download(
+        self,
+        item: GofileFile,
+        destination: str,
+        *,
+        on_chunk: Callable[[int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Stream one file to ``destination`` through a ``.part`` temp file."""
+        _ensure_download_url(item.link)
+        token = self.account_token()
+        headers = {**self._base_headers(), "Cookie": f"accountToken={token}"}
+        temporary = f"{destination}.part"
+        attempts = 3
+
+        def check_cancel() -> None:
+            if cancelled is not None and cancelled():
+                raise GofileError(
+                    "gofile_cancelled",
+                    "Téléchargement annulé.",
+                    "Relancer l'import",
+                )
+
+        for attempt in range(attempts):
+            check_cancel()
+            try:
+                with self._client.stream("GET", item.link, headers=headers) as response:
+                    if response.status_code != 200:
+                        retryable = response.status_code in {429, 500, 502, 503, 504}
+                        raise GofileError(
+                            "gofile_file_unavailable" if not retryable else "gofile_unavailable",
+                            (
+                                f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
+                                if not retryable
+                                else "Gofile est temporairement indisponible."
+                            ),
+                            "Réessayer plus tard",
+                        )
+                    content_type = response.headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html"):
+                        raise GofileError(
+                            "gofile_file_unavailable",
+                            f"Le lien de téléchargement de « {item.name} » a expiré.",
+                            "Réessayer",
+                        )
+                    with open(temporary, "wb") as handle:
+                        for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
+                            if not chunk:
+                                continue
+                            check_cancel()
+                            handle.write(chunk)
+                            if on_chunk is not None:
+                                on_chunk(len(chunk))
+                os.replace(temporary, destination)
+                return
+            except GofileError:
+                _remove_quietly(temporary)
+                raise
+            except (httpx.HTTPError, OSError) as exc:
+                _remove_quietly(temporary)
+                if attempt + 1 >= attempts:
+                    logger.warning("gofile download failed (%s)", exc.__class__.__name__)
+                    raise GofileError(
+                        "gofile_download_failed",
+                        f"Téléchargement de « {item.name} » impossible.",
+                        "Réessayer plus tard",
+                    ) from exc
+                self._sleep(float(attempt + 1))
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _reserve_job_dir(staging_root_rel: str, content_id: str) -> tuple[str, str]:
+    """Create ``<staging>/<content_id>[-n]`` and return (relative, absolute)."""
+    mount_root = config.MOUNT_PATH
+    os.makedirs(resolve_path_within(mount_root, staging_root_rel, must_exist=False), exist_ok=True)
+    for index in range(1, 1000):
+        name = content_id if index == 1 else f"{content_id}-{index}"
+        relative = posixpath.join(staging_root_rel, name)
+        absolute = resolve_path_within(mount_root, relative, must_exist=False)
+        try:
+            os.makedirs(absolute, exist_ok=False)
+        except FileExistsError:
+            continue
+        return relative, absolute
+    raise GofileError(
+        "gofile_staging_full",
+        "Impossible de créer un dossier de transit pour ce lien.",
+        "Vider le dossier de transit puis réessayer",
+    )
+
+
+def _organize_summary(result: dict[str, Any]) -> dict[str, Any]:
+    return {key: result.get(key) for key in _ORGANIZE_EXPORT_KEYS}
+
+
+def run_gofile_import(
+    context: object,
+    *,
+    url: str,
+    password: str = "",
+    client: GofileClient | None = None,
+) -> dict[str, Any]:
+    """Job body: resolve, download, organize and report the import."""
+    if not config.GOFILE_ENABLED:
+        raise GofileError(
+            "gofile_disabled",
+            "L'import Gofile est désactivé.",
+            "Activer CLOUD_PANEL_GOFILE_ENABLED puis redémarrer Cloud Panel",
+        )
+    content_id = parse_gofile_url(url)
+    password = str(password or "")
+    if len(password) > 512:
+        raise GofileError(
+            "gofile_invalid_url",
+            "Mot de passe Gofile invalide.",
+            "Vérifier le mot de passe du lien",
+        )
+    staging_root_rel = _safe_relative(config.GOFILE_STAGING_PATH, fallback="gofile")
+    library_root = _safe_relative(config.GOFILE_LIBRARY_ROOT, fallback="") if config.GOFILE_LIBRARY_ROOT else ""
+
+    def report(**kwargs: Any) -> None:
+        reporter = getattr(context, "report", None)
+        if callable(reporter):
+            reporter(**kwargs)
+
+    def cancelled() -> bool:
+        return bool(getattr(context, "cancelled", False))
+
+    own_client = client is None
+    active_client = client or GofileClient(token=config.GOFILE_TOKEN)
+    job_dir_rel: str | None = None
+    job_dir_abs: str | None = None
+    stage = "resolving"
+    try:
+        report(message="Résolution du lien Gofile…", progress=0, total=None, data={"phase": "resolving"})
+        files = active_client.resolve(content_id, password=password or None)
+        if not files:
+            raise GofileError(
+                "gofile_empty",
+                "Ce lien Gofile ne contient aucun fichier.",
+                "Vérifier le lien",
+            )
+        total_bytes = sum(item.size for item in files)
+        file_count = len(files)
+        job_dir_rel, job_dir_abs = _reserve_job_dir(staging_root_rel, content_id)
+        stage = "downloading"
+        done_bytes = 0
+        last_report = time.monotonic()
+
+        def emit_download(force: bool, *, index: int, name: str, file_bytes: int) -> None:
+            nonlocal last_report
+            now = time.monotonic()
+            if not force and now - last_report < 0.25:
+                return
+            last_report = now
+            report(
+                message=f"Téléchargement de {name} ({index}/{file_count})",
+                progress=done_bytes,
+                total=total_bytes or None,
+                data={
+                    "phase": "downloading",
+                    "file": name,
+                    "fileIndex": index,
+                    "fileCount": file_count,
+                    "fileBytes": file_bytes,
+                    "doneBytes": done_bytes,
+                    "totalBytes": total_bytes,
+                },
+            )
+
+        downloaded = 0
+        for index, item in enumerate(files, start=1):
+            if cancelled():
+                raise GofileError("gofile_cancelled", "Téléchargement annulé.", "Relancer l'import")
+            target_parts = (*item.parts, item.name)
+            destination = resolve_path_within(
+                config.MOUNT_PATH,
+                posixpath.join(job_dir_rel, *target_parts),
+                must_exist=False,
+            )
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            emit_download(True, index=index, name=item.name, file_bytes=0)
+            # One-element tracker: the callback cannot rebind the loop local.
+            tracker = [0]
+
+            def on_chunk(count: int, *, item: GofileFile = item, index: int = index, tracker: list[int] = tracker) -> None:
+                nonlocal done_bytes
+                tracker[0] += count
+                done_bytes += count
+                if config.GOFILE_MAX_FILE_BYTES and tracker[0] > config.GOFILE_MAX_FILE_BYTES:
+                    raise GofileError(
+                        "gofile_too_large",
+                        f"Le fichier « {item.name} » dépasse la taille maximale autorisée.",
+                        "Augmenter CLOUD_PANEL_GOFILE_MAX_FILE_BYTES ou retirer la limite",
+                    )
+                emit_download(False, index=index, name=item.name, file_bytes=tracker[0])
+
+            active_client.download(item, destination, on_chunk=on_chunk, cancelled=cancelled)
+            downloaded += 1
+            emit_download(True, index=index, name=item.name, file_bytes=tracker[0])
+
+        stage = "organizing"
+        outcome = "review"
+        reason: str | None = None
+        organize_result: dict[str, Any] | None = None
+        plan_summary: dict[str, Any] | None = None
+        message = ""
+
+        def on_organize_progress(event: dict[str, object]) -> None:
+            raw_total = event.get("total")
+            total = int(raw_total) if isinstance(raw_total, int) and raw_total > 0 else None
+            raw_completed = event.get("completed")
+            completed = int(raw_completed) if isinstance(raw_completed, int) else 0
+            report(
+                message=str(event.get("message") or "Rangement en cours")[:500],
+                progress=max(0, completed),
+                total=total,
+                data={
+                    "phase": "organizing",
+                    "category": str(event.get("category") or "")[:40],
+                    "name": str(event.get("name") or "")[:200],
+                    "status": str(event.get("status") or "")[:20],
+                    "processed": int(event.get("processed") or 0),
+                    "failed": int(event.get("failed") or 0),
+                },
+            )
+
+        if config.GOFILE_AUTO_ORGANIZE:
+            report(
+                message="Rangement des contenus…",
+                progress=0,
+                total=None,
+                data={"phase": "organizing"},
+            )
+            plan = media.build_organization_plan(job_dir_rel, library_root=library_root)
+            plan_summary = plan.get("totals")
+            if plan.get("status") == "ready":
+                organize_result = media.apply_organization_plan(
+                    job_dir_rel,
+                    on_progress=on_organize_progress,
+                    library_root=library_root,
+                )
+                if organize_result.get("failed_items") or organize_result.get("errors"):
+                    outcome, reason = "review", "partial"
+                    message = (
+                        "Rangement partiel : certains éléments restent dans "
+                        f"« {job_dir_rel} » et demandent une vérification."
+                    )
+                else:
+                    outcome, reason = "organized", None
+                    message = "Contenu Gofile téléchargé et rangé dans la bibliothèque."
+            elif plan.get("status") == "conflict":
+                outcome, reason = "review", "conflict"
+                message = (
+                    "Fichiers téléchargés dans « "
+                    f"{job_dir_rel} » mais rangement impossible : un conflit a été détecté."
+                )
+            else:
+                outcome, reason = "review", "empty"
+                message = (
+                    "Fichiers téléchargés dans « "
+                    f"{job_dir_rel} » mais aucun média reconnu à ranger."
+                )
+        else:
+            outcome, reason = "review", "disabled"
+            message = f"Fichiers téléchargés dans « {job_dir_rel} » (rangement automatique désactivé)."
+
+        # Make the new state visible to every panel, exactly like a completed
+        # organize or upload does.
+        refresh_paths: list[str] = [job_dir_rel]
+        if library_root:
+            refresh_paths.extend(
+                posixpath.join(library_root, name) for name in ("Films", "Series", "Jeux", "Livres")
+            )
+        try:
+            invalidate_after_mutation(*refresh_paths)
+            if outcome == "organized":
+                _prune_empty_dirs(job_dir_abs, os.path.dirname(job_dir_abs))
+        except Exception:  # pragma: no cover - refresh is best effort
+            logger.info("gofile post-import refresh failed", exc_info=True)
+
+        result = {
+            "outcome": outcome,
+            "reason": reason,
+            "contentId": content_id,
+            "stagingPath": job_dir_rel if outcome == "review" else "",
+            "files": downloaded,
+            "bytes": total_bytes,
+            "totals": plan_summary,
+            "organized": _organize_summary(organize_result) if organize_result else None,
+            "message": message,
+        }
+        report(message=message)
+        return result
+    except GofileError:
+        if stage == "downloading" and job_dir_abs:
+            shutil.rmtree(job_dir_abs, ignore_errors=True)
+        raise
+    except Exception:
+        if stage == "downloading" and job_dir_abs:
+            shutil.rmtree(job_dir_abs, ignore_errors=True)
+        logger.exception("gofile import failed")
+        raise
+    finally:
+        if own_client:
+            active_client.close()
+
+
+def _prune_empty_dirs(*directories: str | None) -> None:
+    for directory in directories:
+        if not directory:
+            continue
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass

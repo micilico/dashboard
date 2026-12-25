@@ -276,7 +276,41 @@ def _inside(relative_path: str, category: str | None) -> bool:
     return bool(category and (relative_path == category or relative_path.startswith(category + "/")))
 
 
-def _categories(relative_path: str, target_dir: str) -> dict:
+def _normalize_library_root(value: str | None) -> str:
+    """Return a safe relative root, or '' to keep the mount-level heuristics."""
+    raw = (value or "").strip().strip("/")
+    if not raw:
+        return ""
+    normalized = posixpath.normpath(raw)
+    parts = normalized.split("/")
+    if (
+        normalized in {".", ".."}
+        or normalized.startswith("/")
+        or "\\" in normalized
+        or any(part in {"", ".", ".."} for part in parts)
+    ):
+        raise ValueError("Racine de bibliothèque invalide")
+    return normalized
+
+
+def _categories(relative_path: str, target_dir: str, *, library_root: str = "") -> dict:
+    if library_root:
+        # Imported files live in a staging folder outside the library tree.
+        # Route them to the exact folders Torrent Panel uses for torrents.
+        return {
+            "series": posixpath.join(library_root, "Series"),
+            "films": posixpath.join(library_root, "Films"),
+            "games": posixpath.join(library_root, "Jeux"),
+            "books": posixpath.join(library_root, "Livres"),
+            "series_name": "Series",
+            "films_name": "Films",
+            "games_name": "Jeux",
+            "books_name": "Livres",
+            "in_place_series": False,
+            "in_place_films": False,
+            "in_place_games": False,
+            "in_place_books": False,
+        }
     normalized_path = posixpath.normpath(relative_path or ".")
     if normalized_path == _QB_ROOT or normalized_path.startswith(_QB_ROOT + "/"):
         current_name = os.path.basename(os.path.normpath(target_dir)).casefold()
@@ -441,11 +475,12 @@ def build_organization_plan(
     relative_path: str,
     *,
     on_progress: ProgressCallback | None = None,
+    library_root: str = "",
 ) -> dict:
     target_dir = resolve_path_within(MOUNT_PATH, relative_path, must_exist=True)
     if not os.path.isdir(target_dir):
         raise ValueError("Dossier introuvable")
-    categories = _categories(relative_path, target_dir)
+    categories = _categories(relative_path, target_dir, library_root=_normalize_library_root(library_root))
     mount_real = os.path.realpath(MOUNT_PATH)
     series_parent = resolve_path_within(MOUNT_PATH, categories["series"], must_exist=False)
     films_parent = resolve_path_within(MOUNT_PATH, categories["films"], must_exist=False)
@@ -787,8 +822,9 @@ def apply_organization_plan(
     relative_path: str,
     *,
     on_progress: ProgressCallback | None = None,
+    library_root: str = "",
 ) -> dict:
-    plan = build_organization_plan(relative_path, on_progress=on_progress)
+    plan = build_organization_plan(relative_path, on_progress=on_progress, library_root=library_root)
     target_dir = resolve_path_within(MOUNT_PATH, relative_path, must_exist=True)
     categories = plan["categories"]
     errors: list[str] = []

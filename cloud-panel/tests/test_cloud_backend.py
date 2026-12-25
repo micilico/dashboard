@@ -3017,3 +3017,541 @@ class TestStreamingFileResponse:
         body = b"".join(message.get("body", b"") for message in messages[1:])
         assert body == (bytes(range(256)) * 8192)[100:204]
 
+
+
+class TestGofileImport:
+    """Gofile link import: parsing, API client, download and auto-organize."""
+
+    class _Ctx:
+        def __init__(self):
+            self.reports = []
+            self.cancelled = False
+
+        def report(self, **payload):
+            self.reports.append(payload)
+
+    class _FakeClient:
+        def __init__(self, files, *, payloads=None, fail_download=None):
+            self.files = files
+            self.payloads = payloads or {}
+            self.fail_download = fail_download
+            self.downloaded = []
+            self.closed = False
+
+        def resolve(self, content_id, password=None):
+            return list(self.files)
+
+        def download(self, item, destination, *, on_chunk=None, cancelled=None):
+            self.downloaded.append(item.relative_path)
+            if self.fail_download is not None:
+                raise self.fail_download
+            data = self.payloads.get(item.name, b"data")
+            with open(destination, "wb") as handle:
+                handle.write(data)
+            if on_chunk is not None:
+                on_chunk(len(data))
+
+        def close(self):
+            self.closed = True
+
+    def _mount(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr("cloud_panel.config.GOFILE_ENABLED", True)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_STAGING_PATH", "gofile")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_LIBRARY_ROOT", "qbittorrent")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_AUTO_ORGANIZE", True)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_MAX_FILE_BYTES", 0)
+        import importlib
+        import cloud_panel.storage
+        importlib.reload(cloud_panel.storage)
+        import cloud_panel.services.media as media
+        importlib.reload(media)
+        import cloud_panel.services.gofile as gofile
+        return gofile, media
+
+    def _file(self, name, *, parts=(), size=4, file_id="f"):
+        from cloud_panel.services.gofile import GofileFile
+
+        return GofileFile(
+            parts=tuple(parts),
+            name=name,
+            size=size,
+            link=f"https://store1.gofile.io/download/web/{file_id}/{name}",
+            file_id=file_id,
+        )
+
+    # ── Parsing and naming ──
+
+    def test_parse_gofile_url_accepts_share_links(self):
+        from cloud_panel.services.gofile import parse_gofile_url
+
+        assert parse_gofile_url("https://gofile.io/d/HqBuyo7R") == "HqBuyo7R"
+        assert parse_gofile_url("  gofile.io/d/abc-123_X  ") == "abc-123_X"
+        assert parse_gofile_url("https://www.gofile.io/download/9acbff4c-312e-41c5-860b-8e54b9b0515a") == "9acbff4c-312e-41c5-860b-8e54b9b0515a"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "https://example.com/d/HqBuyo7R",
+            "http://gofile.io/d/HqBuyo7R",
+            "https://gofile.io/d/",
+            "https://gofile.io/d/HqBuyo7R/extra",
+            "https://gofile.io/other/HqBuyo7R",
+            "https://gofile.io/d/ab",
+            "https://gofile.io/d/" + "a" * 65,
+            "https://gofile.io/d/abc%2Fdef",
+            "javascript:alert(1)",
+        ],
+    )
+    def test_parse_gofile_url_rejects_other_values(self, value):
+        from cloud_panel.services.gofile import GofileError, parse_gofile_url
+
+        with pytest.raises(GofileError) as info:
+            parse_gofile_url(value)
+        assert info.value.code == "gofile_invalid_url"
+
+    def test_website_token_matches_reference_formula(self):
+        import hashlib
+        from cloud_panel.services.gofile import website_token
+
+        expected = hashlib.sha256(
+            f"UA::en-US::acct::{1800000000 // 14400}::secret".encode()
+        ).hexdigest()
+        assert website_token("acct", "UA", secret="secret", now=1800000000) == expected
+
+    def test_sanitize_entry_name_strips_paths_and_controls(self):
+        from cloud_panel.services.gofile import sanitize_entry_name
+
+        assert sanitize_entry_name("../../etc/passwd") == ".._.._etc_passwd"
+        assert sanitize_entry_name("a\\b:c*d?.mkv") == "a_b_c_d_.mkv"
+        assert sanitize_entry_name(" .. ") == "fichier"
+        assert sanitize_entry_name("") == "fichier"
+        long_name = sanitize_entry_name("x" * 400 + ".mkv")
+        assert len(long_name) <= 180 and long_name.endswith(".mkv")
+
+    # ── API client ──
+
+    def test_client_resolves_files_and_subfolders(self, monkeypatch):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: f"wt-{token}")
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            assert request.headers["Authorization"] == "Bearer acct"
+            assert request.headers["X-Website-Token"] == "wt-acct"
+            if request.url.path == "/contents/CODE":
+                return httpx.Response(200, json={"status": "ok", "data": {
+                    "id": "root", "type": "folder", "name": "CODE",
+                    "children": {
+                        "d1": {"id": "d1", "type": "folder", "name": "Show.S01"},
+                        "f1": {"id": "f1", "type": "file", "name": "Movie.2024.mkv", "size": 12,
+                               "link": "https://store1.gofile.io/download/web/f1/Movie.2024.mkv"},
+                    },
+                }})
+            if request.url.path == "/contents/d1":
+                return httpx.Response(200, json={"status": "ok", "data": {
+                    "id": "d1", "type": "folder", "name": "Show.S01",
+                    "children": {
+                        "f2": {"id": "f2", "type": "file", "name": "Show.S01E01.mkv", "size": 7,
+                               "link": "https://store1.gofile.io/download/web/f2/Show.S01E01.mkv"},
+                    },
+                }})
+            return httpx.Response(404, json={"status": "error-notFound", "data": {}})
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            files = client.resolve("CODE")
+        finally:
+            client.close()
+        assert [(item.relative_path, item.size) for item in files] == [
+            ("Movie.2024.mkv", 12),
+            ("Show.S01/Show.S01E01.mkv", 7),
+        ]
+        assert len(seen) == 2
+
+    def test_client_creates_and_reuses_guest_account(self, monkeypatch):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "_guest_token_cache", {"token": ""})
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: f"wt-{token}")
+        paths = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            paths.append((request.method, request.url.path))
+            if request.method == "POST" and request.url.path == "/accounts":
+                return httpx.Response(200, json={"status": "ok", "data": {"token": "guest-token"}})
+            assert request.headers["Authorization"] == "Bearer guest-token"
+            return httpx.Response(200, json={"status": "ok", "data": {"id": "c", "type": "folder", "children": {}}})
+
+        transport = httpx.MockTransport(handler)
+        first = gofile.GofileClient(transport=transport)
+        second = gofile.GofileClient(transport=transport)
+        assert first.resolve("CODE") == []
+        assert second.resolve("CODE") == []
+        assert paths == [
+            ("POST", "/accounts"),
+            ("GET", "/contents/CODE"),
+            ("GET", "/contents/CODE"),
+        ]
+
+    def test_client_maps_password_protection(self, monkeypatch):
+        import hashlib
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: "wt")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            supplied = request.url.params.get("password")
+            if supplied == hashlib.sha256(b"secret").hexdigest():
+                return httpx.Response(200, json={"status": "ok", "data": {
+                    "id": "p", "type": "folder", "name": "PW", "canAccess": True,
+                    "passwordStatus": "passwordOk",
+                    "children": {"f": {"id": "f", "type": "file", "name": "a.mkv", "size": 1,
+                                       "link": "https://store1.gofile.io/download/web/f/a.mkv"}},
+                }})
+            return httpx.Response(200, json={"status": "ok", "data": {
+                "id": "p", "type": "folder", "name": "PW", "canAccess": False,
+                "passwordStatus": "passwordRequired",
+            }})
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as missing:
+                client.resolve("PW")
+            assert missing.value.code == "gofile_password_required"
+            with pytest.raises(gofile.GofileError) as wrong:
+                client.resolve("PW", "nope")
+            assert wrong.value.code == "gofile_wrong_password"
+            files = client.resolve("PW", "secret")
+            assert [item.name for item in files] == ["a.mkv"]
+        finally:
+            client.close()
+
+    def test_client_maps_api_errors(self, monkeypatch):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: "wt")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"status": "error-notPremium", "data": {}})
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                client.resolve("CODE")
+            assert info.value.code == "gofile_rejected"
+            assert info.value.public_error["recovery"]
+        finally:
+            client.close()
+
+    def test_client_download_streams_with_account_cookie(self, monkeypatch, tmp_path):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: "wt")
+        seen_headers = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_headers.update(request.headers)
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/x-matroska"},
+                stream=httpx.ByteStream(b"payload-bytes"),
+            )
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        destination = tmp_path / "file.mkv"
+        chunks: list[int] = []
+        try:
+            client.download(self._file("file.mkv", size=13), str(destination), on_chunk=chunks.append)
+        finally:
+            client.close()
+        assert destination.read_bytes() == b"payload-bytes"
+        assert sum(chunks) == 13
+        assert seen_headers["cookie"] == "accountToken=acct"
+        assert not (tmp_path / "file.mkv.part").exists()
+
+    def test_client_download_rejects_html_page_and_foreign_host(self, monkeypatch, tmp_path):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        monkeypatch.setattr(gofile, "website_token", lambda token, agent: "wt")
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, content=b"<html>")
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        destination = tmp_path / "file.mkv"
+        try:
+            with pytest.raises(gofile.GofileError) as html_info:
+                client.download(self._file("file.mkv"), str(destination))
+            assert html_info.value.code == "gofile_file_unavailable"
+            foreign = self._file("file.mkv")
+            foreign.link = "https://evil.example/file.mkv"
+            with pytest.raises(gofile.GofileError) as host_info:
+                client.download(foreign, str(destination))
+            assert host_info.value.code == "gofile_bad_link"
+        finally:
+            client.close()
+        assert len(calls) == 1
+        assert not destination.exists()
+        assert not (tmp_path / "file.mkv.part").exists()
+
+    def test_client_download_stops_on_cancel(self, tmp_path):
+        import httpx
+        import cloud_panel.services.gofile as gofile
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"payload")
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        destination = tmp_path / "file.mkv"
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                client.download(self._file("file.mkv"), str(destination), cancelled=lambda: True)
+            assert info.value.code == "gofile_cancelled"
+        finally:
+            client.close()
+        assert not destination.exists()
+        assert not (tmp_path / "file.mkv.part").exists()
+
+    # ── Organizer with explicit library root ──
+
+    def test_media_organizer_accepts_explicit_library_root(self, tmp_path, monkeypatch):
+        gofile, media = self._mount(tmp_path, monkeypatch)
+        staging = tmp_path / "gofile" / "CODE"
+        staging.mkdir(parents=True)
+        (staging / "Dune.2021.1080p.mkv").write_bytes(b"movie")
+        (staging / "Show.S01E01.mkv").write_bytes(b"episode")
+
+        plan = media.build_organization_plan("gofile/CODE", library_root="qbittorrent")
+        assert {item["target"] for item in plan["movies"]} == {"qbittorrent/Films/Dune (2021).mkv"}
+        assert plan["series"][0]["items"][0]["target"] == "qbittorrent/Series/Show/Saison 1"
+        assert plan["status"] == "ready"
+
+        result = media.apply_organization_plan("gofile/CODE", library_root="qbittorrent")
+        assert result["success"]
+        assert (tmp_path / "qbittorrent" / "Films" / "Dune (2021).mkv").exists()
+        assert (tmp_path / "qbittorrent" / "Series" / "Show" / "Saison 1" / "Show.S01E01.mkv").exists()
+        assert not (tmp_path / "films").exists()
+        assert not (tmp_path / "séries").exists()
+        with pytest.raises(ValueError):
+            media.build_organization_plan("gofile/CODE", library_root="../outside")
+
+    # ── End-to-end job body ──
+
+    def test_run_import_downloads_then_organizes_like_torrents(self, tmp_path, monkeypatch):
+        gofile, media = self._mount(tmp_path, monkeypatch)
+        (tmp_path / "qbittorrent").mkdir()
+        files = [
+            self._file("Dune.2021.1080p.mkv", parts=("Dune.2021.1080p",), size=4, file_id="f1"),
+            self._file("Show.S01E01.mkv", parts=("Show.S01",), size=4, file_id="f2"),
+        ]
+        client = self._FakeClient(files, payloads={"Dune.2021.1080p.mkv": b"movie", "Show.S01E01.mkv": b"epis"})
+        ctx = self._Ctx()
+
+        result = gofile.run_gofile_import(ctx, url="https://gofile.io/d/CODE", client=client)
+
+        assert result["outcome"] == "organized"
+        assert result["reason"] is None
+        assert result["stagingPath"] == ""
+        assert result["files"] == 2
+        assert result["bytes"] == 8
+        assert result["organized"]["movies_moved"] == 1
+        assert result["organized"]["series_moved"] == 1
+        assert client.downloaded == ["Dune.2021.1080p/Dune.2021.1080p.mkv", "Show.S01/Show.S01E01.mkv"]
+        assert (tmp_path / "qbittorrent" / "Films" / "Dune (2021)" / "Dune.2021.1080p.mkv").read_bytes() == b"movie"
+        assert (tmp_path / "qbittorrent" / "Series" / "Show" / "Saison 1" / "Show.S01E01.mkv").read_bytes() == b"epis"
+        assert not (tmp_path / "films").exists()
+        assert not (tmp_path / "gofile").exists(), "staging folders are pruned once empty"
+        phases = [report.get("data", {}).get("phase") for report in ctx.reports]
+        assert "resolving" in phases and "downloading" in phases and "organizing" in phases
+        assert any("Dune.2021.1080p.mkv" in report["message"] for report in ctx.reports)
+
+    def test_run_import_conflict_leaves_content_in_staging(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        (tmp_path / "qbittorrent" / "Livres" / "Dune.epub").mkdir(parents=True)
+        client = self._FakeClient([self._file("Dune.epub")])
+        ctx = self._Ctx()
+
+        result = gofile.run_gofile_import(ctx, url="https://gofile.io/d/CODE", client=client)
+
+        assert result["outcome"] == "review"
+        assert result["reason"] == "conflict"
+        assert result["stagingPath"] == "gofile/CODE"
+        assert (tmp_path / "gofile" / "CODE" / "Dune.epub").exists()
+        assert result["organized"] is None
+
+    def test_run_import_unknown_media_stays_in_staging(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        (tmp_path / "qbittorrent").mkdir()
+        client = self._FakeClient([self._file("random.bin")])
+        ctx = self._Ctx()
+
+        result = gofile.run_gofile_import(ctx, url="https://gofile.io/d/CODE", client=client)
+
+        assert result["outcome"] == "review"
+        assert result["reason"] == "empty"
+        assert (tmp_path / "gofile" / "CODE" / "random.bin").exists()
+        assert not (tmp_path / "qbittorrent" / "Films").exists()
+
+    def test_run_import_keeps_files_when_auto_organize_is_disabled(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_AUTO_ORGANIZE", False)
+        (tmp_path / "qbittorrent").mkdir()
+        client = self._FakeClient([self._file("Dune.2021.1080p.mkv")])
+        result = gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert result["outcome"] == "review"
+        assert result["reason"] == "disabled"
+        assert (tmp_path / "gofile" / "CODE" / "Dune.2021.1080p.mkv").exists()
+
+    def test_run_import_cleans_staging_when_download_fails(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        (tmp_path / "qbittorrent").mkdir()
+        client = self._FakeClient([self._file("Dune.2021.1080p.mkv")], fail_download=gofile.GofileError(
+            "gofile_download_failed", "Téléchargement impossible.", "Réessayer plus tard"
+        ))
+        with pytest.raises(gofile.GofileError) as info:
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert info.value.code == "gofile_download_failed"
+        assert not (tmp_path / "gofile" / "CODE").exists()
+        assert not list(tmp_path.glob("gofile/**/*.part"))
+
+    def test_run_import_enforces_max_file_size(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_MAX_FILE_BYTES", 4)
+        (tmp_path / "qbittorrent").mkdir()
+        client = self._FakeClient([self._file("Dune.2021.1080p.mkv", size=10)], payloads={"Dune.2021.1080p.mkv": b"0123456789"})
+        with pytest.raises(gofile.GofileError) as info:
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert info.value.code == "gofile_too_large"
+        assert not (tmp_path / "gofile" / "CODE").exists()
+
+    def test_run_import_rejects_empty_content(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        client = self._FakeClient([])
+        with pytest.raises(gofile.GofileError) as info:
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert info.value.code == "gofile_empty"
+        assert not (tmp_path / "gofile").exists()
+
+    def test_run_import_uses_second_staging_folder_for_same_link(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        (tmp_path / "qbittorrent").mkdir()
+        (tmp_path / "gofile" / "CODE").mkdir(parents=True)
+        client = self._FakeClient([self._file("random.bin")])
+        result = gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert result["stagingPath"] == "gofile/CODE-2"
+        assert (tmp_path / "gofile" / "CODE-2" / "random.bin").exists()
+
+    # ── Routes and error envelope ──
+
+    def test_job_factory_validates_gofile_url(self, monkeypatch):
+        from fastapi import HTTPException
+        import cloud_panel.routes.jobs as jobs_module
+
+        with pytest.raises(HTTPException) as invalid:
+            jobs_module._build_factory("gofile_import", {"url": "https://example.com/d/abcd"})
+        assert invalid.value.status_code == 422
+        assert invalid.value.detail["code"] == "gofile_invalid_url"
+
+        calls = {}
+
+        def fake_run(context, *, url, password=""):
+            calls.update(url=url, password=password)
+            return {"outcome": "organized"}
+
+        monkeypatch.setattr(jobs_module, "run_gofile_import", fake_run)
+        factory = jobs_module._build_factory("gofile_import", {"url": " https://gofile.io/d/abcd ", "password": "pw"})
+        assert factory(object()) == {"outcome": "organized"}
+        assert calls == {"url": "https://gofile.io/d/abcd", "password": "pw"}
+
+    def test_job_error_factory_exposes_public_gofile_errors(self):
+        from cloud_panel.main import _job_error_factory
+        from cloud_panel.services.gofile import GofileError
+
+        public = _job_error_factory(GofileError("gofile_not_found", "Lien Gofile introuvable ou supprimé.", "Vérifier le lien"))
+        assert public == {
+            "code": "gofile_not_found",
+            "message": "Lien Gofile introuvable ou supprimé.",
+            "recovery": "Vérifier le lien",
+        }
+        generic = _job_error_factory(RuntimeError("secret internal detail"))
+        assert generic["code"] == "job_failed"
+        assert "secret" not in generic["message"]
+
+    def test_cancel_job_route_calls_manager(self):
+        from types import SimpleNamespace
+        import cloud_panel.routes.jobs as jobs_module
+
+        class Manager:
+            def __init__(self):
+                self.cancelled = []
+
+            async def cancel(self, job_id):
+                self.cancelled.append(job_id)
+                return {"id": job_id, "status": "interrupted"}
+
+        manager = Manager()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(job_manager=manager)))
+        result = asyncio.run(jobs_module.cancel_job(request, "abc123"))
+        assert result["job"]["status"] == "interrupted"
+        assert manager.cancelled == ["abc123"]
+
+    def test_jobs_endpoint_runs_gofile_import_and_cancel_is_a_noop_once_done(self, tmp_path, monkeypatch):
+        import importlib
+        import time
+        monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr("cloud_panel.config.JOB_STATE_PATH", tmp_path / "jobs-state.json")
+        import cloud_panel.main
+        importlib.reload(cloud_panel.main)
+        import cloud_panel.routes.jobs as jobs_module
+        from fastapi.testclient import TestClient
+
+        app = cloud_panel.main.app
+        app.state.action_limiter = type("L", (), {"allow": lambda self, key: True})()
+
+        def fake_run(context, *, url, password=""):
+            context.report(message="Téléchargement…", progress=1, total=2, data={"phase": "downloading"})
+            return {"outcome": "organized", "message": "ok", "stagingPath": "", "files": 1, "bytes": 2}
+
+        monkeypatch.setattr(jobs_module, "run_gofile_import", fake_run)
+        with TestClient(app) as client:
+            session = client.get("/cloud-panel/api/session").json()
+            headers = {"X-Cloud-Panel-CSRF": session["csrfToken"]}
+            invalid = client.post(
+                "/cloud-panel/api/jobs",
+                json={"type": "gofile_import", "params": {"url": "https://example.com/d/abcd"}},
+                headers=headers,
+            )
+            assert invalid.status_code == 422
+            assert invalid.json()["detail"]["code"] == "gofile_invalid_url"
+
+            created = client.post(
+                "/cloud-panel/api/jobs",
+                json={"type": "gofile_import", "params": {"url": "https://gofile.io/d/CODE"}},
+                headers=headers,
+            )
+            assert created.status_code == 202
+            job_id = created.json()["job"]["id"]
+            job = created.json()["job"]
+            for _ in range(200):
+                job = client.get(f"/cloud-panel/api/jobs/{job_id}").json()
+                if job["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(0.02)
+            assert job["status"] == "completed"
+            assert job["result"]["outcome"] == "organized"
+
+            cancelled = client.post(f"/cloud-panel/api/jobs/{job_id}/cancel", headers=headers)
+            assert cancelled.status_code == 200
+            assert cancelled.json()["job"]["id"] == job_id

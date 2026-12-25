@@ -41,6 +41,7 @@ from .config import (
     SHARE_RATE_LIMIT_SECONDS,
     SHARE_LIST_RATE_LIMIT_CALLS,
     SHARE_LIST_RATE_LIMIT_SECONDS,
+    GOFILE_ENABLED,
     STATIC_DIR,
     DOWNLOAD_STREAM_LIMIT,
     THUMBNAIL_CONCURRENCY,
@@ -156,17 +157,28 @@ app.state.live_limiter = RateLimiter(
 app.state.last_csrf_cleanup = 0.0
 app.state.mount_path = MOUNT_PATH
 app.state.live_sections = OrderedDict()
+
+
+def _job_error_factory(exc: BaseException) -> dict[str, str]:
+    # Imported Gofile failures carry a deliberate, already-public error
+    # envelope; everything else stays behind the generic message.
+    public = getattr(exc, "public_error", None)
+    if isinstance(public, dict) and {"code", "message", "recovery"} <= public.keys():
+        return {key: str(public[key])[:500] for key in ("code", "message", "recovery")}
+    return safe_error(
+        code="job_failed",
+        message="La tâche n’a pas pu aboutir.",
+        recovery="Vérifier les données puis réessayer",
+    )
+
+
 app.state.job_manager = JobManager(
     max_workers=JOB_HEAVY_WORKERS,
     max_pending=JOB_MAX_QUEUED,
     retention=JOB_MAX_ENTRIES,
     queue_size=JOB_MAX_QUEUED,
     state_path=JOB_STATE_PATH,
-    error_factory=lambda _exc: safe_error(
-        code="job_failed",
-        message="La tâche n’a pas pu aboutir.",
-        recovery="Vérifier les données puis réessayer",
-    ),
+    error_factory=_job_error_factory,
 )
 app.state.section_hub = SharedSectionHub(
     job_manager=app.state.job_manager,
@@ -287,6 +299,7 @@ async def config_js() -> PlainTextResponse:
             f'  healthPrefix: "{os.getenv("TORRENT_PANEL_HEALTH_PUBLIC_PREFIX", "/health").rstrip("/")}",',
             f'  statsPrefix: "{os.getenv("TORRENT_PANEL_STATS_PUBLIC_PREFIX", "/stats-panel").rstrip("/")}",',
             f'  processingPrefix: "{os.getenv("TORRENT_PANEL_PROCESSING_PUBLIC_PREFIX", "/processing-panel").rstrip("/")}",',
+            f'  gofileEnabled: {"true" if GOFILE_ENABLED else "false"},',
             "};",
         ]),
         media_type="application/javascript",

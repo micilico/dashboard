@@ -95,6 +95,20 @@ Les services écoutent localement sur les ports `3001`, `3110`, `3120` et
 `3130`. La configuration Caddy de référence se trouve dans
 [`caddy/dashboard.conf`](caddy/dashboard.conf).
 
+### Import Gofile (Cloud Panel)
+
+Le bouton **Lien Gofile** de Cloud Panel télécharge un partage `gofile.io`
+(fichier, dossier ou arborescence, mot de passe optionnel) côté serveur dans un
+dossier de transit `gofile/` du montage, puis confie le résultat au moteur de
+rangement avec la même racine de bibliothèque que les torrents
+(`qbittorrent/Films`, `qbittorrent/Series`, `qbittorrent/Jeux`,
+`qbittorrent/Livres`). Le rangement n'est appliqué automatiquement que si le
+plan est prêt sans conflit ; sinon les fichiers restent dans le dossier de
+transit et la tâche se termine en « à vérifier ». La tâche d'arrière-plan
+`gofile_import` (progression, annulation) est soumise via `POST /api/jobs` et
+se configure avec les variables `CLOUD_PANEL_GOFILE_*` de
+`cloud-panel/.env.example`.
+
 ## Développement et qualité
 
 ```bash

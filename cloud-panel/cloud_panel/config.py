@@ -81,3 +81,25 @@ RCLONE_REFRESH_MODE = os.getenv("CLOUD_PANEL_RCLONE_REFRESH_MODE", "off").strip(
 RCLONE_RC_URL = os.getenv("CLOUD_PANEL_RCLONE_RC_URL", "http://127.0.0.1:5572").rstrip("/")
 RCLONE_RC_USER = os.getenv("CLOUD_PANEL_RCLONE_RC_USER", "").strip()
 RCLONE_RC_PASS = os.getenv("CLOUD_PANEL_RCLONE_RC_PASS", "").strip()
+
+# Gofile import: paste a gofile.io link, the server downloads it into a
+# staging folder of the mount and hands it to the media organizer.
+GOFILE_ENABLED = os.getenv("CLOUD_PANEL_GOFILE_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Optional Gofile account token. Empty uses a throwaway guest account.
+GOFILE_TOKEN = os.getenv("CLOUD_PANEL_GOFILE_TOKEN", "").strip()
+# Relative to MOUNT_PATH. Kept outside the qBittorrent tree on purpose.
+GOFILE_STAGING_PATH = os.getenv("CLOUD_PANEL_GOFILE_STAGING_PATH", "gofile").strip().strip("/") or "gofile"
+# Library root the organizer moves media into (same tree as Torrent Panel).
+# Empty falls back to the media folders found at the mount root.
+GOFILE_LIBRARY_ROOT = os.getenv("CLOUD_PANEL_GOFILE_LIBRARY_ROOT", "qbittorrent").strip().strip("/")
+GOFILE_AUTO_ORGANIZE = os.getenv("CLOUD_PANEL_GOFILE_AUTO_ORGANIZE", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Per-file ceiling in bytes (0 = no limit).
+GOFILE_MAX_FILE_BYTES = max(0, int(os.getenv("CLOUD_PANEL_GOFILE_MAX_FILE_BYTES", "0")))
+# Gofile signs content requests with a short-lived website token
+# (sha256 of user-agent, language, account token, 4-hour time slot and a
+# secret baked in gofile.io/js/wt.obf.js). Gofile rotates that secret from
+# time to time; override it here without touching the code if needed.
+GOFILE_WT_SECRET = os.getenv("CLOUD_PANEL_GOFILE_WT_SECRET", "12af056dacea0b").strip()
+GOFILE_API_BASE = os.getenv("CLOUD_PANEL_GOFILE_API_BASE", "https://api.gofile.io").rstrip("/")
+GOFILE_TIMEOUT_SECONDS = float(os.getenv("CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS", "30"))
+GOFILE_CHUNK_SIZE = int(os.getenv("CLOUD_PANEL_GOFILE_CHUNK_SIZE", str(1024 * 1024)))

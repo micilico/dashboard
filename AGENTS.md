@@ -323,6 +323,8 @@ curl -I http://127.0.0.1:3130/healthz
 | Méthode | Endpoint | Description |
 |---|---|---|
 | GET | `/api/session` | Token CSRF |
+| POST | `/api/jobs` | Tâche d'arrière-plan (`organize_preview`, `organize_apply`, `copy`, `gofile_import`, …) |
+| POST | `/api/jobs/{id}/cancel` | Annuler une tâche en cours (import Gofile compris) |
 | GET | `/api/files` | Liste des fichiers (query: path, offset, limit, search) |
 | GET | `/api/files/search` | Recherche récursive des noms (query: q, path, offset, limit) |
 | POST | `/api/files/upload` | Upload fichier (streaming, conflit : rename/overwrite/skip) |
@@ -494,6 +496,15 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_THUMBNAIL_CACHE_DIR` | Dossier du cache de vignettes (défaut `<tmp>/cloud-panel-thumbs`) |
 | `CLOUD_PANEL_THUMBNAIL_MAX_SOURCE_BYTES` | Taille maximale d'une image source (défaut 64 Mio) |
 | `CLOUD_PANEL_THUMBNAIL_CONCURRENCY` | Encodages de vignettes simultanés (défaut 3) |
+| `CLOUD_PANEL_GOFILE_ENABLED` | Active le bouton « Lien Gofile » et la tâche `gofile_import` (défaut true) |
+| `CLOUD_PANEL_GOFILE_TOKEN` | Jeton de compte Gofile optionnel (vide = compte invité mis en cache) |
+| `CLOUD_PANEL_GOFILE_STAGING_PATH` | Dossier de transit relatif au montage, hors arbre qbittorrent (défaut `gofile`) |
+| `CLOUD_PANEL_GOFILE_LIBRARY_ROOT` | Racine de la bibliothèque cible du rangement auto (défaut `qbittorrent` ; vide = dossiers médias à la racine du montage) |
+| `CLOUD_PANEL_GOFILE_AUTO_ORGANIZE` | Rangement automatique après téléchargement si le plan est prêt (défaut true) |
+| `CLOUD_PANEL_GOFILE_MAX_FILE_BYTES` | Taille maximale par fichier en octets (0 = illimité) |
+| `CLOUD_PANEL_GOFILE_WT_SECRET` | Secret du jeton de site Gofile (`wt.obf.js`), à surcharger si Gofile le fait tourner |
+| `CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS` | Timeout des appels API/téléchargements Gofile (défaut 30 s) |
+| `CLOUD_PANEL_GOFILE_CHUNK_SIZE` | Taille des blocs de téléchargement Gofile (défaut 1 Mio) |
 
 ### Prowlarr Panel (`prowlarr-panel/.env`)
 
