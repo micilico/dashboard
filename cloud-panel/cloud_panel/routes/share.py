@@ -19,7 +19,7 @@ from common.shell import BRAND_MARK_SVG
 
 from ..config import MOUNT_PATH, PUBLIC_PREFIX, SHARE_MAX_EXPIRY_DAYS, SHARE_PASSWORD_COOKIE_SECONDS
 from ..file_response import StreamingFileResponse
-from ..services.pkg import read_pkg_metadata
+from ..services.pkg import get_pkg_metadata
 from ..services.share import (
     create_file_share_link,
     create_folder_share_link,
@@ -701,7 +701,7 @@ async def download_share(
         file_type = mapping.get(category, "Fichier")
         pkg_meta = None
         if category == "package":
-            pkg_meta = await run_in_threadpool(read_pkg_metadata, file_path)
+            pkg_meta = await run_in_threadpool(get_pkg_metadata, file_path)
             if pkg_meta and pkg_meta.get("platform") in {"PS4", "PS5"}:
                 file_type = f"Paquet {pkg_meta['platform']}"
 

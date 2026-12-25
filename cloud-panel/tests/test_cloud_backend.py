@@ -3853,3 +3853,112 @@ class TestPkgShareHeader:
         assert "Paquet PS4" in body
         assert "Télécharger le fichier" in body
         assert response.headers.get("cache-control") == "no-store"
+
+    def test_get_pkg_metadata_does_not_block_on_stalled_read(self, tmp_path, monkeypatch):
+        import threading
+        import time
+        import cloud_panel.services.pkg as pkg
+
+        pkg.clear_pkg_cache()
+        path = tmp_path / "slow.pkg"
+        path.write_bytes(self._ps4_pkg())
+        original = pkg._parse_pkg
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def stalled_parse(fh, size):
+            calls.append(size)
+            started.set()
+            release.wait(5)
+            return original(fh, size)
+
+        monkeypatch.setattr(pkg, "_parse_pkg", stalled_parse)
+        try:
+            began = time.monotonic()
+            assert pkg.get_pkg_metadata(str(path), wait_seconds=0.05) is None
+            assert time.monotonic() - began < 1.0
+            assert started.wait(1.0)
+            # A second view while the read is still stalled must reuse the
+            # in-flight parse instead of queueing another one.
+            assert pkg.get_pkg_metadata(str(path), wait_seconds=0.05) is None
+            assert len(calls) == 1
+        finally:
+            release.set()
+        deadline = time.monotonic() + 5
+        metadata = None
+        while time.monotonic() < deadline:
+            metadata = pkg.get_pkg_metadata(str(path), wait_seconds=0.2)
+            if metadata:
+                break
+            time.sleep(0.02)
+        assert metadata is not None and metadata["title"] == "Elden Ring"
+        assert len(calls) == 1
+
+    def test_public_share_page_returns_without_blocking_on_stalled_pkg_read(self, tmp_path, monkeypatch):
+        import importlib
+        import threading
+        import time
+        import cloud_panel.models
+        import cloud_panel.services.share
+        import cloud_panel.services.pkg as pkg
+        import cloud_panel.routes.share
+        import cloud_panel.main
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr("cloud_panel.config.DB_PATH", Path(tmp_path) / "test.db")
+        monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(tmp_path))
+        importlib.reload(cloud_panel.models)
+        importlib.reload(cloud_panel.services.share)
+        importlib.reload(cloud_panel.routes.share)
+        importlib.reload(cloud_panel.main)
+        pkg.clear_pkg_cache()
+
+        (tmp_path / "slow.pkg").write_bytes(self._ps4_pkg())
+        cloud_panel.models._get_conn()
+        token = "slowpkg_" + secrets.token_hex(6)
+        cloud_panel.models.create_share_link(
+            path="slow.pkg",
+            filename="slow.pkg",
+            is_dir=False,
+            size_bytes=(tmp_path / "slow.pkg").stat().st_size,
+            token=token,
+            password_hash=None,
+            expiry_days=7,
+        )
+        started = threading.Event()
+        release = threading.Event()
+        original = pkg._parse_pkg
+
+        def stalled_parse(fh, size):
+            started.set()
+            release.wait(5)
+            return original(fh, size)
+
+        monkeypatch.setattr(pkg, "_parse_pkg", stalled_parse)
+        monkeypatch.setattr(
+            cloud_panel.routes.share,
+            "get_pkg_metadata",
+            lambda value: pkg.get_pkg_metadata(value, wait_seconds=0.05),
+        )
+        client = TestClient(cloud_panel.main.app)
+        try:
+            began = time.monotonic()
+            response = client.get(f"/cloud-panel/download/{token}")
+            elapsed = time.monotonic() - began
+        finally:
+            release.set()
+        assert response.status_code == 200
+        assert elapsed < 1.5, f"share page waited {elapsed:.2f}s on a stalled PKG read"
+        assert "Télécharger le fichier" in response.text
+        assert 'class="pkg-block"' not in response.text
+        assert started.is_set()
+        # Once the background read finishes, the next visit shows the header.
+        deadline = time.monotonic() + 5
+        meta = None
+        while time.monotonic() < deadline:
+            meta = pkg.get_pkg_metadata(str(tmp_path / "slow.pkg"), wait_seconds=0.2)
+            if meta:
+                break
+            time.sleep(0.02)
+        assert meta is not None and meta["title"] == "Elden Ring"

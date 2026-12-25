@@ -353,7 +353,9 @@ curl -I http://127.0.0.1:3130/healthz
 Pour un partage de fichier `.pkg`, `cloud_panel/services/pkg.py` lit l'en-tête
 CNT (`\x7fCNT`) ou l'enveloppe PS5 FIH/LIH et le `param.sfo` / `param.json`
 intégré (lectures bornées : table des entrées, table des noms, métadonnées ;
-cache mémoire par taille/mtime). La page publique affiche alors un bloc
+cache mémoire par taille/mtime). La lecture tourne dans un worker unique et
+la page n'attend jamais plus d'une seconde : si le montage FUSE est lent, la
+page s'affiche sans le bloc et l'en-tête apparaît au chargement suivant. La page publique affiche alors un bloc
 `pkg-block` (titre, Title ID, Content ID, région, type, version, système
 minimum, SDK, nature FPKG/OFC/retail) avant le bouton de téléchargement. Le
 fichier n'est jamais lu en entier ni déchiffré : un conteneur retail PS5

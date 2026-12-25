@@ -9,7 +9,9 @@ is not decrypted: retail/encrypted PS5 containers simply yield no metadata.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import queue
 import re
 import struct
 import threading
@@ -21,6 +23,12 @@ FIH_MAGIC = b"\x7fFIH"
 LIH_MAGIC = b"\x7fLIH"
 # PS3 packages use another container and are out of scope.
 _SUPPORTED_EXTENSION = ".pkg"
+
+logger = logging.getLogger("cloud_panel.services.pkg")
+
+# How long a share page waits for the header of an already-cached-miss file
+# before rendering without it. Slow FUSE reads keep running in the background.
+DEFAULT_WAIT_SECONDS = 1.0
 
 _MAX_ENTRIES = 4096
 _MAX_NAME_TABLE_BYTES = 64 * 1024
@@ -42,8 +50,18 @@ _PS4_CATEGORY_LABELS = {
     "al": "Contenu additionnel",
 }
 
-_cache: "OrderedDict[tuple[str, int, int], dict[str, Any] | None]" = OrderedDict()
+_CacheKey = tuple[str, int, int]
+_cache: "OrderedDict[_CacheKey, dict[str, Any] | None]" = OrderedDict()
 _cache_lock = threading.Lock()
+
+# At most one background reader: a stalled rclone/FUSE read (for example while
+# a freshly uploaded package is still being flushed) must never pile up
+# threads or delay the public download page.
+_pending: dict[_CacheKey, threading.Event] = {}
+_pending_lock = threading.Lock()
+_worker_queue: "queue.Queue[tuple[_CacheKey, str]]" = queue.Queue(maxsize=128)
+_worker_lock = threading.Lock()
+_worker_started = False
 
 
 def _u32be(data: bytes, offset: int) -> int:
@@ -446,20 +464,82 @@ def _metadata_is_useful(metadata: dict[str, Any] | None) -> bool:
     return bool(rows or metadata.get("title"))
 
 
+def _cache_key(path: str, stat: os.stat_result) -> _CacheKey:
+    # abspath/normpath avoid any extra FUSE lookup (realpath stats every part).
+    return (os.path.abspath(os.path.normpath(path)), int(stat.st_size), int(stat.st_mtime_ns))
+
+
+def _cache_lookup(key: _CacheKey) -> tuple[bool, dict[str, Any] | None]:
+    with _cache_lock:
+        if key not in _cache:
+            return False, None
+        _cache.move_to_end(key)
+        cached = _cache[key]
+        return True, (dict(cached) if cached else None)
+
+
+def _cache_store(key: _CacheKey, metadata: dict[str, Any] | None) -> None:
+    with _cache_lock:
+        _cache[key] = dict(metadata) if metadata else None
+        _cache.move_to_end(key)
+        while len(_cache) > _MAX_CACHE_ENTRIES:
+            _cache.popitem(last=False)
+
+
+def _parse_and_cache(key: _CacheKey, path: str) -> None:
+    metadata: dict[str, Any] | None = None
+    transient_error = False
+    try:
+        with open(path, "rb") as fh:
+            metadata = _parse_pkg(fh, int(key[1]))
+    except (OSError, ValueError, struct.error):
+        # Storage hiccup: do not remember the failure, a later page view retries.
+        transient_error = True
+    except Exception:
+        logger.exception("pkg header parse failed")
+        transient_error = True
+    if not _metadata_is_useful(metadata):
+        metadata = None
+    if not transient_error:
+        _cache_store(key, metadata)
+
+
+def _worker_loop() -> None:
+    while True:
+        key, path = _worker_queue.get()
+        try:
+            _parse_and_cache(key, path)
+        finally:
+            with _pending_lock:
+                event = _pending.pop(key, None)
+            if event is not None:
+                event.set()
+            _worker_queue.task_done()
+
+
+def _ensure_worker() -> None:
+    global _worker_started
+    if _worker_started:
+        return
+    with _worker_lock:
+        if _worker_started:
+            return
+        threading.Thread(target=_worker_loop, name="cloud-pkg-metadata", daemon=True).start()
+        _worker_started = True
+
+
 def read_pkg_metadata(path: str) -> dict[str, Any] | None:
-    """Return readable PS4/PS5 PKG metadata for ``path`` (cached per inode)."""
+    """Parse ``path`` synchronously and cache the result per size/mtime."""
     if not str(path or "").lower().endswith(_SUPPORTED_EXTENSION):
         return None
     try:
         stat = os.stat(path)
     except OSError:
         return None
-    key = (os.path.realpath(path), int(stat.st_size), int(stat.st_mtime_ns))
-    with _cache_lock:
-        if key in _cache:
-            _cache.move_to_end(key)
-            cached = _cache[key]
-            return dict(cached) if cached else None
+    key = _cache_key(path, stat)
+    found, cached = _cache_lookup(key)
+    if found:
+        return cached
     metadata: dict[str, Any] | None
     try:
         with open(path, "rb") as fh:
@@ -468,11 +548,42 @@ def read_pkg_metadata(path: str) -> dict[str, Any] | None:
         return None
     if not _metadata_is_useful(metadata):
         metadata = None
-    with _cache_lock:
-        _cache[key] = dict(metadata) if metadata else None
-        while len(_cache) > _MAX_CACHE_ENTRIES:
-            _cache.popitem(last=False)
+    _cache_store(key, metadata)
     return dict(metadata) if metadata else None
+
+
+def get_pkg_metadata(path: str, *, wait_seconds: float = DEFAULT_WAIT_SECONDS) -> dict[str, Any] | None:
+    """Return PKG metadata without ever letting a stalled FUSE read block the page.
+
+    A cache miss schedules the parse on a single background worker and waits
+    at most ``wait_seconds``. If the read is still in flight (or stuck), None
+    is returned; the next request gets the cached result once it completes.
+    """
+    if not str(path or "").lower().endswith(_SUPPORTED_EXTENSION):
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    key = _cache_key(path, stat)
+    found, cached = _cache_lookup(key)
+    if found:
+        return cached
+    _ensure_worker()
+    with _pending_lock:
+        event = _pending.get(key)
+        if event is None:
+            event = threading.Event()
+            _pending[key] = event
+            try:
+                _worker_queue.put_nowait((key, path))
+            except queue.Full:
+                _pending.pop(key, None)
+                return None
+    if wait_seconds > 0:
+        event.wait(wait_seconds)
+    found, cached = _cache_lookup(key)
+    return cached if found else None
 
 
 def clear_pkg_cache() -> None:
