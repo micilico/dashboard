@@ -3570,3 +3570,286 @@ class TestGofileImport:
         assert "file='random.bin'" in speed[0]
         assert "speed=" in speed[0] and "/s" in speed[0]
         assert any(message.startswith("gofile_import_done") for message in messages)
+
+
+class TestPkgShareHeader:
+    """Readable PS4/PS5 PKG header on public share pages."""
+
+    @staticmethod
+    def _sfo(fields):
+        import struct
+
+        entries, keys, data = [], b"", b""
+        for key, value in fields:
+            key_rel = len(keys)
+            keys += key.encode() + b"\x00"
+            if isinstance(value, int):
+                fmt, raw, dlen, dmax = 0x0404, struct.pack("<I", value), 4, 4
+            else:
+                raw = value.encode() + b"\x00"
+                fmt, dlen, dmax = 0x0204, len(raw), len(raw)
+            doff = len(data)
+            data += raw
+            entries.append((key_rel, fmt, dlen, dmax, doff))
+        key_off = 20 + 16 * len(entries)
+        data_off = key_off + len(keys)
+        header = b"\x00PSF" + struct.pack("<4I", 0x00000101, key_off, data_off, len(entries))
+        body = b"".join(struct.pack("<HHIII", *entry) for entry in entries)
+        return header + body + keys + data
+
+    @staticmethod
+    def _cnt(entries, *, pkg_type=1, content_id="EP0700-CUSA18880_00-ELDENRING000000"):
+        import struct
+
+        names = b"\x00"
+        name_offsets = {}
+        for entry in entries:
+            if entry.get("name"):
+                name_offsets[id(entry)] = len(names)
+                names += entry["name"].encode() + b"\x00"
+        specs = [{"id": 512, "data": names, "name_off": 0}]
+        specs += [
+            {"id": entry["id"], "data": entry.get("data") or b"", "name_off": name_offsets.get(id(entry), 0)}
+            for entry in entries
+        ]
+        count = len(specs)
+        table_offset = 0x500
+        nt_offset = table_offset + 32 * count
+        cursor = nt_offset + len(names)
+        header = bytearray(table_offset)
+        header[0:4] = b"\x7fCNT"
+        struct.pack_into(">I", header, 0x04, pkg_type)
+        struct.pack_into(">I", header, 0x10, count)
+        struct.pack_into(">H", header, 0x16, count)
+        struct.pack_into(">I", header, 0x18, table_offset)
+        encoded_id = content_id.encode()[:48]
+        header[0x40:0x40 + len(encoded_id)] = encoded_id
+        table = bytearray()
+        payload_cursor = cursor
+        for spec in specs:
+            if spec["id"] == 512:
+                spec["off"] = nt_offset
+            else:
+                spec["off"] = payload_cursor
+                payload_cursor += len(spec["data"])
+            table += struct.pack(">8I", spec["id"], spec["name_off"], 0, 0, spec["off"], len(spec["data"]), 0, 0)
+        payload = b"".join(spec["data"] for spec in specs if spec["id"] != 512)
+        return bytes(header) + bytes(table) + names + payload
+
+    @staticmethod
+    def _wrap(cnt, magic=b"\x7fFIH", signed=0):
+        import struct
+
+        prefix = bytearray(0x100)
+        prefix[0:4] = magic
+        prefix[5] = signed
+        struct.pack_into("<Q", prefix, 0x58 if magic == b"\x7fFIH" else 0x30, len(prefix))
+        return bytes(prefix) + cnt
+
+    def _ps4_pkg(self):
+        sfo = self._sfo([
+            ("TITLE", "Elden Ring"),
+            ("TITLE_ID", "CUSA18880"),
+            ("CONTENT_ID", "EP0700-CUSA18880_00-ELDENRING000000"),
+            ("CATEGORY", "gd"),
+            ("VERSION", "01.00"),
+            ("APP_VER", "01.10"),
+            ("SYSTEM_VER", 0x05050000),
+            ("SDK_VER", 0x05050000),
+            ("PUBTOOLINFO", "c_date=20220220,sdk_ver=05050000"),
+        ])
+        return self._cnt([{"id": 4096, "name": "param.sfo", "data": sfo}])
+
+    def _ps5_meta(self, title="Astro Bot"):
+        import json
+
+        return json.dumps({
+            "applicationCategoryType": 0,
+            "applicationDrmType": "standard",
+            "contentId": "UP9000-PPSA01234_00-ABCDEFGHIJKLMNOP",
+            "contentVersion": "01.000.000",
+            "masterVersion": "01.000.000",
+            "titleId": "PPSA01234",
+            "localizedParameters": {"defaultLanguage": "en-US", "en-US": {"titleName": title}},
+            "requiredSystemSoftwareVersion": "0x0250000000000000",
+            "sdkVersion": "0x0900000000000000",
+        }).encode()
+
+    def test_ps4_pkg_header_is_readable(self, tmp_path):
+        from cloud_panel.services.pkg import clear_pkg_cache, read_pkg_metadata
+
+        clear_pkg_cache()
+        path = tmp_path / "Elden.Ring.PS4.pkg"
+        path.write_bytes(self._ps4_pkg())
+
+        meta = read_pkg_metadata(str(path))
+
+        assert meta["platform"] == "PS4"
+        assert meta["package"] == "FPKG (fake)"
+        assert meta["title"] == "Elden Ring"
+        assert meta["title_id"] == "CUSA18880"
+        rows = dict(meta["rows"])
+        assert rows["Title ID"] == "CUSA18880"
+        assert rows["Content ID"] == "EP0700-CUSA18880_00-ELDENRING000000"
+        assert rows["Région"] == "Europe"
+        assert rows["Type"] == "Jeu de base"
+        assert rows["Version"] == "01.00"
+        assert rows["Système min."] == "5.05"
+        assert rows["SDK"] == "5.05"
+
+    def test_ps4_update_shows_patch_version_and_base(self, tmp_path):
+        from cloud_panel.services.pkg import clear_pkg_cache, read_pkg_metadata
+
+        clear_pkg_cache()
+        sfo = self._sfo([
+            ("TITLE", "Elden Ring"),
+            ("TITLE_ID", "CUSA18880"),
+            ("CONTENT_ID", "EP0700-CUSA18880_00-ELDENRING000000"),
+            ("CATEGORY", "gp"),
+            ("VERSION", "01.00"),
+            ("APP_VER", "01.10"),
+        ])
+        path = tmp_path / "patch.pkg"
+        path.write_bytes(self._cnt([{"id": 4096, "name": "param.sfo", "data": sfo}], pkg_type=0x80000001))
+
+        meta = read_pkg_metadata(str(path))
+
+        rows = dict(meta["rows"])
+        assert meta["package"] == "OFC (officiel)"
+        assert rows["Type"] == "Mise à jour"
+        assert rows["Version"] == "01.10"
+        assert rows["Version de base"] == "01.00"
+
+    def test_ps5_fih_and_backport_headers_are_readable(self, tmp_path):
+        from cloud_panel.services.pkg import clear_pkg_cache, read_pkg_metadata
+
+        clear_pkg_cache()
+        cnt = self._cnt(
+            [{"id": 8192, "name": "param.json", "data": self._ps5_meta()}],
+            content_id="UP9000-PPSA01234_00-ABCDEFGHIJKLMNOP",
+        )
+        fih_path = tmp_path / "Astro.Bot.PS5.pkg"
+        fih_path.write_bytes(self._wrap(cnt, magic=b"\x7fFIH", signed=0))
+        meta = read_pkg_metadata(str(fih_path))
+        assert meta["platform"] == "PS5"
+        assert meta["package"] == "FPKG (fake)"
+        assert meta["title"] == "Astro Bot"
+        rows = dict(meta["rows"])
+        assert rows["Title ID"] == "PPSA01234"
+        assert rows["Content ID"] == "UP9000-PPSA01234_00-ABCDEFGHIJKLMNOP"
+        assert rows["Région"] == "Amériques"
+        assert rows["Version"] == "01.000.000"
+        assert rows["Système min."] == "2.50"
+        assert rows["SDK"] == "9.00"
+        assert rows["DRM"] == "Standard"
+
+        lih_path = tmp_path / "Astro.Bot.Backport.pkg"
+        lih_path.write_bytes(self._wrap(cnt, magic=b"\x7fLIH"))
+        backport = read_pkg_metadata(str(lih_path))
+        assert backport["package"] == "Backport (LIH)"
+        assert dict(backport["rows"])["Title ID"] == "PPSA01234"
+
+    def test_retail_ps5_and_non_pkg_files_stay_harmless(self, tmp_path):
+        from cloud_panel.services.pkg import clear_pkg_cache, read_pkg_metadata
+
+        clear_pkg_cache()
+        retail = tmp_path / "retail.pkg"
+        retail.write_bytes(self._wrap(b"\x00" * 200, magic=b"\x7fFIH", signed=0x80))
+        meta = read_pkg_metadata(str(retail))
+        assert meta["platform"] == "PS5"
+        assert meta["package"] == "Retail (chiffré)"
+        assert meta["rows"] == [("Paquet", "Retail (chiffré)")]
+
+        garbage = tmp_path / "garbage.pkg"
+        garbage.write_bytes(b"not a package" * 200)
+        assert read_pkg_metadata(str(garbage)) is None
+        assert read_pkg_metadata(str(tmp_path / "missing.pkg")) is None
+        text = tmp_path / "notes.txt"
+        text.write_bytes(self._ps4_pkg())
+        assert read_pkg_metadata(str(text)) is None
+
+    def test_pkg_metadata_is_cached_until_file_changes(self, tmp_path, monkeypatch):
+        import cloud_panel.services.pkg as pkg
+
+        pkg.clear_pkg_cache()
+        calls = []
+        original = pkg._parse_pkg
+
+        def counting_parse(fh, size):
+            calls.append(size)
+            return original(fh, size)
+
+        monkeypatch.setattr(pkg, "_parse_pkg", counting_parse)
+        path = tmp_path / "game.pkg"
+        path.write_bytes(self._ps4_pkg())
+
+        assert pkg.read_pkg_metadata(str(path))["title"] == "Elden Ring"
+        assert pkg.read_pkg_metadata(str(path))["title"] == "Elden Ring"
+        assert len(calls) == 1
+
+        path.write_bytes(self._ps4_pkg() + b"\x00")
+        assert pkg.read_pkg_metadata(str(path))["title"] == "Elden Ring"
+        assert len(calls) == 2
+
+    def test_download_page_renders_escaped_pkg_block(self):
+        from cloud_panel.routes.share import _download_page, _get_file_category
+
+        assert _get_file_category("Elden.Ring.PS4.pkg") == "package"
+        meta = {
+            "platform": "PS4",
+            "package": "FPKG (fake)",
+            "title": "Elden <Ring> & Co",
+            "rows": [("Title ID", "CUSA18880"), ("Région", "Europe")],
+        }
+        page = _download_page(
+            "Elden.Ring.PS4.pkg", "60.0 GB", "package", "Paquet PS4", 3, "", "/cloud-panel/download/tok?dl=1",
+            pkg_meta=meta,
+        )
+        assert 'class="pkg-block"' in page
+        assert "Elden &lt;Ring&gt; &amp; Co" in page
+        assert "Elden <Ring>" not in page
+        assert 'class="pkg-badge">PS4 · FPKG (fake)</span>' in page
+        assert ">Title ID</div>" in page and ">CUSA18880</div>" in page
+        assert ">Région</div>" in page and ">Europe</div>" in page
+        plain = _download_page("movie.mkv", "1.0 GB", "video", "Video", 0, "", "/dl")
+        assert "pkg-block" not in plain
+
+    def test_public_share_page_shows_pkg_header(self, tmp_path, monkeypatch):
+        import importlib
+        import cloud_panel.models
+        import cloud_panel.services.share
+        import cloud_panel.routes.share
+        import cloud_panel.main
+        from fastapi.testclient import TestClient
+
+        monkeypatch.setattr("cloud_panel.config.DB_PATH", Path(tmp_path) / "test.db")
+        monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(tmp_path))
+        importlib.reload(cloud_panel.models)
+        importlib.reload(cloud_panel.services.share)
+        importlib.reload(cloud_panel.routes.share)
+        importlib.reload(cloud_panel.main)
+
+        (tmp_path / "Elden.Ring.PS4.pkg").write_bytes(self._ps4_pkg())
+        cloud_panel.models._get_conn()
+        token = "pkg_" + secrets.token_hex(6)
+        cloud_panel.models.create_share_link(
+            path="Elden.Ring.PS4.pkg",
+            filename="Elden.Ring.PS4.pkg",
+            is_dir=False,
+            size_bytes=(tmp_path / "Elden.Ring.PS4.pkg").stat().st_size,
+            token=token,
+            password_hash=None,
+            expiry_days=7,
+        )
+        client = TestClient(cloud_panel.main.app)
+        response = client.get(f"/cloud-panel/download/{token}")
+
+        assert response.status_code == 200
+        body = response.text
+        assert 'class="pkg-block"' in body
+        assert "Elden Ring" in body
+        assert "CUSA18880" in body
+        assert "PS4 · FPKG (fake)" in body
+        assert "Paquet PS4" in body
+        assert "Télécharger le fichier" in body
+        assert response.headers.get("cache-control") == "no-store"

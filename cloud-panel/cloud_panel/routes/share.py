@@ -12,12 +12,14 @@ from typing import Optional
 from urllib.parse import quote, urlencode
 from fastapi import APIRouter, Depends, HTTPException, Request, Form, Path as FPath, Query
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from common import error_detail
 from common.shell import BRAND_MARK_SVG
 
 from ..config import MOUNT_PATH, PUBLIC_PREFIX, SHARE_MAX_EXPIRY_DAYS, SHARE_PASSWORD_COOKIE_SECONDS
 from ..file_response import StreamingFileResponse
+from ..services.pkg import read_pkg_metadata
 from ..services.share import (
     create_file_share_link,
     create_folder_share_link,
@@ -105,6 +107,8 @@ def _get_file_category(filename: str) -> str:
         return "pdf"
     if ext in ("zip", "rar", "7z", "tar", "gz", "bz2", "xz"):
         return "archive"
+    if ext in ("pkg",):
+        return "package"
     return "file"
 
 
@@ -123,6 +127,7 @@ _ICONS = {
     "image": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="2"/><path d="M4 16l4-4 3 3 3-4 6 5"/></svg>""",
     "pdf": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/><path d="M15 3v4h4"/></svg>""",
     "archive": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M5 8.5h14M5 8.5A2 2 0 0 1 3 6.5v-2A2 2 0 0 1 5 2.5h14a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2M5 8.5v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-9"/></svg>""",
+    "package": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 3.5 20 7.5v9L12 20.5 4 16.5v-9z"/><path d="M4 7.5 12 11.5l8-4M12 11.5v9"/></svg>""",
     "file": """<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M7.75 3.75h4.5l6 6v10.5a1 1 0 0 1-1 1H7.75a1 1 0 0 1-1-1V4.75a1 1 0 0 1 1-1z"/><path d="M12.25 3.75v6h6"/></svg>""",
 }
 
@@ -203,10 +208,48 @@ _DOWNLOAD_BODY = """<div class="logo">""" + _SLICE_LOGO + """</div>
 {expires_row}
 <div class="mi"><div class="mi-lbl">Type</div><div class="mi-val">{file_type}</div></div>
 </div>
+{pkg_block}
 <a href="{dl_url}" class="btn"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 18.25h14"/></svg>Télécharger le fichier</a>
 <div class="ft">Cloud &middot; Lien sécurisé</div>"""
 
-def _download_page(filename: str, size: str, category: str, file_type: str, download_count: int, expires: str, dl_url: str) -> str:
+def _pkg_block(pkg_meta: Optional[dict]) -> str:
+    """Readable PS4/PS5 PKG header cards, or '' when nothing was parsed."""
+    if not isinstance(pkg_meta, dict):
+        return ""
+    rows = [
+        (str(label), str(value))
+        for label, value in (pkg_meta.get("rows") or [])
+        if label and value
+    ]
+    title = str(pkg_meta.get("title") or "").strip()
+    badge = " · ".join(
+        part for part in (str(pkg_meta.get("platform") or "").strip(), str(pkg_meta.get("package") or "").strip()) if part
+    )
+    if not rows and not title:
+        return ""
+    cards = "".join(
+        '<div class="mi"><div class="mi-lbl">' + html.escape(label) + '</div><div class="mi-val">'
+        + html.escape(value) + "</div></div>"
+        for label, value in rows
+    )
+    head = (
+        ('<span class="pkg-badge">' + html.escape(badge) + "</span>" if badge else "")
+        + ('<h2 class="pkg-title">' + html.escape(title) + "</h2>" if title else "")
+    )
+    grid = '<div class="meta-grid pkg-grid">' + cards + "</div>" if cards else ""
+    return '<div class="pkg-block">' + (f'<div class="pkg-head">{head}</div>' if head else "") + grid + "</div>"
+
+
+def _download_page(
+    filename: str,
+    size: str,
+    category: str,
+    file_type: str,
+    download_count: int,
+    expires: str,
+    dl_url: str,
+    pkg_meta: Optional[dict] = None,
+) -> str:
     icon_svg = _ICONS.get(category, _ICONS["file"])
     if expires:
         expires_row = '<div class="mi"><div class="mi-lbl">Expire le</div><div class="mi-val">' + expires + "</div></div>"
@@ -218,7 +261,8 @@ def _download_page(filename: str, size: str, category: str, file_type: str, down
         + _DOWNLOAD_BODY.format(
             category=category, icon=icon_svg, filename=html.escape(filename),
             size=size, dl_count=str(download_count),
-            expires_row=expires_row, file_type=file_type,
+            expires_row=expires_row, file_type=html.escape(file_type),
+            pkg_block=_pkg_block(pkg_meta),
             dl_url=html.escape(dl_url, quote=True),
         )
         + "</section>",
@@ -653,8 +697,13 @@ async def download_share(
         size_formatted = _format_size(os.path.getsize(file_path))
         category = _get_file_category(filename)
 
-        mapping = {"video": "Video", "audio": "Audio", "image": "Image", "pdf": "Document PDF", "archive": "Archive"}
+        mapping = {"video": "Video", "audio": "Audio", "image": "Image", "pdf": "Document PDF", "archive": "Archive", "package": "Paquet PlayStation"}
         file_type = mapping.get(category, "Fichier")
+        pkg_meta = None
+        if category == "package":
+            pkg_meta = await run_in_threadpool(read_pkg_metadata, file_path)
+            if pkg_meta and pkg_meta.get("platform") in {"PS4", "PS5"}:
+                file_type = f"Paquet {pkg_meta['platform']}"
 
         download_count = link.get("download_count", 0)
         expires_at = link.get("expires_at")
@@ -664,7 +713,9 @@ async def download_share(
 
         dl_url = _public_download_path(token) + "?dl=1"
 
-        page = _download_page(filename, size_formatted, category, file_type, download_count, expires_str, dl_url)
+        page = _download_page(
+            filename, size_formatted, category, file_type, download_count, expires_str, dl_url, pkg_meta=pkg_meta
+        )
         return HTMLResponse(content=page, headers={"Cache-Control": "no-store"})
     except ValueError:
         return _share_error(

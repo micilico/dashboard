@@ -109,6 +109,16 @@ transit et la tâche se termine en « à vérifier ». La tâche d'arrière-plan
 se configure avec les variables `CLOUD_PANEL_GOFILE_*` de
 `cloud-panel/.env.example`.
 
+### En-tête lisible des paquets PlayStation (`.pkg`)
+
+Quand un fichier `.pkg` (PS4 ou PS5) est partagé depuis Cloud Panel, la page
+publique du lien lit uniquement quelques kilo-octets de l'en-tête du paquet
+(CNT/FIH ou LIH) et du `param.sfo` / `param.json` intégré, sans jamais lire ni
+déchiffrer le fichier complet. Elle affiche ensuite un bloc lisible avec le
+titre, le Title ID, le Content ID, la région, le type, la version, le système
+minimum, le SDK et la nature du paquet (FPKG, OFC ou backport). Les paquets
+retail chiffrés n'exposent que leur nature.
+
 ## Développement et qualité
 
 ```bash
