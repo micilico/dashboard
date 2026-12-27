@@ -151,14 +151,16 @@ bypass the VFS cache entirely.
 Large Cloud Panel downloads no longer read through the shared FUSE mount at
 all: Cloud Panel keeps a pool of local `rclone serve http` daemons
 (`CLOUD_PANEL_RCLONE_STREAM_STREAMS`, default 8, one persistent SSH connection
-each), fetches fixed-size blocks concurrently with HTTP Range requests
-(`CLOUD_PANEL_RCLONE_STREAM_BLOCK_BYTES`, default 8 MiB) and sends them in
-order. This bypasses the single-SFTP-connection ceiling (~10-20 Mo/s) and
-reached ~40 Mo/s cold in testing; concurrent downloads scale up to the ~48
-Mo/s aggregate cap. Fallback order if the pool fails before the first byte:
-one `rclone cat` process (`CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE`, default
-32M) then the local FUSE read. Tune with `CLOUD_PANEL_RCLONE_STREAM_ENABLED`
-and `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES` (default 16 MiB; smaller files/ranges
+each) and proxies each download as a single HTTP Range request to one daemon
+chosen round-robin; concurrent downloads spread across the pool. Measured on
+the VPS: one daemon served a 256 MiB range at ~46 Mo/s with 0.14 s TTFB, two
+daemons in parallel ~45 Mo/s aggregate. Small 8 MiB block requests per daemon
+were slower (~25 Mo/s) because each request pays ~0.7-1 s of VFS/SFTP open
+latency, hence one ranged request per download. Fallback order if the pool
+fails before the first byte: one `rclone cat` process
+(`CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE`, default 32M) then the local FUSE
+read. Tune with `CLOUD_PANEL_RCLONE_STREAM_ENABLED` and
+`CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES` (default 16 MiB; smaller files/ranges
 keep the FUSE path).
 
 For backends without change notifications (SFTP ignores `poll-interval`),

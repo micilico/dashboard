@@ -1,9 +1,9 @@
-"""Local `rclone serve http` daemon pool for parallel ranged downloads.
+"""Local `rclone serve http` daemon pool for direct downloads.
 
-A single SFTP connection tops out around 10-20 Mo/s, while several separate
-connections scale to ~40 Mo/s. Each daemon owns one persistent SSH connection;
-the streaming response fetches fixed-size blocks from the daemons in parallel
-and sends them in order.
+Reading through the FUSE mount or a single `rclone cat` process caps around
+10-20 Mo/s. Each local daemon owns one persistent SSH connection and serves a
+whole ranged HTTP request at ~40 Mo/s; concurrent downloads are spread across
+the daemons round-robin.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ class RcloneHttpPool:
         self._lock = asyncio.Lock()
         self._daemons: list[_Daemon] = []
         self._client: httpx.AsyncClient | None = None
+        self._rr = 0
 
     def _enabled(self) -> bool:
         return bool(
@@ -116,28 +117,32 @@ class RcloneHttpPool:
                     self._daemons[index] = daemon or _Daemon()
             return [daemon.url for daemon in self._daemons if daemon.url]
 
-    async def url_for(self, index: int) -> str:
+    async def next_url(self) -> str:
         urls = await self.ensure()
         if not urls:
             return ""
-        return urls[index % len(urls)]
+        url = urls[self._rr % len(urls)]
+        self._rr += 1
+        return url
 
-    async def restart(self, index: int) -> None:
-        if not self._enabled():
+    async def restart_url(self, url: str) -> None:
+        if not self._enabled() or not url:
             return
         async with self._lock:
-            if index < len(self._daemons):
-                proc = self._daemons[index].proc
-                if proc is not None and proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        await proc.wait()
-                    except Exception:
-                        pass
-                self._daemons[index] = _Daemon()
+            for index, daemon in enumerate(self._daemons):
+                if daemon.url == url:
+                    proc = daemon.proc
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await proc.wait()
+                        except Exception:
+                            pass
+                    self._daemons[index] = _Daemon()
+                    break
         await self.ensure()
 
     def client(self) -> httpx.AsyncClient:
@@ -155,32 +160,3 @@ class RcloneHttpPool:
 
 
 pool = RcloneHttpPool()
-
-
-async def fetch_block(url: str, url_path: str, start: int, end: int) -> bytes:
-    """Fetch one inclusive byte range from a local rclone HTTP daemon."""
-    length = end - start + 1
-    if start < 0 or length <= 0:
-        raise ValueError("invalid range")
-    async with pool.client().stream(
-        "GET",
-        url + url_path,
-        headers={"Range": f"bytes={start}-{end}"},
-    ) as response:
-        if response.status_code not in (200, 206):
-            raise RuntimeError(f"http_status={response.status_code}")
-        if response.status_code == 200 and start != 0:
-            raise RuntimeError("server ignored Range")
-        buffer = bytearray()
-        async for chunk in response.aiter_bytes():
-            if len(buffer) + len(chunk) > length:
-                need = length - len(buffer)
-                if need > 0:
-                    buffer.extend(chunk[:need])
-                break
-            buffer.extend(chunk)
-            if len(buffer) >= length:
-                break
-        if len(buffer) != length:
-            raise RuntimeError(f"short_read {len(buffer)}/{length}")
-        return bytes(buffer)
