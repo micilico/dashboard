@@ -27,7 +27,7 @@ Caddy (reverse proxy, basic_auth, HTTPS)
 ### Flux réseau
 
 - **autossh** : tunnel SSH persistant du VPS vers ultra.cc, exposant `127.0.0.1:16141` (qBittorrent) et `127.0.0.1:16124` (Prowlarr).
-- **rclone** : montage FUSE `/mnt/ultra-media` avec `--rc` sur `127.0.0.1:5572`.
+- **rclone** : montage FUSE `/mnt/ultra-media` avec `--rc` sur `172.17.0.1:5572` (pont Docker, voir `rclone/override.conf`).
 - Homepage (bridge Docker) accède aux services via `host.docker.internal`.
 - torrent-panel et prowlarr-panel (host network) accèdent aux tunnels via `127.0.0.1`.
 
