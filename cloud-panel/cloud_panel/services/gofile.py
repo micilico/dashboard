@@ -1061,7 +1061,16 @@ class GofileClient:
         temporary = f"{final}.part"
         parallel = self._parallel_plan(item)
         if parallel is not None and not self._supports_range(item, headers):
+            logger.info("gofile_parallel_disabled file=%r reason=range_unsupported", item.name)
             parallel = None
+        elif parallel is not None:
+            logger.info(
+                "gofile_parallel file=%r streams=%d chunk=%s queue=%d",
+                item.name,
+                parallel[0],
+                _format_bytes(parallel[1]),
+                parallel[2],
+            )
         attempts = 3 if parallel is None else 1
 
         for attempt in range(attempts):
