@@ -132,19 +132,24 @@ FLUIDITY_SCREENSHOTS=1 FLUIDITY_WIDTHS=1600,1440,1024,768,375 \
 
 The production mount (`rclone/override.conf`) uses rclone v1.76.1
 (`/home/debian/bin/rclone-1.76.1`), `--dir-cache-time 15m`,
-`--vfs-cache-mode full` with `--cache-dir /dev/shm/rclone` capped at 2G
-(tmpfs), `--vfs-read-chunk-size 16M`, `--vfs-read-chunk-size-limit 128M`,
-`--vfs-read-ahead 128M`, `--vfs-read-chunk-streams 4`, `--buffer-size 32M`,
+`--vfs-cache-mode writes`, `--cache-dir /dev/shm/rclone` capped at 2G,
+`--vfs-read-chunk-size 16M`, `--vfs-read-chunk-streams 4`, `--buffer-size 32M`,
 and the rc listener on the Docker bridge (`172.17.0.1:5572`). The dashboard
 uses targeted `vfs/refresh` for the directories it changes. Do not restart
 rclone on a schedule, and never remove the rc flags.
 
-Why: writing the old VFS cache to `/dev/sda1` stalled 58-169 s from the first
-MiB, while uncached SFTP reads in `--vfs-cache-mode writes` topped out around
-10-17 Mo/s. With the cache on tmpfs and four read chunk streams, a cold 128
-MiB range measured ~40 Mo/s and a re-read >500 Mo/s; `/dev/shm` has 3.8G on
-the 8G VPS. Keep `--vfs-cache-max-size` bounded: open files cannot be evicted,
-and Gofile imports must keep using `rclone rcat` so they bypass the VFS cache.
+Why `writes` and not `full` on tmpfs: the old cache on `/dev/sda1` stalled
+58-169 s from the first MiB written, while uncached SFTP reads topped out
+around 10-17 Mo/s per stream. With rclone v1.76.1,
+`--vfs-read-chunk-streams 4` reads four 16M chunks in parallel over SFTP and
+measured ~40 Mo/s cold without any read cache. `--vfs-cache-mode full` must
+not be used here: it downloads whole files into the cache (4 Go for a single
+film), open files cannot be evicted and `--vfs-cache-max-size 2G` is not enough
+to stop `/dev/shm` (3.8G on the 8G VPS) from filling during concurrent
+downloads, producing `no space left on device` errors, stalls and 50-169 s
+time-to-first-byte. The tmpfs cache is therefore kept only for files opened
+for writing through the mount; Gofile imports keep using `rclone rcat` so they
+bypass the VFS cache entirely.
 
 For backends without change notifications (SFTP ignores `poll-interval`),
 externally created or moved files may remain invisible for up to the
