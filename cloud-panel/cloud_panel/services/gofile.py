@@ -870,17 +870,17 @@ class GofileClient:
 
     @staticmethod
     def _parallel_plan(item: GofileFile) -> tuple[int, int, int] | None:
-        """Return (streams, chunk size, queue depth) when parallel makes sense."""
+        """Return (streams, block size, window) when parallel makes sense."""
         streams = config.GOFILE_PARALLEL_STREAMS
         if streams <= 1 or item.size < config.GOFILE_PARALLEL_MIN_BYTES:
             return None
-        chunk_size = config.GOFILE_PARALLEL_CHUNK_SIZE
-        queue_chunks = config.GOFILE_PARALLEL_QUEUE_CHUNKS
-        min_segment = max(chunk_size * 2, 1)
-        usable = min(streams, max(1, item.size // min_segment))
+        block_size = config.GOFILE_PARALLEL_CHUNK_SIZE
+        blocks = max(1, (item.size + block_size - 1) // block_size)
+        usable = min(streams, blocks)
         if usable <= 1:
             return None
-        return usable, chunk_size, queue_chunks
+        window = max(usable, min(config.GOFILE_PARALLEL_QUEUE_CHUNKS, blocks))
+        return usable, block_size, window
 
     def _ranged_download(
         self,
@@ -889,152 +889,182 @@ class GofileClient:
         headers: dict[str, str],
         *,
         streams: int,
-        chunk_size: int,
-        queue_chunks: int,
+        block_size: int,
+        window: int,
         on_chunk: Callable[[int], None] | None,
         cancelled: Callable[[], bool] | None,
     ) -> None:
-        """Fetch byte ranges in parallel and write them in order to the writer.
+        """Fetch fixed-size blocks in parallel and write them in order.
 
-        Each worker streams its own Range request into a small bounded queue,
-        so memory is capped at ``streams x chunk_size x queue_chunks`` and a
-        slow SFTP upload naturally pauses the HTTP readers.
+        Workers claim the next block index, fetch its Range into memory and
+        publish it; the consumer writes blocks 0, 1, 2... to the rclone stdin.
+        At most ``window`` claimed-but-unwritten blocks plus one in-progress
+        block per worker stay in memory, and the window semaphore pauses the
+        readers when the upload is slower than the downloads.
         """
         total = item.size
-        segment = total // streams
-        sections: list[tuple[int, int]] = []
-        start = 0
-        for index in range(streams):
-            end = total if index == streams - 1 else start + segment
-            sections.append((start, end))
-            start = end
-        queues: list[queue.Queue[bytes | None]] = [
-            queue.Queue(maxsize=queue_chunks) for _ in range(streams)
-        ]
+        block_count = (total + block_size - 1) // block_size
         stop = threading.Event()
-        lock = threading.Lock()
-        errors: list[BaseException | None] = [None] * streams
+        cond = threading.Condition()
+        ready: dict[int, bytes] = {}
+        errors: list[BaseException] = []
+        claims = {"next": 0}
+        slots = threading.Semaphore(window)
 
         def stopped() -> bool:
             return stop.is_set() or (cancelled is not None and cancelled())
 
-        def put(q: queue.Queue[bytes | None], value: bytes | None) -> bool:
-            while not stop.is_set():
-                try:
-                    q.put(value, timeout=0.25)
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        def worker(index: int, first: int, last: int, q: queue.Queue[bytes | None]) -> None:
-            offset = first
+        def fetch_block(start: int, end: int) -> bytes | None:
+            buffer = bytearray()
+            offset = start
             attempt = 0
-            try:
-                while offset < last and not stopped():
-                    range_headers = {**headers, "Range": f"bytes={offset}-{last - 1}"}
-                    try:
-                        with self._client.stream("GET", item.link, headers=range_headers) as response:
-                            if response.status_code == 200:
-                                raise GofileError(
-                                    "gofile_range_unsupported",
-                                    "Gofile a ignoré le téléchargement segmenté.",
-                                    "Réessayer ; si cela persiste, désactiver CLOUD_PANEL_GOFILE_PARALLEL_STREAMS",
-                                )
-                            if response.status_code != 206:
-                                retryable = response.status_code in {429, 500, 502, 503, 504}
-                                raise GofileError(
-                                    "gofile_file_unavailable" if not retryable else "gofile_unavailable",
-                                    (
-                                        f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
-                                        if not retryable
-                                        else "Gofile est temporairement indisponible."
-                                    ),
-                                    "Réessayer plus tard",
-                                )
-                            content_type = response.headers.get("content-type", "").lower()
-                            if content_type.startswith("text/html"):
-                                raise GofileError(
-                                    "gofile_file_unavailable",
-                                    f"Le lien de téléchargement de « {item.name} » a expiré.",
-                                    "Réessayer",
-                                )
-                            for chunk in response.iter_raw(chunk_size):
-                                if not chunk:
-                                    continue
-                                if stopped():
-                                    return
-                                remaining = last - offset
-                                if len(chunk) > remaining:
-                                    chunk = chunk[:remaining]
-                                offset += len(chunk)
-                                attempt = 0
-                                if not put(q, chunk):
-                                    return
-                                if offset >= last:
-                                    break
-                        if offset < last:
-                            # Short read: retry from the first missing byte.
-                            attempt += 1
-                            if attempt >= 3:
-                                raise GofileError(
-                                    "gofile_download_failed",
-                                    f"Téléchargement de « {item.name} » impossible.",
-                                    "Réessayer plus tard",
-                                )
-                    except GofileError:
-                        raise
-                    except (httpx.HTTPError, OSError) as exc:
+            while offset < end:
+                if stopped():
+                    return None
+                range_headers = {**headers, "Range": f"bytes={offset}-{end - 1}"}
+                try:
+                    with self._client.stream("GET", item.link, headers=range_headers) as response:
+                        if response.status_code == 200:
+                            raise GofileError(
+                                "gofile_range_unsupported",
+                                "Gofile a ignoré le téléchargement segmenté.",
+                                "Réessayer ; si cela persiste, désactiver CLOUD_PANEL_GOFILE_PARALLEL_STREAMS",
+                            )
+                        if response.status_code != 206:
+                            retryable = response.status_code in {429, 500, 502, 503, 504}
+                            raise GofileError(
+                                "gofile_file_unavailable" if not retryable else "gofile_unavailable",
+                                (
+                                    f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
+                                    if not retryable
+                                    else "Gofile est temporairement indisponible."
+                                ),
+                                "Réessayer plus tard",
+                            )
+                        content_type = response.headers.get("content-type", "").lower()
+                        if content_type.startswith("text/html"):
+                            raise GofileError(
+                                "gofile_file_unavailable",
+                                f"Le lien de téléchargement de « {item.name} » a expiré.",
+                                "Réessayer",
+                            )
+                        for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
+                            if not chunk:
+                                continue
+                            if stopped():
+                                return None
+                            remaining = end - offset
+                            if len(chunk) > remaining:
+                                chunk = chunk[:remaining]
+                            buffer += chunk
+                            offset += len(chunk)
+                            attempt = 0
+                            if offset >= end:
+                                break
+                    if offset < end:
+                        # Short read: resume from the first missing byte.
                         attempt += 1
                         if attempt >= 3:
                             raise GofileError(
                                 "gofile_download_failed",
                                 f"Téléchargement de « {item.name} » impossible.",
                                 "Réessayer plus tard",
-                            ) from exc
+                            )
                         if stop.wait(float(attempt)):
+                            return None
+                except GofileError:
+                    raise
+                except (httpx.HTTPError, OSError) as exc:
+                    attempt += 1
+                    if attempt >= 3:
+                        raise GofileError(
+                            "gofile_download_failed",
+                            f"Téléchargement de « {item.name} » impossible.",
+                            "Réessayer plus tard",
+                        ) from exc
+                    if stop.wait(float(attempt)):
+                        return None
+            return bytes(buffer)
+
+        def worker() -> None:
+            try:
+                while True:
+                    if not slots.acquire(timeout=0.25):
+                        if stopped():
                             return
+                        continue
+                    if stopped():
+                        slots.release()
+                        return
+                    with cond:
+                        index = claims["next"]
+                        if index >= block_count:
+                            slots.release()
+                            return
+                        claims["next"] = index + 1
+                    start = index * block_size
+                    end = min(total, start + block_size)
+                    try:
+                        data = fetch_block(start, end)
+                    except BaseException:
+                        slots.release()
+                        raise
+                    if data is None or len(data) != end - start:
+                        slots.release()
+                        if data is not None:
+                            with cond:
+                                errors.append(
+                                    GofileError(
+                                        "gofile_download_failed",
+                                        f"Téléchargement de « {item.name} » impossible.",
+                                        "Réessayer plus tard",
+                                    )
+                                )
+                                cond.notify_all()
+                        return
+                    with cond:
+                        ready[index] = data
+                        cond.notify_all()
             except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
-                with lock:
-                    if errors[index] is None:
-                        errors[index] = exc
-            finally:
-                put(q, None)
+                with cond:
+                    errors.append(exc)
+                    cond.notify_all()
 
         threads = [
-            threading.Thread(
-                target=worker,
-                args=(index, first, last, queues[index]),
-                name=f"gofile-range-{index}",
-                daemon=True,
-            )
-            for index, (first, last) in enumerate(sections)
+            threading.Thread(target=worker, name=f"gofile-range-{index}", daemon=True)
+            for index in range(streams)
         ]
         for thread in threads:
             thread.start()
         try:
-            for index, q in enumerate(queues):
-                while True:
-                    _raise_if_cancelled(cancelled)
-                    try:
-                        chunk = q.get(timeout=0.25)
-                    except queue.Empty:
-                        with lock:
-                            error = errors[index]
-                        if error is not None:
-                            raise error
+            for index in range(block_count):
+                with cond:
+                    while index not in ready and not errors and not stopped():
+                        _raise_if_cancelled(cancelled)
+                        cond.wait(timeout=0.25)
+                    if index not in ready:
+                        if errors:
+                            raise errors[0]
+                        _raise_if_cancelled(cancelled)
+                        if all(not thread.is_alive() for thread in threads):
+                            raise GofileError(
+                                "gofile_download_failed",
+                                f"Téléchargement de « {item.name} » impossible.",
+                                "Réessayer plus tard",
+                            )
                         continue
-                    if chunk is None:
-                        break
-                    writer.write(chunk)
-                    if on_chunk is not None:
-                        on_chunk(len(chunk))
-                with lock:
-                    error = errors[index]
-                if error is not None:
-                    raise error
+                    data = ready.pop(index)
+                writer.write(data)
+                if on_chunk is not None:
+                    on_chunk(len(data))
+                slots.release()
         finally:
             stop.set()
+            with cond:
+                cond.notify_all()
+            # Unblock workers waiting for a window slot.
+            for _ in range(window + streams):
+                slots.release()
             for thread in threads:
                 thread.join(timeout=2.0)
 
@@ -1065,7 +1095,7 @@ class GofileClient:
             parallel = None
         elif parallel is not None:
             logger.info(
-                "gofile_parallel file=%r streams=%d chunk=%s queue=%d",
+                "gofile_parallel file=%r streams=%d block=%s window=%d",
                 item.name,
                 parallel[0],
                 _format_bytes(parallel[1]),
@@ -1078,15 +1108,15 @@ class GofileClient:
             writer: _RcatWriter | None = None
             try:
                 if parallel is not None:
-                    streams, chunk_size, queue_chunks = parallel
+                    streams, block_size, window = parallel
                     writer = uploader.start_upload(temporary)
                     self._ranged_download(
                         item,
                         writer,
                         headers,
                         streams=streams,
-                        chunk_size=chunk_size,
-                        queue_chunks=queue_chunks,
+                        block_size=block_size,
+                        window=window,
                         on_chunk=on_chunk,
                         cancelled=cancelled,
                     )

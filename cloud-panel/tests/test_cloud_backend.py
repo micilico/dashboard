@@ -3721,7 +3721,8 @@ else:
         assert not (root / "gofile" / "CODE" / "data.bin.part").exists()
         assert sum(received) == len(payload)
         ranged = [header for header in seen if header and header != "bytes=0-0"]
-        assert sorted(ranged) == ["bytes=0-15", "bytes=16-31", "bytes=32-47", "bytes=48-63"]
+        expected = [f"bytes={start}-{start + 3}" for start in range(0, 64, 4)]
+        assert sorted(ranged) == sorted(expected)
         subs = [call[0] for call in self._rclone_calls(log)]
         assert "rcat" in subs and "moveto" in subs
 

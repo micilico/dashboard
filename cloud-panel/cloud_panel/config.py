@@ -137,14 +137,15 @@ GOFILE_LOG_INTERVAL_SECONDS = max(
 )
 # Parallel ranged download (rclone upload mode only): a single Gofile stream
 # tops out around 25 MB/s while the VPS link sustains ~45 MB/s. Several HTTP
-# Range connections feed an ordered writer with bounded in-memory buffers
-# (streams x chunk size x queue depth); 1 disables it.
+# Range connections fetch fixed-size blocks concurrently and an ordered
+# consumer writes them to rclone; at most `window` blocks (queue chunks) plus
+# one in-progress block per stream are held in memory. 1 stream disables it.
 GOFILE_PARALLEL_STREAMS = max(1, min(8, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_STREAMS", "4"))))
 GOFILE_PARALLEL_CHUNK_SIZE = max(
-    256 * 1024, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE", str(4 * 1024 * 1024)))
+    256 * 1024, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE", str(8 * 1024 * 1024)))
 )
 GOFILE_PARALLEL_QUEUE_CHUNKS = max(
-    1, min(32, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_QUEUE_CHUNKS", "4")))
+    1, min(64, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_QUEUE_CHUNKS", "8")))
 )
 # Files smaller than this keep the single-stream path (Range probe skipped).
 GOFILE_PARALLEL_MIN_BYTES = max(

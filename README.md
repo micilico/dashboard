@@ -124,11 +124,12 @@ Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
   (surchargeables depuis l'environnement ou le `.env` racine). Après
   l'upload, `vfs/refresh` est appelé sur l'API rc locale
   (`CLOUD_PANEL_RCLONE_RC_URL`) pour que le montage voie les fichiers avant
-  le rangement. Les gros fichiers servis en HTTP Range sont récupérés sur
-  plusieurs connexions parallèles (`CLOUD_PANEL_GOFILE_PARALLEL_STREAMS`,
-  défaut 4) réassemblées dans l'ordre vers un seul `rclone rcat`, avec des
-  tampons mémoire bornés — un seul flux Gofile plafonne vers 25 Mo/s alors
-  que le lien du VPS tient ~45 Mo/s.
+  le rangement. Les gros fichiers servis en HTTP Range sont récupérés en
+  blocs fixes (8 Mio par défaut) sur plusieurs connexions parallèles
+  (`CLOUD_PANEL_GOFILE_PARALLEL_STREAMS`, défaut 4) puis réécrits dans
+  l'ordre vers un seul `rclone rcat`, avec une fenêtre mémoire bornée — un
+  seul flux Gofile plafonne vers 25 Mo/s alors que le lien du VPS tient
+  ~45 Mo/s.
 - `mount` (repli) : écriture dans le montage rclone. Le cache VFS conserve
   le fichier entier jusqu'à sa fermeture (l'upload ne démarre qu'après) :
   un fichier plus gros que `CLOUD_PANEL_GOFILE_MOUNT_MAX_FILE_BYTES`
