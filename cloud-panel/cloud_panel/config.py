@@ -126,7 +126,7 @@ RCLONE_STREAM_BUFFER_SIZE = os.getenv("CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE", "
 # Parallel ranged streaming: the panel keeps RCLONE_STREAM_STREAMS local
 # `rclone serve http` daemons (one persistent SSH connection each) and fetches
 # fixed-size blocks concurrently, writing them in order. 1 = single rclone cat.
-RCLONE_STREAM_STREAMS = max(1, min(8, int(os.getenv("CLOUD_PANEL_RCLONE_STREAM_STREAMS", "4"))))
+RCLONE_STREAM_STREAMS = max(1, min(8, int(os.getenv("CLOUD_PANEL_RCLONE_STREAM_STREAMS", "8"))))
 RCLONE_STREAM_BLOCK_BYTES = max(
     256 * 1024, int(os.getenv("CLOUD_PANEL_RCLONE_STREAM_BLOCK_BYTES", str(8 * 1024 * 1024)))
 )

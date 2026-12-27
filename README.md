@@ -138,7 +138,7 @@ Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
 Les téléchargements de gros fichiers servis par Cloud Panel (partages publics
 et API) contournent aussi le montage FUSE : Cloud Panel entretient un petit
 pool de démons `rclone serve http` locaux (`CLOUD_PANEL_RCLONE_STREAM_STREAMS`,
-défaut 4, une connexion SSH persistante chacun), télécharge les blocs en
+défaut 8, une connexion SSH persistante chacun), télécharge les blocs en
 parallèle par requêtes Range et les envoie dans l'ordre. On évite le plafond
 d'une connexion SFTP unique (~10–26 Mo/s) ; mesuré ~40 Mo/s par gros
 téléchargement et ~48 Mo/s en agrégé. Repli sur un `rclone cat` unique puis

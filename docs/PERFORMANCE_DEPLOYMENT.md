@@ -150,7 +150,7 @@ bypass the VFS cache entirely.
 
 Large Cloud Panel downloads no longer read through the shared FUSE mount at
 all: Cloud Panel keeps a pool of local `rclone serve http` daemons
-(`CLOUD_PANEL_RCLONE_STREAM_STREAMS`, default 4, one persistent SSH connection
+(`CLOUD_PANEL_RCLONE_STREAM_STREAMS`, default 8, one persistent SSH connection
 each), fetches fixed-size blocks concurrently with HTTP Range requests
 (`CLOUD_PANEL_RCLONE_STREAM_BLOCK_BYTES`, default 8 MiB) and sends them in
 order. This bypasses the single-SFTP-connection ceiling (~10-20 Mo/s) and
