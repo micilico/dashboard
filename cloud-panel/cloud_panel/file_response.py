@@ -4,13 +4,14 @@ import asyncio
 import logging
 import os
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 from starlette.datastructures import MutableHeaders
 from starlette.responses import FileResponse
 from starlette.types import Send
 
-from . import config
+from . import config, rclone_stream
 from .config import DOWNLOAD_CHUNK_SIZE
 
 logger = logging.getLogger("cloud_panel.file_response")
@@ -25,8 +26,8 @@ _UNAVAILABLE_HEADERS = [
 ]
 
 
-def rclone_remote_path(file_path: str | os.PathLike[str]) -> str | None:
-    """Map a mount-local path to the equivalent ``remote:path`` string.
+def rclone_stream_target(file_path: str | os.PathLike[str]) -> tuple[str, str] | None:
+    """Map a mount-local path to ``(remote:path, /url/path)``.
 
     Returns None outside MOUNT_PATH or when direct rclone streaming is not
     configured, in which case the caller keeps the local FUSE read path.
@@ -43,7 +44,15 @@ def rclone_remote_path(file_path: str | os.PathLike[str]) -> str | None:
     rel = os.path.relpath(path, mount)
     if not rel or rel == "." or rel == ".." or rel.startswith(".." + os.sep):
         return None
-    return f"{config.RCLONE_REMOTE.rstrip('/')}/{rel.replace(os.sep, '/')}"
+    rel_url = rel.replace(os.sep, "/")
+    remote_target = f"{config.RCLONE_REMOTE.rstrip('/')}/{rel_url}"
+    return remote_target, "/" + quote(rel_url, safe="/")
+
+
+def rclone_remote_path(file_path: str | os.PathLike[str]) -> str | None:
+    """Map a mount-local path to the equivalent ``remote:path`` string."""
+    target = rclone_stream_target(file_path)
+    return target[0] if target is not None else None
 
 
 class StreamingFileResponse(FileResponse):
@@ -63,7 +72,9 @@ class StreamingFileResponse(FileResponse):
     def __init__(self, *args: Any, limiter: DownloadLimiter | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.limiter = limiter
-        self._rclone_remote = rclone_remote_path(self.path)
+        target = rclone_stream_target(self.path)
+        self._rclone_remote = target[0] if target is not None else None
+        self._rclone_url_path = target[1] if target is not None else None
 
     async def _run_sync(self, func: Any, *args: Any) -> Any:
         return await anyio.to_thread.run_sync(func, *args, limiter=self.limiter)
@@ -104,15 +115,105 @@ class StreamingFileResponse(FileResponse):
         send_header_only: bool,
     ) -> None:
         remote = self._rclone_remote
-        if remote and self._requested_length(start, end) >= config.RCLONE_STREAM_MIN_BYTES:
+        length = self._requested_length(start, end)
+        if remote and length >= config.RCLONE_STREAM_MIN_BYTES:
             if send_header_only:
                 await send({"type": "http.response.start", "status": status_code, "headers": raw_headers})
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            if (
+                config.RCLONE_STREAM_STREAMS > 1
+                and self._rclone_url_path
+                and await self._send_rclone_parallel(
+                    send, status_code, raw_headers, start, length, remote, self._rclone_url_path
+                )
+            ):
                 return
             if await self._send_rclone(send, status_code, raw_headers, start, end, remote):
                 return
             # rclone failed before sending anything: fall back to the mount.
         await self._send_local(send, status_code, raw_headers, start, end, send_header_only)
+
+    async def _send_rclone_parallel(
+        self,
+        send: Send,
+        status_code: int,
+        raw_headers: list[tuple[bytes, bytes]],
+        start: int,
+        total: int,
+        remote: str,
+        url_path: str,
+    ) -> bool:
+        streams = max(1, config.RCLONE_STREAM_STREAMS)
+        block_size = max(256 * 1024, config.RCLONE_STREAM_BLOCK_BYTES)
+        if streams <= 1 or total <= 0:
+            return False
+        urls = await rclone_stream.pool.ensure()
+        if len(urls) < 2:
+            return False
+        nblocks = (total + block_size - 1) // block_size
+        workers = min(streams, len(urls), nblocks)
+        pending: dict[int, asyncio.Task[bytes]] = {}
+        next_block = 0
+
+        async def fetch(index: int) -> bytes:
+            offset = index * block_size
+            length = min(block_size, total - offset)
+            file_start = start + offset
+            daemon_index = index % workers
+            for attempt in range(3):
+                url = await rclone_stream.pool.url_for(daemon_index)
+                if not url:
+                    break
+                try:
+                    return await rclone_stream.fetch_block(
+                        url, url_path, file_start, file_start + length - 1
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "rclone_http_block_failed remote=%r block=%d attempt=%d error=%s",
+                        remote,
+                        index,
+                        attempt + 1,
+                        exc,
+                    )
+                    await rclone_stream.pool.restart(daemon_index)
+                    if attempt < 2:
+                        await asyncio.sleep(0.2)
+            raise RuntimeError(f"rclone http block {index} failed")
+
+        def schedule() -> None:
+            nonlocal next_block
+            while len(pending) < workers and next_block < nblocks:
+                index = next_block
+                next_block += 1
+                pending[index] = asyncio.create_task(fetch(index))
+
+        schedule()
+        try:
+            task0 = pending.pop(0)
+            try:
+                first = await task0
+            except Exception as exc:
+                logger.warning("rclone_http_first_block_failed remote=%r error=%s", remote, exc)
+                return False
+            await send({"type": "http.response.start", "status": status_code, "headers": raw_headers})
+            await send({"type": "http.response.body", "body": first, "more_body": True})
+            schedule()
+            for index in range(1, nblocks):
+                task = pending.pop(index, None)
+                if task is None:
+                    task = asyncio.create_task(fetch(index))
+                data = await task
+                await send({"type": "http.response.body", "body": data, "more_body": True})
+                schedule()
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return True
+        finally:
+            for task in pending.values():
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending.values(), return_exceptions=True)
 
     async def _send_rclone(
         self,

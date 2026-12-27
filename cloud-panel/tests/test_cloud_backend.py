@@ -3031,6 +3031,8 @@ class TestStreamingFileResponse:
         monkeypatch.setattr(config, "RCLONE_STREAM_ENABLED", True)
         monkeypatch.setattr(config, "RCLONE_STREAM_MIN_BYTES", 1)
         monkeypatch.setattr(config, "RCLONE_STREAM_BUFFER_SIZE", "32M")
+        monkeypatch.setattr(config, "RCLONE_STREAM_STREAMS", 1)
+        monkeypatch.setattr(config, "RCLONE_STREAM_BLOCK_BYTES", 256 * 1024)
         return config
 
     def test_large_download_streams_with_rclone_cat_and_range(self, tmp_path, monkeypatch):
@@ -3099,6 +3101,57 @@ class TestStreamingFileResponse:
         assert rclone_remote_path(mount / "a" / "b.mkv") == "test:root/a/b.mkv"
         assert rclone_remote_path(tmp_path / "outside.mkv") is None
         assert rclone_remote_path("/etc/passwd") is None
+
+    def test_large_download_fetches_blocks_in_parallel_and_in_order(self, tmp_path, monkeypatch):
+        from cloud_panel import rclone_stream
+        from cloud_panel.file_response import StreamingFileResponse
+
+        payload = bytes(range(256)) * (8 * 1024)
+        path = tmp_path / "parallel.bin"
+        path.write_bytes(payload)
+        config = self._enable_fake_rclone(tmp_path, monkeypatch, "import sys\nsys.exit(1)\n")
+        monkeypatch.setattr(config, "RCLONE_STREAM_STREAMS", 2)
+        monkeypatch.setattr(config, "RCLONE_STREAM_BLOCK_BYTES", 256 * 1024)
+        calls = []
+
+        async def fake_ensure():
+            return ["http://daemon-0", "http://daemon-1"]
+
+        async def fake_url_for(index):
+            return f"http://daemon-{index}"
+
+        async def fake_fetch(url, url_path, start, end):
+            calls.append((url, url_path, start, end))
+            return payload[start:end + 1]
+
+        monkeypatch.setattr(rclone_stream.pool, "ensure", fake_ensure)
+        monkeypatch.setattr(rclone_stream.pool, "url_for", fake_url_for)
+        monkeypatch.setattr(rclone_stream, "fetch_block", fake_fetch)
+
+        response = StreamingFileResponse(path, stat_result=os.stat(path))
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        async def run():
+            await response(
+                {"type": "http", "method": "GET", "headers": [(b"range", b"bytes=1000-524388")]},
+                None,
+                send,
+            )
+
+        asyncio.run(run())
+        assert messages[0]["status"] == 206
+        body = b"".join(message.get("body", b"") for message in messages[1:])
+        assert body == payload[1000:524389]
+        assert len(calls) == 2
+        assert {call[0] for call in calls} == {"http://daemon-0", "http://daemon-1"}
+        assert all(call[1] == "/parallel.bin" for call in calls)
+        assert sorted((call[2], call[3]) for call in calls) == [
+            (1000, 1000 + 262144 - 1),
+            (1000 + 262144, 524388),
+        ]
 
 
 class TestGofileImport:

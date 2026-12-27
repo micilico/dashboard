@@ -149,16 +149,17 @@ for writing through the mount; Gofile imports keep using `rclone rcat` so they
 bypass the VFS cache entirely.
 
 Large Cloud Panel downloads no longer read through the shared FUSE mount at
-all: `StreamingFileResponse` launches one `rclone cat` per download over its
-own SSH connection (`--offset`/`--count` for Range requests) and streams stdout
-to the HTTP response. That bypasses the single-mount SFTP ceiling (~10-26
-Mo/s) and scales with concurrent downloads (4 parallel `rclone cat` measured
-~48 Mo/s aggregate, single stream ~33 Mo/s). Tune with
-`CLOUD_PANEL_RCLONE_STREAM_ENABLED`, `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES`
-(default 16 MiB; smaller files/ranges keep the FUSE path) and
-`CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE` (default 32M). If the `rclone cat`
-process fails before the first byte, the response falls back to the local
-FUSE read.
+all: Cloud Panel keeps a pool of local `rclone serve http` daemons
+(`CLOUD_PANEL_RCLONE_STREAM_STREAMS`, default 4, one persistent SSH connection
+each), fetches fixed-size blocks concurrently with HTTP Range requests
+(`CLOUD_PANEL_RCLONE_STREAM_BLOCK_BYTES`, default 8 MiB) and sends them in
+order. This bypasses the single-SFTP-connection ceiling (~10-20 Mo/s) and
+reached ~40 Mo/s cold in testing; concurrent downloads scale up to the ~48
+Mo/s aggregate cap. Fallback order if the pool fails before the first byte:
+one `rclone cat` process (`CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE`, default
+32M) then the local FUSE read. Tune with `CLOUD_PANEL_RCLONE_STREAM_ENABLED`
+and `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES` (default 16 MiB; smaller files/ranges
+keep the FUSE path).
 
 For backends without change notifications (SFTP ignores `poll-interval`),
 externally created or moved files may remain invisible for up to the

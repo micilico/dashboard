@@ -525,6 +525,8 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_RCLONE_STREAM_ENABLED` | Active les téléchargements directs par `rclone cat` pour les gros fichiers sous le montage (défaut true ; nécessite `CLOUD_PANEL_RCLONE_REMOTE` ; `false` = lecture via FUSE uniquement) |
 | `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES` | Taille minimale (octets, défaut 16 Mio) du fichier/plage demandée pour utiliser `rclone cat` ; en dessous, lecture via le montage FUSE |
 | `CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE` | Tampon `--buffer-size` de `rclone cat` pour un téléchargement direct (défaut 32M) |
+| `CLOUD_PANEL_RCLONE_STREAM_STREAMS` | Nombre de démons `rclone serve http` locaux (une connexion SSH persistante chacun) pour télécharger les gros fichiers par blocs en parallèle (défaut 4, borné 1..8 ; 1 = un seul `rclone cat`) |
+| `CLOUD_PANEL_RCLONE_STREAM_BLOCK_BYTES` | Taille des blocs du streaming parallèle en octets (défaut 8 Mio, min 256 Kio) ; la mémoire par téléchargement est d'environ streams × bloc |
 | `CLOUD_PANEL_RCLONE_SFTP_CHUNK_SIZE` / `CLOUD_PANEL_RCLONE_SFTP_CONCURRENCY` | Réglages SFTP facultatifs de `rclone rcat` (vides = défauts rclone 32Ki / 64 ; mesurés suffisants pour ~46 Mio/s) |
 | `CLOUD_PANEL_RCLONE_CONTROL_TIMEOUT_SECONDS` / `CLOUD_PANEL_RCLONE_FINISH_TIMEOUT_SECONDS` | Timeouts des commandes rclone courtes (`moveto`, `deletefile`, `purge` ; défaut 30 s) et du flush final après fermeture de stdin (défaut 600 s) |
 | `CLOUD_PANEL_RCLONE_RC_URL` | API rc locale de rclone pour `vfs/refresh` après un upload direct (défaut `http://127.0.0.1:5572` ; sur le VPS `http://172.17.0.1:5572`, pont Docker) |

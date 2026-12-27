@@ -136,15 +136,17 @@ Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
   (défaut 4 Gio) est refusé pour ne pas remplir le disque du VPS.
 
 Les téléchargements de gros fichiers servis par Cloud Panel (partages publics
-et API) contournent aussi le montage FUSE : chaque téléchargement lance un
-`rclone cat` dédié (`--offset`/`--count` pour les requêtes Range), donc une
-connexion SSH par flux. On évite le plafond SFTP d'une connexion unique du
-montage (~10–26 Mo/s) et les téléchargements simultanés montent en charge
-chacun sur leur connexion (mesuré ~33–48 Mo/s selon la concurrence). Réglages
-`CLOUD_PANEL_RCLONE_STREAM_*` dans `cloud-panel/.env.example`. Pour cela,
-`rclone override.conf` garde le montage en `--vfs-cache-mode writes` (pas de
-cache lecture sur tmpfs, qui se remplissait avec les films entiers en mode
-`full`) et les lectures via `rclone cat`.
+et API) contournent aussi le montage FUSE : Cloud Panel entretient un petit
+pool de démons `rclone serve http` locaux (`CLOUD_PANEL_RCLONE_STREAM_STREAMS`,
+défaut 4, une connexion SSH persistante chacun), télécharge les blocs en
+parallèle par requêtes Range et les envoie dans l'ordre. On évite le plafond
+d'une connexion SFTP unique (~10–26 Mo/s) ; mesuré ~40 Mo/s par gros
+téléchargement et ~48 Mo/s en agrégé. Repli sur un `rclone cat` unique puis
+sur le montage FUSE si le pool échoue. Réglages `CLOUD_PANEL_RCLONE_STREAM_*`
+dans `cloud-panel/.env.example`. Pour cela, `rclone override.conf` garde le
+montage en `--vfs-cache-mode writes` (pas de cache lecture sur tmpfs, qui se
+remplissait avec les films entiers en mode `full`) et les lectures via le pool
+rclone.
 
 ### En-tête lisible des paquets PlayStation (`.pkg`)
 
