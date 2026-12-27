@@ -521,7 +521,10 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_RCLONE_BIN` | Binaire rclone utilisé en mode `rclone` (défaut `rclone`, fourni par l'image cloud-panel) |
 | `CLOUD_PANEL_RCLONE_CONFIG` | Config rclone passée à `--config` (dans Docker : `/run/secrets/rclone_conf`, bind-mount lecture seule de `${RCLONE_CONFIG_PATH:-/home/debian/.config/rclone/rclone.conf}` ; le fichier hôte doit être lisible par `nobody`) |
 | `CLOUD_PANEL_RCLONE_CACHE_DIR` | Dossier `--cache-dir` de rclone (dans Docker : `/tmp/rclone`, tmpfs) |
-| `CLOUD_PANEL_RCLONE_REMOTE` | Préfixe distant équivalent à `CLOUD_PANEL_MOUNT_PATH` (ex. `ultracc:downloads`) ; obligatoire en mode `rclone` (sans défaut dans le code ; `docker-compose.yml` fournit `ultracc:downloads` par défaut) |
+| `CLOUD_PANEL_RCLONE_REMOTE` | Préfixe distant équivalent à `CLOUD_PANEL_MOUNT_PATH` (ex. `ultracc:downloads`) ; obligatoire en mode `rclone` et pour les téléchargements directs (sans défaut dans le code ; `docker-compose.yml` fournit `ultracc:downloads` par défaut) |
+| `CLOUD_PANEL_RCLONE_STREAM_ENABLED` | Active les téléchargements directs par `rclone cat` pour les gros fichiers sous le montage (défaut true ; nécessite `CLOUD_PANEL_RCLONE_REMOTE` ; `false` = lecture via FUSE uniquement) |
+| `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES` | Taille minimale (octets, défaut 16 Mio) du fichier/plage demandée pour utiliser `rclone cat` ; en dessous, lecture via le montage FUSE |
+| `CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE` | Tampon `--buffer-size` de `rclone cat` pour un téléchargement direct (défaut 32M) |
 | `CLOUD_PANEL_RCLONE_SFTP_CHUNK_SIZE` / `CLOUD_PANEL_RCLONE_SFTP_CONCURRENCY` | Réglages SFTP facultatifs de `rclone rcat` (vides = défauts rclone 32Ki / 64 ; mesurés suffisants pour ~46 Mio/s) |
 | `CLOUD_PANEL_RCLONE_CONTROL_TIMEOUT_SECONDS` / `CLOUD_PANEL_RCLONE_FINISH_TIMEOUT_SECONDS` | Timeouts des commandes rclone courtes (`moveto`, `deletefile`, `purge` ; défaut 30 s) et du flush final après fermeture de stdin (défaut 600 s) |
 | `CLOUD_PANEL_RCLONE_RC_URL` | API rc locale de rclone pour `vfs/refresh` après un upload direct (défaut `http://127.0.0.1:5572` ; sur le VPS `http://172.17.0.1:5572`, pont Docker) |

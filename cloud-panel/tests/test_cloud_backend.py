@@ -3018,6 +3018,87 @@ class TestStreamingFileResponse:
         body = b"".join(message.get("body", b"") for message in messages[1:])
         assert body == (bytes(range(256)) * 8192)[100:204]
 
+    def _enable_fake_rclone(self, tmp_path, monkeypatch, body):
+        import cloud_panel.config as config
+
+        script = tmp_path / "fake-rclone"
+        script.write_text(f"#!{sys.executable}\n" + body)
+        script.chmod(0o755)
+        monkeypatch.setattr(config, "MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr(config, "RCLONE_REMOTE", "test:root")
+        monkeypatch.setattr(config, "RCLONE_BIN", str(script))
+        monkeypatch.setattr(config, "RCLONE_CONFIG", "")
+        monkeypatch.setattr(config, "RCLONE_STREAM_ENABLED", True)
+        monkeypatch.setattr(config, "RCLONE_STREAM_MIN_BYTES", 1)
+        monkeypatch.setattr(config, "RCLONE_STREAM_BUFFER_SIZE", "32M")
+        return config
+
+    def test_large_download_streams_with_rclone_cat_and_range(self, tmp_path, monkeypatch):
+        from cloud_panel.file_response import StreamingFileResponse
+
+        payload = bytes(range(256)) * 8192
+        path = tmp_path / "movie.bin"
+        path.write_bytes(payload)
+        log = tmp_path / "args.log"
+        self._enable_fake_rclone(
+            tmp_path,
+            monkeypatch,
+            "import sys\n"
+            f"open({str(log)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+            f"data = open({str(path)!r}, 'rb').read()\n"
+            "args = sys.argv[1:]\n"
+            "off = int(args[args.index('--offset') + 1]) if '--offset' in args else 0\n"
+            "cnt = int(args[args.index('--count') + 1]) if '--count' in args else len(data)\n"
+            "sys.stdout.buffer.write(data[off:off + cnt])\n",
+        )
+        response = StreamingFileResponse(path, stat_result=os.stat(path))
+        messages = []
+
+        async def send(message):
+            messages.append(message)
+
+        async def run():
+            await response(
+                {"type": "http", "method": "GET", "headers": [(b"range", b"bytes=1048576-1049599")]},
+                None,
+                send,
+            )
+
+        asyncio.run(run())
+        assert messages[0]["status"] == 206
+        body = b"".join(message.get("body", b"") for message in messages[1:])
+        assert body == payload[1048576:1049600]
+        args = log.read_text()
+        assert args.startswith("cat ")
+        assert "test:root/movie.bin" in args
+        assert "--offset 1048576" in args
+        assert "--count 1024" in args
+
+    def test_rclone_failure_before_body_falls_back_to_local_mount(self, tmp_path, monkeypatch):
+        from cloud_panel.file_response import StreamingFileResponse
+
+        payload = b"local-fallback" * 1024
+        path = tmp_path / "fallback.bin"
+        path.write_bytes(payload)
+        self._enable_fake_rclone(tmp_path, monkeypatch, "import sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n")
+        response = StreamingFileResponse(path, stat_result=os.stat(path))
+
+        messages = self._call(response)
+
+        assert messages[0]["status"] == 200
+        body = b"".join(message.get("body", b"") for message in messages[1:])
+        assert body == payload
+
+    def test_rclone_path_outside_mount_is_not_streamed(self, tmp_path, monkeypatch):
+        from cloud_panel.file_response import rclone_remote_path
+
+        self._enable_fake_rclone(tmp_path, monkeypatch, "import sys\nsys.exit(1)\n")
+        mount = tmp_path / "mount"
+        mount.mkdir()
+        monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(mount))
+        assert rclone_remote_path(mount / "a" / "b.mkv") == "test:root/a/b.mkv"
+        assert rclone_remote_path(tmp_path / "outside.mkv") is None
+        assert rclone_remote_path("/etc/passwd") is None
 
 
 class TestGofileImport:

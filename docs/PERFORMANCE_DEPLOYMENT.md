@@ -139,17 +139,26 @@ uses targeted `vfs/refresh` for the directories it changes. Do not restart
 rclone on a schedule, and never remove the rc flags.
 
 Why `writes` and not `full` on tmpfs: the old cache on `/dev/sda1` stalled
-58-169 s from the first MiB written, while uncached SFTP reads topped out
-around 10-17 Mo/s per stream. With rclone v1.76.1,
-`--vfs-read-chunk-streams 4` reads four 16M chunks in parallel over SFTP and
-measured ~40 Mo/s cold without any read cache. `--vfs-cache-mode full` must
-not be used here: it downloads whole files into the cache (4 Go for a single
-film), open files cannot be evicted and `--vfs-cache-max-size 2G` is not enough
-to stop `/dev/shm` (3.8G on the 8G VPS) from filling during concurrent
-downloads, producing `no space left on device` errors, stalls and 50-169 s
+58-169 s from the first MiB written. `--vfs-cache-mode full` must not be used
+here: it downloads whole files into the cache (4 Go for a single film), open
+files cannot be evicted and `--vfs-cache-max-size 2G` is not enough to stop
+`/dev/shm` (3.8G on the 8G VPS) from filling during concurrent downloads,
+producing `no space left on device` errors, stalls and 50-169 s
 time-to-first-byte. The tmpfs cache is therefore kept only for files opened
 for writing through the mount; Gofile imports keep using `rclone rcat` so they
 bypass the VFS cache entirely.
+
+Large Cloud Panel downloads no longer read through the shared FUSE mount at
+all: `StreamingFileResponse` launches one `rclone cat` per download over its
+own SSH connection (`--offset`/`--count` for Range requests) and streams stdout
+to the HTTP response. That bypasses the single-mount SFTP ceiling (~10-26
+Mo/s) and scales with concurrent downloads (4 parallel `rclone cat` measured
+~48 Mo/s aggregate, single stream ~33 Mo/s). Tune with
+`CLOUD_PANEL_RCLONE_STREAM_ENABLED`, `CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES`
+(default 16 MiB; smaller files/ranges keep the FUSE path) and
+`CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE` (default 32M). If the `rclone cat`
+process fails before the first byte, the response falls back to the local
+FUSE read.
 
 For backends without change notifications (SFTP ignores `poll-interval`),
 externally created or moved files may remain invisible for up to the

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 from typing import Any
 
 import anyio
@@ -7,7 +10,10 @@ from starlette.datastructures import MutableHeaders
 from starlette.responses import FileResponse
 from starlette.types import Send
 
+from . import config
 from .config import DOWNLOAD_CHUNK_SIZE
+
+logger = logging.getLogger("cloud_panel.file_response")
 
 # ``limiter`` is an ``anyio.CapacityLimiter``; None keeps Starlette's default.
 DownloadLimiter = Any
@@ -19,18 +25,37 @@ _UNAVAILABLE_HEADERS = [
 ]
 
 
+def rclone_remote_path(file_path: str | os.PathLike[str]) -> str | None:
+    """Map a mount-local path to the equivalent ``remote:path`` string.
+
+    Returns None outside MOUNT_PATH or when direct rclone streaming is not
+    configured, in which case the caller keeps the local FUSE read path.
+    """
+    if not config.RCLONE_STREAM_ENABLED or not config.RCLONE_REMOTE or not config.RCLONE_BIN:
+        return None
+    mount = os.path.realpath(config.MOUNT_PATH)
+    path = os.path.realpath(os.fspath(file_path))
+    try:
+        if os.path.commonpath((mount, path)) != mount:
+            return None
+    except ValueError:
+        return None
+    rel = os.path.relpath(path, mount)
+    if not rel or rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    return f"{config.RCLONE_REMOTE.rstrip('/')}/{rel.replace(os.sep, '/')}"
+
+
 class StreamingFileResponse(FileResponse):
     """``FileResponse`` tuned for remote (rclone/FUSE) mounts.
 
-    Two changes matter for the time-to-first-byte and for the throughput:
-
-    * reads are ``DOWNLOAD_CHUNK_SIZE`` (1 MiB) instead of 64 KiB, which avoids
-      most of the thread hand-offs and gives the mount a chance to read ahead;
-    * the blocking file reads run on a dedicated limiter, so concurrent
-      downloads never starve listing, search or SSE work.
-
-    The file is opened before the status line is sent, so a vanished file
-    answers 404 instead of truncating a "successful" download.
+    * Large downloads are streamed straight from the remote with ``rclone cat``
+      over a dedicated SSH connection, bypassing the single FUSE mount's SFTP
+      ceiling. Concurrent downloads each get their own connection.
+    * Smaller files and small range requests keep the local FUSE read path
+      (``DOWNLOAD_CHUNK_SIZE`` = 1 MiB reads on a dedicated limiter).
+    * The source is opened before the status line is sent, so a vanished file
+      answers 404 instead of truncating a "successful" download.
     """
 
     chunk_size = DOWNLOAD_CHUNK_SIZE
@@ -38,6 +63,7 @@ class StreamingFileResponse(FileResponse):
     def __init__(self, *args: Any, limiter: DownloadLimiter | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.limiter = limiter
+        self._rclone_remote = rclone_remote_path(self.path)
 
     async def _run_sync(self, func: Any, *args: Any) -> Any:
         return await anyio.to_thread.run_sync(func, *args, limiter=self.limiter)
@@ -58,7 +84,126 @@ class StreamingFileResponse(FileResponse):
         headers["content-length"] = str(end - start)
         await self._send(send, 206, headers.raw, start, end, send_header_only)
 
+    def _requested_length(self, start: int, end: int | None) -> int:
+        if end is not None:
+            return max(0, end - start)
+        if self.stat_result is not None:
+            return max(0, self.stat_result.st_size - start)
+        try:
+            return max(0, int(self.headers.get("content-length") or 0) - start)
+        except ValueError:
+            return 0
+
     async def _send(
+        self,
+        send: Send,
+        status_code: int,
+        raw_headers: list[tuple[bytes, bytes]],
+        start: int,
+        end: int | None,
+        send_header_only: bool,
+    ) -> None:
+        remote = self._rclone_remote
+        if remote and self._requested_length(start, end) >= config.RCLONE_STREAM_MIN_BYTES:
+            if send_header_only:
+                await send({"type": "http.response.start", "status": status_code, "headers": raw_headers})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
+            if await self._send_rclone(send, status_code, raw_headers, start, end, remote):
+                return
+            # rclone failed before sending anything: fall back to the mount.
+        await self._send_local(send, status_code, raw_headers, start, end, send_header_only)
+
+    async def _send_rclone(
+        self,
+        send: Send,
+        status_code: int,
+        raw_headers: list[tuple[bytes, bytes]],
+        start: int,
+        end: int | None,
+        remote: str,
+    ) -> bool:
+        cmd = [config.RCLONE_BIN, "cat", "--log-level", "ERROR"]
+        if config.RCLONE_CONFIG:
+            cmd += ["--config", config.RCLONE_CONFIG]
+        if config.RCLONE_STREAM_BUFFER_SIZE:
+            cmd += ["--buffer-size", config.RCLONE_STREAM_BUFFER_SIZE]
+        if start:
+            cmd += ["--offset", str(start)]
+        if end is not None:
+            cmd += ["--count", str(end - start)]
+        cmd.append(remote)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except OSError as exc:
+            logger.warning("rclone_stream_spawn_failed bin=%r error=%s", cmd[0], exc)
+            return False
+        stdout = proc.stdout
+        stderr = proc.stderr
+        assert stdout is not None and stderr is not None
+        try:
+            first = await stdout.read(self.chunk_size)
+            if not first:
+                code = await proc.wait()
+                if code != 0:
+                    detail = await self._stderr_tail(stderr)
+                    logger.warning("rclone_stream_failed remote=%r code=%s detail=%s", remote, code, detail)
+                    return False
+            await send({"type": "http.response.start", "status": status_code, "headers": raw_headers})
+            remaining = None if end is None else end - start
+            chunk = first
+            while chunk:
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+                    remaining -= len(chunk)
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if remaining is not None and remaining <= 0:
+                    break
+                read_size = self.chunk_size if remaining is None else min(self.chunk_size, remaining)
+                if read_size <= 0:
+                    break
+                chunk = await stdout.read(read_size)
+            code = await proc.wait()
+            if code != 0:
+                detail = await self._stderr_tail(stderr)
+                logger.warning("rclone_stream_exit remote=%r code=%s detail=%s", remote, code, detail)
+            elif remaining is not None and remaining > 0:
+                logger.warning("rclone_stream_short remote=%r missing=%d", remote, remaining)
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return True
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            for stream in (stdout, stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    async def _stderr_tail(stderr: asyncio.StreamReader) -> str:
+        try:
+            raw = await asyncio.wait_for(stderr.read(), timeout=1.0)
+        except Exception:
+            return ""
+        lines = [line.strip() for line in raw.decode("utf-8", "replace").splitlines() if line.strip()]
+        return lines[-1][:200] if lines else ""
+
+    async def _send_local(
         self,
         send: Send,
         status_code: int,

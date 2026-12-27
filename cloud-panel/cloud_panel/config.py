@@ -110,6 +110,19 @@ RCLONE_CONFIG = os.getenv("CLOUD_PANEL_RCLONE_CONFIG", "").strip()
 RCLONE_CACHE_DIR = os.getenv("CLOUD_PANEL_RCLONE_CACHE_DIR", "").strip()
 # Remote prefix that mirrors MOUNT_PATH, e.g. "ultracc:downloads".
 RCLONE_REMOTE = os.getenv("CLOUD_PANEL_RCLONE_REMOTE", "").strip().rstrip("/")
+# Direct download streaming: large files under MOUNT_PATH are streamed with a
+# dedicated `rclone cat` process (one SSH connection per download) instead of
+# reading through the shared FUSE mount. Requires RCLONE_REMOTE.
+RCLONE_STREAM_ENABLED = os.getenv("CLOUD_PANEL_RCLONE_STREAM_ENABLED", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+RCLONE_STREAM_MIN_BYTES = max(
+    0, int(os.getenv("CLOUD_PANEL_RCLONE_STREAM_MIN_BYTES", str(16 * 1024 * 1024)))
+)
+RCLONE_STREAM_BUFFER_SIZE = os.getenv("CLOUD_PANEL_RCLONE_STREAM_BUFFER_SIZE", "32M").strip() or "32M"
 # Empty values keep rclone's own defaults (32Ki / 64 for the sftp backend).
 RCLONE_SFTP_CHUNK_SIZE = os.getenv("CLOUD_PANEL_RCLONE_SFTP_CHUNK_SIZE", "").strip()
 RCLONE_SFTP_CONCURRENCY = max(
