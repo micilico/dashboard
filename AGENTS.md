@@ -529,6 +529,9 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS` | Timeout des appels API/téléchargements Gofile (défaut 30 s) |
 | `CLOUD_PANEL_GOFILE_CHUNK_SIZE` | Taille des blocs de téléchargement Gofile (défaut 1 Mio) |
 | `CLOUD_PANEL_GOFILE_LOG_INTERVAL_SECONDS` | Intervalle des lignes de log `gofile_speed` (défaut 5 s, minimum 1 s) |
+| `CLOUD_PANEL_GOFILE_PARALLEL_STREAMS` | Mode `rclone` uniquement : nombre de connexions HTTP Range parallèles pour un même fichier (défaut 4, borné 1..8 ; 1 = flux unique). Le lien est sondé (`Range: bytes=0-0`) et retombe en flux unique si Gofile ignore Range |
+| `CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE` / `CLOUD_PANEL_GOFILE_PARALLEL_QUEUE_CHUNKS` | Taille des blocs (défaut 4 Mio, min 256 Kio) et profondeur de file par flux (défaut 4, borné 1..32) : mémoire bornée à streams × chunk × queue (64 Mio par défaut) |
+| `CLOUD_PANEL_GOFILE_PARALLEL_MIN_BYTES` | Taille minimale d'un fichier pour tenter le téléchargement segmenté (défaut 64 Mio) |
 
 ### Prowlarr Panel (`prowlarr-panel/.env`)
 

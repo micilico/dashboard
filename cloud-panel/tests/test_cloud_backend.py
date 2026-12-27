@@ -3672,6 +3672,114 @@ else:
         subs = [call[0] for call in self._rclone_calls(log)]
         assert "rcat" in subs and "deletefile" in subs and "moveto" not in subs
 
+    def _range_handler(self, payload, seen):
+        import httpx
+
+        def handler(request):
+            header = request.headers.get("range")
+            seen.append(header)
+            if header:
+                first, _, last = header.partition("=")[2].partition("-")
+                start, end = int(first), int(last)
+                return httpx.Response(
+                    206,
+                    headers={"content-range": f"bytes {start}-{end}/{len(payload)}"},
+                    stream=httpx.ByteStream(payload[start : end + 1]),
+                )
+            return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+        return handler
+
+    def _enable_small_parallel(self, monkeypatch):
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_STREAMS", 4)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_CHUNK_SIZE", 4)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_QUEUE_CHUNKS", 2)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_MIN_BYTES", 16)
+
+    def test_client_download_remote_uses_parallel_ranges_in_order(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        self._enable_small_parallel(monkeypatch)
+        payload = bytes(range(64))
+        seen: list[str | None] = []
+        received: list[int] = []
+        client = gofile.GofileClient(
+            token="acct", transport=httpx.MockTransport(self._range_handler(payload, seen))
+        )
+        try:
+            client.download_remote(
+                self._file("data.bin", size=len(payload)),
+                "gofile/CODE/data.bin",
+                uploader=gofile.RcloneRemote(),
+                on_chunk=received.append,
+            )
+        finally:
+            client.close()
+
+        assert (root / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert not (root / "gofile" / "CODE" / "data.bin.part").exists()
+        assert sum(received) == len(payload)
+        ranged = [header for header in seen if header and header != "bytes=0-0"]
+        assert sorted(ranged) == ["bytes=0-15", "bytes=16-31", "bytes=32-47", "bytes=48-63"]
+        subs = [call[0] for call in self._rclone_calls(log)]
+        assert "rcat" in subs and "moveto" in subs
+
+    def test_client_download_remote_falls_back_when_range_ignored(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        _log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        self._enable_small_parallel(monkeypatch)
+        payload = b"x" * 64
+        seen: list[str | None] = []
+
+        def handler(request):
+            seen.append(request.headers.get("range"))
+            return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            client.download_remote(
+                self._file("data.bin", size=64),
+                "gofile/CODE/data.bin",
+                uploader=gofile.RcloneRemote(),
+            )
+        finally:
+            client.close()
+        assert (root / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert seen == ["bytes=0-0", None]
+
+    def test_client_download_remote_parallel_error_cleans_part(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        self._enable_small_parallel(monkeypatch)
+
+        def handler(request):
+            if request.headers.get("range") == "bytes=0-0":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-0/64"},
+                    stream=httpx.ByteStream(b"x"),
+                )
+            return httpx.Response(503, json={})
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                client.download_remote(
+                    self._file("data.bin", size=64),
+                    "gofile/CODE/data.bin",
+                    uploader=gofile.RcloneRemote(),
+                )
+            assert info.value.code == "gofile_unavailable"
+        finally:
+            client.close()
+        assert not (root / "gofile" / "CODE" / "data.bin.part").exists()
+        assert not (root / "gofile" / "CODE" / "data.bin").exists()
+        subs = [call[0] for call in self._rclone_calls(log)]
+        assert "deletefile" in subs and "moveto" not in subs
+
     def test_run_import_rejects_too_large_file_in_mount_mode(self, tmp_path, monkeypatch):
         gofile, _media = self._mount(tmp_path, monkeypatch)
         monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "mount")
