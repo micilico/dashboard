@@ -128,12 +128,18 @@ services:
       CLOUD_PANEL_PORT: ${CLOUD_PANEL_PORT:-3130}
       CLOUD_PANEL_MOUNT_PATH: /mnt/ultra-media
       # rclone config for streaming Gofile imports (`rclone rcat`). Mounted
-      # read-only below; the host copy must be readable by `nobody` (0644).
+      # read-only below; the host file must be readable by `nobody`
+      # (`chmod o+r ~/.config/rclone/rclone.conf` or an ACL for uid 65534).
       CLOUD_PANEL_RCLONE_CONFIG: /run/secrets/rclone_conf
       CLOUD_PANEL_RCLONE_CACHE_DIR: /tmp/rclone
+      # Defaults match this deployment (docker0 gateway exposes the host rc
+      # API); override from the shell or the root .env if needed.
+      CLOUD_PANEL_GOFILE_UPLOAD_MODE: ${CLOUD_PANEL_GOFILE_UPLOAD_MODE:-rclone}
+      CLOUD_PANEL_RCLONE_REMOTE: ${CLOUD_PANEL_RCLONE_REMOTE:-ultracc:downloads}
+      CLOUD_PANEL_RCLONE_RC_URL: ${CLOUD_PANEL_RCLONE_RC_URL:-http://172.17.0.1:5572}
     volumes:
       - type: bind
-        source: ${RCLONE_CONFIG_PATH:-./secrets/rclone.conf}
+        source: ${RCLONE_CONFIG_PATH:-/home/debian/.config/rclone/rclone.conf}
         target: /run/secrets/rclone_conf
         read_only: true
       - type: bind

@@ -116,10 +116,12 @@ Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
   ex. `ultracc:downloads`) en SFTP, via un `.part` distant renommé par
   `rclone moveto`. Aucun fichier n'est écrit sur le disque du VPS, ce qui
   permet les imports de plusieurs centaines de Go. L'image cloud-panel
-  embarque rclone et une copie de la config hôte
-  (`secrets/rclone.conf`, 0644, ignorée par git, chemin surchargeable via
-  `RCLONE_CONFIG_PATH`) est montée en lecture seule dans le conteneur sur
-  `/run/secrets/rclone_conf`. Après
+  embarque rclone et la config hôte (`~/.config/rclone/rclone.conf`, chemin
+  surchargeable via `RCLONE_CONFIG_PATH`) est montée en lecture seule dans le
+  conteneur sur `/run/secrets/rclone_conf` (le fichier doit être lisible par
+  `nobody`, p. ex. `chmod o+r`). `docker-compose.yml` fixe par défaut le mode
+  `rclone`, le remote `ultracc:downloads` et l'API rc `http://172.17.0.1:5572`
+  (surchargeables depuis l'environnement ou le `.env` racine). Après
   l'upload, `vfs/refresh` est appelé sur l'API rc locale
   (`CLOUD_PANEL_RCLONE_RC_URL`) pour que le montage voie les fichiers avant
   le rangement.
