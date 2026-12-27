@@ -57,6 +57,8 @@ from logging import basicConfig, getLogger
 
 
 basicConfig(level=os.getenv("CLOUD_PANEL_LOG_LEVEL", "INFO"))
+getLogger("httpx").setLevel("WARNING")
+getLogger("httpcore").setLevel("WARNING")
 logger = getLogger("cloud_panel")
 
 
