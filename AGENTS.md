@@ -516,6 +516,15 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_GOFILE_LIBRARY_ROOT` | Racine de la bibliothèque cible du rangement auto (défaut `qbittorrent` ; vide = dossiers médias à la racine du montage) |
 | `CLOUD_PANEL_GOFILE_AUTO_ORGANIZE` | Rangement automatique après téléchargement si le plan est prêt (défaut true) |
 | `CLOUD_PANEL_GOFILE_MAX_FILE_BYTES` | Taille maximale par fichier en octets (0 = illimité) |
+| `CLOUD_PANEL_GOFILE_UPLOAD_MODE` | Transport des fichiers : `mount` (écriture dans le montage, cache VFS sur le disque du VPS) ou `rclone` (flux direct `rclone rcat` vers le remote, sans copie locale ; recommandé). Défaut `mount` dans le code, `rclone` dans l'exemple d'env |
+| `CLOUD_PANEL_GOFILE_MOUNT_MAX_FILE_BYTES` | Mode `mount` uniquement : refus des fichiers plus gros que cette limite en octets (défaut 4 Gio, 0 = désactivé). En mode `mount`, rclone n'uploade un fichier qu'à sa fermeture : tout le fichier doit tenir dans le cache VFS / le disque du VPS |
+| `CLOUD_PANEL_RCLONE_BIN` | Binaire rclone utilisé en mode `rclone` (défaut `rclone`, fourni par l'image cloud-panel) |
+| `CLOUD_PANEL_RCLONE_CONFIG` | Config rclone passée à `--config` (dans Docker : `/run/secrets/rclone_conf`, bind-mount lecture seule de `${RCLONE_CONFIG_PATH:-./secrets/rclone.conf}`, copie 0644 de la config hôte ignorée par git) |
+| `CLOUD_PANEL_RCLONE_CACHE_DIR` | Dossier `--cache-dir` de rclone (dans Docker : `/tmp/rclone`, tmpfs) |
+| `CLOUD_PANEL_RCLONE_REMOTE` | Préfixe distant équivalent à `CLOUD_PANEL_MOUNT_PATH` (ex. `ultracc:downloads`) ; obligatoire en mode `rclone`, sans valeur par défaut dans le code |
+| `CLOUD_PANEL_RCLONE_SFTP_CHUNK_SIZE` / `CLOUD_PANEL_RCLONE_SFTP_CONCURRENCY` | Réglages SFTP facultatifs de `rclone rcat` (vides = défauts rclone 32Ki / 64 ; mesurés suffisants pour ~46 Mio/s) |
+| `CLOUD_PANEL_RCLONE_CONTROL_TIMEOUT_SECONDS` / `CLOUD_PANEL_RCLONE_FINISH_TIMEOUT_SECONDS` | Timeouts des commandes rclone courtes (`moveto`, `deletefile`, `purge` ; défaut 30 s) et du flush final après fermeture de stdin (défaut 600 s) |
+| `CLOUD_PANEL_RCLONE_RC_URL` | API rc locale de rclone pour `vfs/refresh` après un upload direct (défaut `http://127.0.0.1:5572` ; sur le VPS `http://172.17.0.1:5572`, pont Docker) |
 | `CLOUD_PANEL_GOFILE_WT_SECRET` | Secret du jeton de site Gofile (`wt.obf.js`), à surcharger si Gofile le fait tourner |
 | `CLOUD_PANEL_GOFILE_TIMEOUT_SECONDS` | Timeout des appels API/téléchargements Gofile (défaut 30 s) |
 | `CLOUD_PANEL_GOFILE_CHUNK_SIZE` | Taille des blocs de téléchargement Gofile (défaut 1 Mio) |

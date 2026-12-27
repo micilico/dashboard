@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import config
 from .config import RCLONE_RC_PASS, RCLONE_RC_URL, RCLONE_RC_USER, RCLONE_REFRESH_MODE
 
 logger = logging.getLogger(__name__)
@@ -93,3 +94,55 @@ refresh_queue = TargetedRefreshQueue()
 
 def schedule_targeted_refresh(paths: list[str]) -> None:
     refresh_queue.schedule(paths)
+
+
+def refresh_paths_now(
+    paths: list[str],
+    *,
+    recursive: bool = False,
+    timeout: float = 3.0,
+    transport: httpx.BaseTransport | None = None,
+) -> bool:
+    """Synchronously refresh rclone VFS listings through the local RC API.
+
+    Used after bytes were written to the remote outside the mount (``rclone
+    rcat``): the mount's directory cache would otherwise hide the new files
+    from the organizer. Best effort: RC availability never fails the import.
+    Only relative directory paths are sent, never the RC URL or credentials.
+    """
+    clean = sorted(
+        {
+            path.strip("/").replace("\\", "/")
+            for path in paths
+            if isinstance(path, str) and path.strip("/")
+        }
+    )
+    base = config.RCLONE_RC_URL.rstrip("/")
+    if not clean or not base:
+        return False
+    auth = (
+        (config.RCLONE_RC_USER, config.RCLONE_RC_PASS)
+        if config.RCLONE_RC_USER
+        else None
+    )
+    ok = True
+    try:
+        with httpx.Client(
+            auth=auth,
+            timeout=httpx.Timeout(timeout, connect=min(1.0, timeout)),
+            transport=transport,
+        ) as client:
+            for path in clean:
+                try:
+                    response = client.post(
+                        f"{base}/vfs/refresh",
+                        data={"dir": path, "recursive": "true" if recursive else "false"},
+                    )
+                    response.raise_for_status()
+                except Exception as exc:
+                    ok = False
+                    logger.info("rclone refresh unavailable (%s)", exc.__class__.__name__)
+    except Exception as exc:  # pragma: no cover - client construction failure
+        logger.info("rclone refresh unavailable (%s)", exc.__class__.__name__)
+        return False
+    return ok

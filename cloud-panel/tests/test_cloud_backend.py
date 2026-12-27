@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -3452,6 +3453,296 @@ class TestGofileImport:
         result = gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
         assert result["stagingPath"] == "gofile/CODE-2"
         assert (tmp_path / "gofile" / "CODE-2" / "random.bin").exists()
+
+    # ── Direct rclone upload (no VFS cache on the VPS disk) ──
+
+    def _fake_rclone(self, tmp_path, monkeypatch, *, remote_root=None, fail_on=""):
+        """Executable fake rclone storing ``fake:`` targets under remote_root."""
+        root = remote_root or (tmp_path / "remote")
+        script = tmp_path / "fake-rclone"
+        log = tmp_path / "rclone-calls.jsonl"
+        refreshes: list[tuple[list[str], bool]] = []
+        source = '''#!/usr/bin/env python3
+import json, os, shutil, sys
+
+LOG = "__LOG__"
+ROOT = "__ROOT__"
+FAIL_ON = "__FAIL_ON__"
+
+
+def local(target):
+    if not target.startswith("fake:"):
+        raise SystemExit("unexpected remote")
+    rest = target[len("fake:"):]
+    if rest.startswith("/"):
+        return rest
+    return os.path.join(ROOT, rest)
+
+
+args = sys.argv[1:]
+sub = args[0]
+rest = args[1:]
+positional = []
+i = 0
+value_flags = {"--config", "--cache-dir", "--sftp-chunk-size", "--sftp-concurrency", "--log-level"}
+while i < len(rest):
+    if rest[i] in value_flags and i + 1 < len(rest):
+        i += 2
+    else:
+        positional.append(rest[i])
+        i += 1
+with open(LOG, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"args": args}) + "\\n")
+if sub == FAIL_ON:
+    sys.stderr.write("sftp: connection closed\\n")
+    sys.exit(1)
+if sub == "rcat":
+    path = local(positional[0])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as out:
+        while True:
+            chunk = sys.stdin.buffer.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+elif sub == "moveto":
+    os.makedirs(os.path.dirname(local(positional[1])), exist_ok=True)
+    os.replace(local(positional[0]), local(positional[1]))
+elif sub == "deletefile":
+    try:
+        os.unlink(local(positional[0]))
+    except FileNotFoundError:
+        pass
+elif sub == "purge":
+    shutil.rmtree(local(positional[0]), ignore_errors=True)
+else:
+    sys.exit(2)
+'''
+        source = (
+            source.replace("__LOG__", str(log))
+            .replace("__ROOT__", str(root))
+            .replace("__FAIL_ON__", fail_on)
+        )
+        script.write_text(source, encoding="utf-8")
+        script.chmod(0o755)
+        monkeypatch.setattr("cloud_panel.config.RCLONE_BIN", str(script))
+        monkeypatch.setattr("cloud_panel.config.RCLONE_CONFIG", "/run/secrets/rclone_conf")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_CACHE_DIR", "/tmp/rclone")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_REMOTE", f"fake:{root}")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_SFTP_CHUNK_SIZE", "")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_SFTP_CONCURRENCY", 0)
+        monkeypatch.setattr("cloud_panel.config.RCLONE_CONTROL_TIMEOUT_SECONDS", 10.0)
+        monkeypatch.setattr("cloud_panel.config.RCLONE_FINISH_TIMEOUT_SECONDS", 10.0)
+
+        def fake_refresh(paths, *, recursive=False, timeout=3.0, transport=None):
+            refreshes.append((list(paths), recursive))
+            return True
+
+        monkeypatch.setattr("cloud_panel.rclone_refresh.refresh_paths_now", fake_refresh)
+        return log, root, refreshes
+
+    @staticmethod
+    def _rclone_calls(log):
+        if not log.exists():
+            return []
+        return [json.loads(line)["args"] for line in log.read_text().splitlines() if line.strip()]
+
+    def test_run_import_rclone_mode_streams_and_organizes(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        log, _root, refreshes = self._fake_rclone(tmp_path, monkeypatch, remote_root=tmp_path)
+        monkeypatch.setattr("cloud_panel.config.RCLONE_SFTP_CHUNK_SIZE", "256Ki")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_SFTP_CONCURRENCY", 128)
+        (tmp_path / "qbittorrent").mkdir()
+        files = [self._file("Dune.2021.1080p.mkv", parts=("Dune.2021.1080p",), size=5, file_id="f1")]
+
+        class MixedClient(gofile.GofileClient):
+            def resolve(self, content_id, password=None):
+                return list(files)
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={"content-type": "video/x-matroska"},
+                stream=httpx.ByteStream(b"movie"),
+            )
+
+        client = MixedClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            result = gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        finally:
+            client.close()
+
+        assert result["outcome"] == "organized"
+        assert result["files"] == 1
+        assert (tmp_path / "qbittorrent" / "Films" / "Dune (2021)" / "Dune.2021.1080p.mkv").read_bytes() == b"movie"
+        calls = self._rclone_calls(log)
+        rcat = next(call for call in calls if call[0] == "rcat")
+        part = f"fake:{tmp_path}/gofile/CODE/Dune.2021.1080p/Dune.2021.1080p.mkv.part"
+        final = f"fake:{tmp_path}/gofile/CODE/Dune.2021.1080p/Dune.2021.1080p.mkv"
+        assert rcat[-1] == part
+        assert "--config" in rcat and "/run/secrets/rclone_conf" in rcat
+        assert "--sftp-chunk-size" in rcat and "256Ki" in rcat
+        assert "--sftp-concurrency" in rcat and "128" in rcat
+        moveto = next(call for call in calls if call[0] == "moveto")
+        assert moveto[-2:] == [part, final]
+        assert (["gofile/CODE"], True) in refreshes
+        assert not list(tmp_path.glob("gofile/**/*.part"))
+
+    def test_run_import_rclone_failure_purges_remote_staging(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        log, _root, refreshes = self._fake_rclone(
+            tmp_path, monkeypatch, remote_root=tmp_path, fail_on="moveto"
+        )
+        (tmp_path / "qbittorrent").mkdir()
+        files = [self._file("Dune.2021.1080p.mkv", size=5, file_id="f1")]
+
+        class MixedClient(gofile.GofileClient):
+            def resolve(self, content_id, password=None):
+                return list(files)
+
+        def handler(request):
+            return httpx.Response(200, stream=httpx.ByteStream(b"movie"))
+
+        client = MixedClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        finally:
+            client.close()
+
+        assert info.value.code == "gofile_upload_failed"
+        assert info.value.recovery
+        assert not (tmp_path / "gofile" / "CODE").exists()
+        subs = [call[0] for call in self._rclone_calls(log)]
+        assert "rcat" in subs and "moveto" in subs and "purge" in subs
+        assert (["gofile"], False) in refreshes
+        assert not list(tmp_path.glob("gofile/**/*.part"))
+
+    def test_client_download_remote_cancel_cleans_remote_part(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_CHUNK_SIZE", 4)
+        uploader = gofile.RcloneRemote()
+        state = {"chunks": 0}
+
+        def handler(request):
+            return httpx.Response(200, stream=httpx.ByteStream(b"abcdefgh"))
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                client.download_remote(
+                    self._file("part.bin", size=8),
+                    "gofile/CODE/part.bin",
+                    uploader=uploader,
+                    on_chunk=lambda _count: state.__setitem__("chunks", state["chunks"] + 1),
+                    cancelled=lambda: state["chunks"] >= 1,
+                )
+            assert info.value.code == "gofile_cancelled"
+        finally:
+            client.close()
+        assert not (root / "gofile" / "CODE" / "part.bin.part").exists()
+        assert not (root / "gofile" / "CODE" / "part.bin").exists()
+        subs = [call[0] for call in self._rclone_calls(log)]
+        assert "deletefile" in subs and "moveto" not in subs
+
+    def test_client_download_remote_maps_rclone_failure(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch, fail_on="rcat")
+        uploader = gofile.RcloneRemote()
+
+        def handler(request):
+            return httpx.Response(200, stream=httpx.ByteStream(b"payload"))
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                client.download_remote(self._file("a.bin", size=7), "gofile/CODE/a.bin", uploader=uploader)
+        finally:
+            client.close()
+        assert info.value.code == "gofile_upload_failed"
+        assert not (root / "gofile" / "CODE" / "a.bin.part").exists()
+        assert not (root / "gofile" / "CODE" / "a.bin").exists()
+        subs = [call[0] for call in self._rclone_calls(log)]
+        assert "rcat" in subs and "deletefile" in subs and "moveto" not in subs
+
+    def test_run_import_rejects_too_large_file_in_mount_mode(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "mount")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_MOUNT_MAX_FILE_BYTES", 4)
+        client = self._FakeClient([self._file("big.mkv", size=10)])
+        with pytest.raises(gofile.GofileError) as info:
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        assert info.value.code == "gofile_too_large_for_mount"
+        assert info.value.recovery
+        assert client.downloaded == []
+        assert not (tmp_path / "gofile").exists()
+
+    def test_run_import_allows_large_file_without_mount_guard_in_rclone_mode(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_MOUNT_MAX_FILE_BYTES", 4)
+        self._fake_rclone(tmp_path, monkeypatch, remote_root=tmp_path)
+        (tmp_path / "qbittorrent").mkdir()
+        files = [self._file("Dune.2021.1080p.mkv", size=5, file_id="f1")]
+        import httpx
+
+        class MixedClient(gofile.GofileClient):
+            def resolve(self, content_id, password=None):
+                return list(files)
+
+        def handler(request):
+            return httpx.Response(200, stream=httpx.ByteStream(b"movie"))
+
+        client = MixedClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            result = gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=client)
+        finally:
+            client.close()
+        assert result["outcome"] == "organized"
+
+    def test_run_import_requires_rclone_remote_in_rclone_mode(self, tmp_path, monkeypatch):
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_REMOTE", "")
+        with pytest.raises(gofile.GofileError) as info:
+            gofile.run_gofile_import(self._Ctx(), url="https://gofile.io/d/CODE", client=self._FakeClient([]))
+        assert info.value.code == "gofile_upload_unconfigured"
+
+    def test_refresh_paths_now_posts_vfs_refresh(self, monkeypatch):
+        import httpx
+        import cloud_panel.rclone_refresh as rclone_refresh
+
+        monkeypatch.setattr("cloud_panel.config.RCLONE_RC_URL", "http://172.17.0.1:5572")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_RC_USER", "")
+        monkeypatch.setattr("cloud_panel.config.RCLONE_RC_PASS", "")
+        seen = []
+
+        def handler(request):
+            seen.append((str(request.url), request.content.decode("utf-8")))
+            return httpx.Response(200, json={})
+
+        assert rclone_refresh.refresh_paths_now(
+            ["gofile/CODE/"], recursive=True, transport=httpx.MockTransport(handler)
+        ) is True
+        assert len(seen) == 1
+        assert seen[0][0] == "http://172.17.0.1:5572/vfs/refresh"
+        assert "dir=gofile%2FCODE" in seen[0][1]
+        assert "recursive=true" in seen[0][1]
+
+        def failing(request):
+            return httpx.Response(500, json={})
+
+        assert rclone_refresh.refresh_paths_now(
+            ["gofile/CODE"], transport=httpx.MockTransport(failing)
+        ) is False
+        assert rclone_refresh.refresh_paths_now(["  "]) is False
 
     # ── Routes and error envelope ──
 

@@ -95,6 +95,34 @@ GOFILE_LIBRARY_ROOT = os.getenv("CLOUD_PANEL_GOFILE_LIBRARY_ROOT", "qbittorrent"
 GOFILE_AUTO_ORGANIZE = os.getenv("CLOUD_PANEL_GOFILE_AUTO_ORGANIZE", "true").strip().lower() in {"1", "true", "yes", "on"}
 # Per-file ceiling in bytes (0 = no limit).
 GOFILE_MAX_FILE_BYTES = max(0, int(os.getenv("CLOUD_PANEL_GOFILE_MAX_FILE_BYTES", "0")))
+# How downloaded bytes reach the remote library:
+#   mount  - write into the rclone FUSE mount (uses its VFS cache on the VPS disk)
+#   rclone - stream straight to the remote with `rclone rcat` (no VPS disk copy)
+GOFILE_UPLOAD_MODE = os.getenv("CLOUD_PANEL_GOFILE_UPLOAD_MODE", "mount").strip().lower()
+# In mount mode the whole file must fit in the rclone VFS cache before upload
+# starts. Refuse larger files instead of filling the VPS disk (0 = no guard).
+GOFILE_MOUNT_MAX_FILE_BYTES = max(
+    0, int(os.getenv("CLOUD_PANEL_GOFILE_MOUNT_MAX_FILE_BYTES", str(4 * 1024 * 1024 * 1024)))
+)
+# rclone streaming upload settings (mode "rclone").
+RCLONE_BIN = os.getenv("CLOUD_PANEL_RCLONE_BIN", "rclone").strip() or "rclone"
+RCLONE_CONFIG = os.getenv("CLOUD_PANEL_RCLONE_CONFIG", "").strip()
+RCLONE_CACHE_DIR = os.getenv("CLOUD_PANEL_RCLONE_CACHE_DIR", "").strip()
+# Remote prefix that mirrors MOUNT_PATH, e.g. "ultracc:downloads".
+RCLONE_REMOTE = os.getenv("CLOUD_PANEL_RCLONE_REMOTE", "").strip().rstrip("/")
+# Empty values keep rclone's own defaults (32Ki / 64 for the sftp backend).
+RCLONE_SFTP_CHUNK_SIZE = os.getenv("CLOUD_PANEL_RCLONE_SFTP_CHUNK_SIZE", "").strip()
+RCLONE_SFTP_CONCURRENCY = max(
+    0, int(os.getenv("CLOUD_PANEL_RCLONE_SFTP_CONCURRENCY", "0") or "0")
+)
+# Timeout for short rclone control commands (moveto, deletefile, purge).
+RCLONE_CONTROL_TIMEOUT_SECONDS = max(
+    1.0, float(os.getenv("CLOUD_PANEL_RCLONE_CONTROL_TIMEOUT_SECONDS", "30"))
+)
+# Time allowed for rclone to flush after stdin is closed.
+RCLONE_FINISH_TIMEOUT_SECONDS = max(
+    1.0, float(os.getenv("CLOUD_PANEL_RCLONE_FINISH_TIMEOUT_SECONDS", "600"))
+)
 # Gofile signs content requests with a short-lived website token
 # (sha256 of user-agent, language, account token, 4-hour time slot and a
 # secret baked in gofile.io/js/wt.obf.js). Gofile rotates that secret from

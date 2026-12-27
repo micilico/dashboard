@@ -1,10 +1,15 @@
 """Gofile link import.
 
 A gofile.io share link is resolved through the public Gofile API, downloaded
-into a staging folder of the rclone mount, then handed to the media organizer.
-The organizer targets the same library folders as Torrent Panel, so imported
-content is sorted exactly like the rest of the library. Anything the organizer
-cannot classify safely (conflict, unknown media) stays in staging for review.
+into a staging folder, then handed to the media organizer. The organizer
+targets the same library folders as Torrent Panel, so imported content is
+sorted exactly like the rest of the library. Anything the organizer cannot
+classify safely (conflict, unknown media) stays in staging for review.
+
+Bytes reach the staging folder either through the rclone FUSE mount (``mount``
+mode, VFS-cached on the VPS disk until the file is closed) or straight to the
+remote with ``rclone rcat`` (``rclone`` mode: streaming, no local copy, suited
+to very large files).
 """
 
 from __future__ import annotations
@@ -15,15 +20,17 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .. import config
+from .. import config, rclone_refresh
 from ..security import resolve_path_within
 from ..storage import invalidate_after_mutation
 from . import media
@@ -80,6 +87,210 @@ class GofileError(Exception):
     @property
     def public_error(self) -> dict[str, str]:
         return {"code": self.code, "message": self.message, "recovery": self.recovery}
+
+
+class RcloneError(Exception):
+    """Internal rclone subprocess failure (translated to a public GofileError)."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+
+
+def _raise_if_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise GofileError(
+            "gofile_cancelled",
+            "Téléchargement annulé.",
+            "Relancer l'import",
+        )
+
+
+class _RcatWriter:
+    """stdin pipe of one ``rclone rcat`` streaming upload process."""
+
+    def __init__(self, process: subprocess.Popen[bytes], stderr: BinaryIO) -> None:
+        self._process = process
+        self._stderr = stderr
+        self._closed = False
+
+    def _stderr_tail(self) -> str:
+        try:
+            self._stderr.seek(0)
+            raw = self._stderr.read() or b""
+        except (OSError, ValueError):
+            return ""
+        lines = [line.strip() for line in raw.decode("utf-8", "replace").splitlines() if line.strip()]
+        return lines[-1][:200] if lines else ""
+
+    def _close_stderr(self) -> None:
+        try:
+            self._stderr.close()
+        except OSError:
+            pass
+
+    def _kill(self) -> None:
+        if self._process.poll() is not None:
+            return
+        try:
+            self._process.terminate()
+            self._process.wait(timeout=2.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                self._process.kill()
+                self._process.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def write(self, chunk: bytes) -> None:
+        stream = self._process.stdin
+        if stream is None:
+            raise RcloneError("rclone_rcat", "stdin unavailable")
+        try:
+            stream.write(chunk)
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            detail = self._stderr_tail() or exc.__class__.__name__
+            raise RcloneError("rclone_rcat", detail) from exc
+
+    def finish(self, *, cancelled: Callable[[], bool] | None = None) -> None:
+        """Close stdin, wait for rclone to flush the remaining SFTP chunks."""
+        self._closed = True
+        stream = self._process.stdin
+        if stream is not None:
+            try:
+                stream.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        deadline = time.monotonic() + config.RCLONE_FINISH_TIMEOUT_SECONDS
+        while True:
+            try:
+                code = self._process.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if cancelled is not None and cancelled():
+                    self._kill()
+                    self._close_stderr()
+                    raise GofileError(
+                        "gofile_cancelled",
+                        "Téléchargement annulé.",
+                        "Relancer l'import",
+                    ) from None
+                if time.monotonic() >= deadline:
+                    self._kill()
+                    self._close_stderr()
+                    raise RcloneError("rclone_rcat_timeout", "flush timeout") from None
+        detail = self._stderr_tail() if code != 0 else ""
+        self._close_stderr()
+        if code != 0:
+            raise RcloneError("rclone_rcat", f"exit={code} {detail}".strip())
+
+    def abort(self) -> None:
+        """Stop the upload and discard its stderr buffer (best effort)."""
+        self._closed = True
+        stream = self._process.stdin
+        if stream is not None:
+            try:
+                stream.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        self._kill()
+        self._close_stderr()
+
+
+class RcloneRemote:
+    """Stream uploads straight to the rclone remote, bypassing the FUSE mount.
+
+    The mount caches every file opened for writing in its VFS cache (on the
+    VPS disk) and only starts uploading once the file is closed. ``rclone
+    rcat`` instead streams stdin to the backend with backpressure, so a
+    hundred-gigabyte import never touches the VPS disk.
+    """
+
+    def __init__(self, remote_prefix: str | None = None) -> None:
+        prefix = (config.RCLONE_REMOTE if remote_prefix is None else remote_prefix).strip().rstrip("/")
+        if not prefix or ":" not in prefix:
+            raise RcloneError("gofile_upload_unconfigured", "remote prefix missing")
+        self._prefix = prefix
+
+    def path(self, relative: str) -> str:
+        clean = _safe_relative(relative, fallback="")
+        if not clean:
+            raise RcloneError("gofile_upload_path", "invalid relative path")
+        return f"{self._prefix}/{clean}"
+
+    @staticmethod
+    def _base_args(subcommand: str) -> list[str]:
+        args = [config.RCLONE_BIN, subcommand]
+        if config.RCLONE_CONFIG:
+            args += ["--config", config.RCLONE_CONFIG]
+        if config.RCLONE_CACHE_DIR:
+            args += ["--cache-dir", config.RCLONE_CACHE_DIR]
+        return args
+
+    def _run(self, subcommand: str, *args: str, timeout: float | None = None) -> None:
+        command = [*self._base_args(subcommand), *args]
+        try:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=timeout or config.RCLONE_CONTROL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RcloneError(f"rclone_{subcommand}", exc.__class__.__name__) from exc
+        if completed.returncode != 0:
+            lines = [
+                line.strip()
+                for line in (completed.stderr or b"").decode("utf-8", "replace").splitlines()
+                if line.strip()
+            ]
+            detail = lines[-1][:200] if lines else f"exit={completed.returncode}"
+            logger.warning("rclone %s failed (%s)", subcommand, detail)
+            raise RcloneError(f"rclone_{subcommand}", detail)
+
+    def move(self, source: str, destination: str) -> None:
+        self._run("moveto", source, destination)
+
+    def delete_quietly(self, target: str) -> None:
+        try:
+            self._run("deletefile", target)
+        except RcloneError:
+            pass
+
+    def purge_quietly(self, relative: str) -> None:
+        try:
+            target = self.path(relative)
+        except RcloneError:
+            return
+        try:
+            self._run("purge", target, timeout=max(config.RCLONE_CONTROL_TIMEOUT_SECONDS, 120.0))
+        except RcloneError:
+            pass
+
+    def start_upload(self, target: str) -> _RcatWriter:
+        command = [*self._base_args("rcat"), "--log-level", "ERROR"]
+        if config.RCLONE_SFTP_CHUNK_SIZE:
+            command += ["--sftp-chunk-size", config.RCLONE_SFTP_CHUNK_SIZE]
+        if config.RCLONE_SFTP_CONCURRENCY > 0:
+            command += ["--sftp-concurrency", str(config.RCLONE_SFTP_CONCURRENCY)]
+        command.append(target)
+        # stderr goes to an unlinked temp file: a chatty rclone can never block
+        # on a full pipe, and nothing is left behind on disk after the upload.
+        stderr = tempfile.TemporaryFile()
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
+        except OSError as exc:
+            stderr.close()
+            raise RcloneError("rclone_rcat", exc.__class__.__name__) from exc
+        return _RcatWriter(process, stderr)
 
 
 @dataclass(slots=True)
@@ -571,6 +782,32 @@ class GofileClient:
             elif kind == "file":
                 self._append_file(files, parts, child, used_names)
 
+    def _download_headers(self, item: GofileFile) -> dict[str, str]:
+        _ensure_download_url(item.link)
+        token = self.account_token()
+        return {**self._base_headers(), "Cookie": f"accountToken={token}"}
+
+    @staticmethod
+    def _check_download_response(response: httpx.Response, item: GofileFile) -> None:
+        if response.status_code != 200:
+            retryable = response.status_code in {429, 500, 502, 503, 504}
+            raise GofileError(
+                "gofile_file_unavailable" if not retryable else "gofile_unavailable",
+                (
+                    f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
+                    if not retryable
+                    else "Gofile est temporairement indisponible."
+                ),
+                "Réessayer plus tard",
+            )
+        content_type = response.headers.get("content-type", "").lower()
+        if content_type.startswith("text/html"):
+            raise GofileError(
+                "gofile_file_unavailable",
+                f"Le lien de téléchargement de « {item.name} » a expiré.",
+                "Réessayer",
+            )
+
     def download(
         self,
         item: GofileFile,
@@ -579,48 +816,26 @@ class GofileClient:
         on_chunk: Callable[[int], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
-        """Stream one file to ``destination`` through a ``.part`` temp file."""
-        _ensure_download_url(item.link)
-        token = self.account_token()
-        headers = {**self._base_headers(), "Cookie": f"accountToken={token}"}
+        """Stream one file to ``destination`` through a ``.part`` temp file.
+
+        This is the mount transport: bytes land in the mount's VFS cache and
+        rclone only uploads once the file is closed. Prefer ``download_remote``
+        when the VPS disk cannot hold the whole file.
+        """
+        headers = self._download_headers(item)
         temporary = f"{destination}.part"
         attempts = 3
 
-        def check_cancel() -> None:
-            if cancelled is not None and cancelled():
-                raise GofileError(
-                    "gofile_cancelled",
-                    "Téléchargement annulé.",
-                    "Relancer l'import",
-                )
-
         for attempt in range(attempts):
-            check_cancel()
+            _raise_if_cancelled(cancelled)
             try:
                 with self._client.stream("GET", item.link, headers=headers) as response:
-                    if response.status_code != 200:
-                        retryable = response.status_code in {429, 500, 502, 503, 504}
-                        raise GofileError(
-                            "gofile_file_unavailable" if not retryable else "gofile_unavailable",
-                            (
-                                f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
-                                if not retryable
-                                else "Gofile est temporairement indisponible."
-                            ),
-                            "Réessayer plus tard",
-                        )
-                    content_type = response.headers.get("content-type", "").lower()
-                    if content_type.startswith("text/html"):
-                        raise GofileError(
-                            "gofile_file_unavailable",
-                            f"Le lien de téléchargement de « {item.name} » a expiré.",
-                            "Réessayer",
-                        )
+                    self._check_download_response(response, item)
                     with open(temporary, "wb") as handle:
                         for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
                             if not chunk:
                                 continue
-                            check_cancel()
+                            _raise_if_cancelled(cancelled)
                             handle.write(chunk)
                             if on_chunk is not None:
                                 on_chunk(len(chunk))
@@ -631,6 +846,74 @@ class GofileClient:
                 raise
             except (httpx.HTTPError, OSError) as exc:
                 _remove_quietly(temporary)
+                if attempt + 1 >= attempts:
+                    logger.warning("gofile download failed (%s)", exc.__class__.__name__)
+                    raise GofileError(
+                        "gofile_download_failed",
+                        f"Téléchargement de « {item.name} » impossible.",
+                        "Réessayer plus tard",
+                    ) from exc
+                self._sleep(float(attempt + 1))
+
+    def download_remote(
+        self,
+        item: GofileFile,
+        remote_relative: str,
+        *,
+        uploader: RcloneRemote,
+        on_chunk: Callable[[int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        """Stream one file straight to the remote through ``rclone rcat``.
+
+        The remote temp path (``<final>.part``) is renamed with ``rclone
+        moveto`` once rclone has accepted every byte; any failure or
+        cancellation deletes it so a partial upload never reaches the library.
+        """
+        headers = self._download_headers(item)
+        final = uploader.path(remote_relative)
+        temporary = f"{final}.part"
+        attempts = 3
+
+        for attempt in range(attempts):
+            _raise_if_cancelled(cancelled)
+            writer: _RcatWriter | None = None
+            try:
+                with self._client.stream("GET", item.link, headers=headers) as response:
+                    self._check_download_response(response, item)
+                    writer = uploader.start_upload(temporary)
+                    for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
+                        if not chunk:
+                            continue
+                        _raise_if_cancelled(cancelled)
+                        # Blocks when rclone is slower than Gofile: natural
+                        # backpressure, progress still counts accepted bytes.
+                        writer.write(chunk)
+                        if on_chunk is not None:
+                            on_chunk(len(chunk))
+                writer.finish(cancelled=cancelled)
+                writer = None
+                uploader.move(temporary, final)
+                return
+            except GofileError:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
+                raise
+            except RcloneError as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
+                logger.warning("gofile remote upload failed (%s)", exc.code)
+                raise GofileError(
+                    "gofile_upload_failed",
+                    f"Envoi de « {item.name} » vers la bibliothèque impossible.",
+                    "Réessayer plus tard ; vérifier l'espace et la connexion rclone",
+                ) from exc
+            except (httpx.HTTPError, OSError) as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
                 if attempt + 1 >= attempts:
                     logger.warning("gofile download failed (%s)", exc.__class__.__name__)
                     raise GofileError(
@@ -685,6 +968,28 @@ def _organize_summary(result: dict[str, Any]) -> dict[str, Any]:
     return {key: result.get(key) for key in _ORGANIZE_EXPORT_KEYS}
 
 
+def _refresh_remote_paths(paths: list[str], *, recursive: bool = False) -> None:
+    """Ask the local rclone RC to re-list directories written outside the mount."""
+    try:
+        rclone_refresh.refresh_paths_now(paths, recursive=recursive)
+    except Exception:  # pragma: no cover - refresh is best effort
+        logger.info("gofile remote refresh failed", exc_info=True)
+
+
+def _cleanup_staging(
+    uploader: RcloneRemote | None,
+    job_dir_abs: str | None,
+    job_dir_rel: str | None,
+) -> None:
+    """Remove a failed import's staging folder, on the remote and in the mount."""
+    if uploader is not None and job_dir_rel:
+        uploader.purge_quietly(job_dir_rel)
+        parent = posixpath.dirname(job_dir_rel)
+        _refresh_remote_paths([parent] if parent else [])
+    if job_dir_abs:
+        shutil.rmtree(job_dir_abs, ignore_errors=True)
+
+
 def run_gofile_import(
     context: object,
     *,
@@ -720,10 +1025,23 @@ def run_gofile_import(
 
     own_client = client is None
     active_client = client or GofileClient(token=config.GOFILE_TOKEN)
+    uploader: RcloneRemote | None = None
     job_dir_rel: str | None = None
     job_dir_abs: str | None = None
     stage = "resolving"
     try:
+        upload_mode = config.GOFILE_UPLOAD_MODE
+        if upload_mode == "rclone":
+            try:
+                uploader = RcloneRemote()
+            except RcloneError:
+                raise GofileError(
+                    "gofile_upload_unconfigured",
+                    "L'envoi direct vers rclone n'est pas configuré.",
+                    "Renseigner CLOUD_PANEL_RCLONE_REMOTE (ex. ultracc:downloads) puis redémarrer Cloud Panel",
+                ) from None
+        elif upload_mode != "mount":
+            logger.warning("unknown gofile upload mode %r, falling back to mount", upload_mode)
         report(message="Résolution du lien Gofile…", progress=0, total=None, data={"phase": "resolving"})
         files = active_client.resolve(content_id, password=password or None)
         if not files:
@@ -732,13 +1050,29 @@ def run_gofile_import(
                 "Ce lien Gofile ne contient aucun fichier.",
                 "Vérifier le lien",
             )
+        if uploader is None and config.GOFILE_MOUNT_MAX_FILE_BYTES:
+            oversized = next(
+                (item for item in files if item.size > config.GOFILE_MOUNT_MAX_FILE_BYTES),
+                None,
+            )
+            if oversized is not None:
+                raise GofileError(
+                    "gofile_too_large_for_mount",
+                    (
+                        f"Le fichier « {oversized.name} » ({_format_bytes(oversized.size)}) dépasse "
+                        "la limite du transit par le montage "
+                        f"({_format_bytes(config.GOFILE_MOUNT_MAX_FILE_BYTES)})."
+                    ),
+                    "Passer CLOUD_PANEL_GOFILE_UPLOAD_MODE à rclone pour envoyer directement vers la bibliothèque",
+                )
         total_bytes = sum(item.size for item in files)
         file_count = len(files)
         logger.info(
-            "gofile_import_start content=%s files=%d total=%s",
+            "gofile_import_start content=%s files=%d total=%s mode=%s",
             content_id,
             file_count,
             _format_bytes(total_bytes),
+            "rclone" if uploader is not None else "mount",
         )
         job_dir_rel, job_dir_abs = _reserve_job_dir(staging_root_rel, content_id)
         stage = "downloading"
@@ -814,9 +1148,23 @@ def run_gofile_import(
                     )
                 emit_download(False, index=index, name=item.name, file_bytes=tracker[0])
 
-            active_client.download(item, destination, on_chunk=on_chunk, cancelled=cancelled)
+            if uploader is not None:
+                active_client.download_remote(
+                    item,
+                    posixpath.join(job_dir_rel, *target_parts),
+                    uploader=uploader,
+                    on_chunk=on_chunk,
+                    cancelled=cancelled,
+                )
+            else:
+                active_client.download(item, destination, on_chunk=on_chunk, cancelled=cancelled)
             downloaded += 1
             emit_download(True, index=index, name=item.name, file_bytes=tracker[0])
+
+        if uploader is not None:
+            # Files were written outside the mount by rclone: refresh the VFS
+            # listing before the organizer scans the staging folder.
+            _refresh_remote_paths([job_dir_rel], recursive=True)
 
         stage = "organizing"
         outcome = "review"
@@ -893,6 +1241,8 @@ def run_gofile_import(
             )
         try:
             invalidate_after_mutation(*refresh_paths)
+            if uploader is not None:
+                _refresh_remote_paths([job_dir_rel], recursive=True)
             if outcome == "organized":
                 _prune_empty_dirs(job_dir_abs, os.path.dirname(job_dir_abs))
         except Exception:  # pragma: no cover - refresh is best effort
@@ -920,11 +1270,11 @@ def run_gofile_import(
         return result
     except GofileError:
         if stage == "downloading" and job_dir_abs:
-            shutil.rmtree(job_dir_abs, ignore_errors=True)
+            _cleanup_staging(uploader, job_dir_abs, job_dir_rel)
         raise
     except Exception:
         if stage == "downloading" and job_dir_abs:
-            shutil.rmtree(job_dir_abs, ignore_errors=True)
+            _cleanup_staging(uploader, job_dir_abs, job_dir_rel)
         logger.exception("gofile import failed")
         raise
     finally:

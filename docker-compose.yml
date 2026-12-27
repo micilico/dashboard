@@ -127,7 +127,15 @@ services:
       CLOUD_PANEL_HOST: 127.0.0.1
       CLOUD_PANEL_PORT: ${CLOUD_PANEL_PORT:-3130}
       CLOUD_PANEL_MOUNT_PATH: /mnt/ultra-media
+      # rclone config for streaming Gofile imports (`rclone rcat`). Mounted
+      # read-only below; the host copy must be readable by `nobody` (0644).
+      CLOUD_PANEL_RCLONE_CONFIG: /run/secrets/rclone_conf
+      CLOUD_PANEL_RCLONE_CACHE_DIR: /tmp/rclone
     volumes:
+      - type: bind
+        source: ${RCLONE_CONFIG_PATH:-./secrets/rclone.conf}
+        target: /run/secrets/rclone_conf
+        read_only: true
       - type: bind
         source: /mnt/ultra-media
         target: /mnt/ultra-media

@@ -109,6 +109,25 @@ transit et la tâche se termine en « à vérifier ». La tâche d'arrière-plan
 se configure avec les variables `CLOUD_PANEL_GOFILE_*` de
 `cloud-panel/.env.example`.
 
+Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
+
+- `rclone` (recommandé) : les octets Gofile sont pipés dans `rclone rcat`,
+  qui les streame directement vers le remote (`CLOUD_PANEL_RCLONE_REMOTE`,
+  ex. `ultracc:downloads`) en SFTP, via un `.part` distant renommé par
+  `rclone moveto`. Aucun fichier n'est écrit sur le disque du VPS, ce qui
+  permet les imports de plusieurs centaines de Go. L'image cloud-panel
+  embarque rclone et une copie de la config hôte
+  (`secrets/rclone.conf`, 0644, ignorée par git, chemin surchargeable via
+  `RCLONE_CONFIG_PATH`) est montée en lecture seule dans le conteneur sur
+  `/run/secrets/rclone_conf`. Après
+  l'upload, `vfs/refresh` est appelé sur l'API rc locale
+  (`CLOUD_PANEL_RCLONE_RC_URL`) pour que le montage voie les fichiers avant
+  le rangement.
+- `mount` (repli) : écriture dans le montage rclone. Le cache VFS conserve
+  le fichier entier jusqu'à sa fermeture (l'upload ne démarre qu'après) :
+  un fichier plus gros que `CLOUD_PANEL_GOFILE_MOUNT_MAX_FILE_BYTES`
+  (défaut 4 Gio) est refusé pour ne pas remplir le disque du VPS.
+
 ### En-tête lisible des paquets PlayStation (`.pkg`)
 
 Quand un fichier `.pkg` (PS4 ou PS5) est partagé depuis Cloud Panel, la page

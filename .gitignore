@@ -1,5 +1,8 @@
 .env
 
+# Host rclone config copy mounted read-only into cloud-panel for `rclone rcat`
+secrets/
+
 # Local agent scratch (change briefs, skills locales)
 .opencode/
 .DS_Store
