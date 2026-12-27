@@ -27,6 +27,11 @@ commit, and resource counters.
 - Caddy bypasses compression for `*/api/events` and sets
   `flush_interval -1` for every proxied event route. All other compression,
   `basic_auth`, CSP, HSTS, and browser security headers remain in force.
+- Caddy serves the dashboard over **HTTP/1.1 only** (`servers { protocols h1 }`
+  in the global options block): in production HTTP/2 halved large-download
+  throughput (21.5 Mo/s vs 43 Mo/s over Caddy loopback, 15 vs 24 Mo/s from the
+  Mac). Browser downloads now get the HTTP/1.1 rate. Re-enable h2/h3 only after
+  measuring that large downloads do not regress.
 
 ### HTTP caching
 
