@@ -3763,7 +3763,7 @@ else:
                     headers={"content-range": "bytes 0-0/64"},
                     stream=httpx.ByteStream(b"x"),
                 )
-            return httpx.Response(503, json={})
+            return httpx.Response(403, json={})
 
         client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
         try:
@@ -3773,13 +3773,42 @@ else:
                     "gofile/CODE/data.bin",
                     uploader=gofile.RcloneRemote(),
                 )
-            assert info.value.code == "gofile_unavailable"
+            assert info.value.code == "gofile_file_unavailable"
         finally:
             client.close()
         assert not (root / "gofile" / "CODE" / "data.bin.part").exists()
         assert not (root / "gofile" / "CODE" / "data.bin").exists()
         subs = [call[0] for call in self._rclone_calls(log)]
         assert "deletefile" in subs and "moveto" not in subs
+
+    def test_client_download_remote_parallel_retries_transient_status(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        _log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        self._enable_small_parallel(monkeypatch)
+        payload = bytes(range(64))
+        seen: list[str | None] = []
+        failures = {"left": 1}
+        inner = self._range_handler(payload, seen)
+
+        def handler(request):
+            if request.headers.get("range") != "bytes=0-0" and failures["left"] > 0:
+                failures["left"] -= 1
+                seen.append(request.headers.get("range"))
+                return httpx.Response(503, json={})
+            return inner(request)
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            client.download_remote(
+                self._file("data.bin", size=len(payload)),
+                "gofile/CODE/data.bin",
+                uploader=gofile.RcloneRemote(),
+            )
+        finally:
+            client.close()
+        assert (root / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert failures["left"] == 0
 
     def test_run_import_rejects_too_large_file_in_mount_mode(self, tmp_path, monkeypatch):
         gofile, _media = self._mount(tmp_path, monkeypatch)

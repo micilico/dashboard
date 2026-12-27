@@ -141,8 +141,10 @@ GOFILE_LOG_INTERVAL_SECONDS = max(
 # consumer writes them to rclone; at most `window` blocks (queue chunks) plus
 # one in-progress block per stream are held in memory. 1 stream disables it.
 GOFILE_PARALLEL_STREAMS = max(1, min(8, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_STREAMS", "4"))))
+# 32 MiB blocks: each Range request pays a fixed start-up latency, and 8 MiB
+# blocks capped the measured pipeline at ~15 MB/s versus ~28 MB/s at 32 MiB.
 GOFILE_PARALLEL_CHUNK_SIZE = max(
-    256 * 1024, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE", str(8 * 1024 * 1024)))
+    256 * 1024, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE", str(32 * 1024 * 1024)))
 )
 GOFILE_PARALLEL_QUEUE_CHUNKS = max(
     1, min(64, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_QUEUE_CHUNKS", "8")))

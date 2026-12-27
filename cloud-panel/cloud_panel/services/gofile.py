@@ -90,6 +90,10 @@ class GofileError(Exception):
         return {"code": self.code, "message": self.message, "recovery": self.recovery}
 
 
+class _RetryableRangeError(Exception):
+    """Transient Gofile answer (429/5xx) while fetching one Range block."""
+
+
 class RcloneError(Exception):
     """Internal rclone subprocess failure (translated to a public GofileError)."""
 
@@ -914,6 +918,15 @@ class GofileClient:
         def stopped() -> bool:
             return stop.is_set() or (cancelled is not None and cancelled())
 
+        def backoff(seconds: float) -> bool:
+            """Interruptible retry pause; False when stopping/cancelling."""
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if stopped():
+                    return False
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+            return not stopped()
+
         def fetch_block(start: int, end: int) -> bytes | None:
             buffer = bytearray()
             offset = start
@@ -931,14 +944,11 @@ class GofileClient:
                                 "Réessayer ; si cela persiste, désactiver CLOUD_PANEL_GOFILE_PARALLEL_STREAMS",
                             )
                         if response.status_code != 206:
-                            retryable = response.status_code in {429, 500, 502, 503, 504}
+                            if response.status_code in {429, 500, 502, 503, 504}:
+                                raise _RetryableRangeError
                             raise GofileError(
-                                "gofile_file_unavailable" if not retryable else "gofile_unavailable",
-                                (
-                                    f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
-                                    if not retryable
-                                    else "Gofile est temporairement indisponible."
-                                ),
+                                "gofile_file_unavailable",
+                                f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment.",
                                 "Réessayer plus tard",
                             )
                         content_type = response.headers.get("content-type", "").lower()
@@ -972,17 +982,27 @@ class GofileClient:
                             )
                         if stop.wait(float(attempt)):
                             return None
+                except _RetryableRangeError:
+                    attempt += 1
+                    if attempt >= 4:
+                        raise GofileError(
+                            "gofile_unavailable",
+                            "Gofile est temporairement indisponible.",
+                            "Réessayer plus tard",
+                        ) from None
+                    if not backoff(0.5 * attempt):
+                        return None
                 except GofileError:
                     raise
                 except (httpx.HTTPError, OSError) as exc:
                     attempt += 1
-                    if attempt >= 3:
+                    if attempt >= 4:
                         raise GofileError(
                             "gofile_download_failed",
                             f"Téléchargement de « {item.name} » impossible.",
                             "Réessayer plus tard",
                         ) from exc
-                    if stop.wait(float(attempt)):
+                    if not backoff(0.5 * attempt):
                         return None
             return bytes(buffer)
 
