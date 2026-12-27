@@ -171,7 +171,19 @@ class StreamingFileResponse(FileResponse):
                         raise RuntimeError("empty_body")
                     await send({"type": "http.response.start", "status": status_code, "headers": raw_headers})
                     headers_sent = True
+                    # Coalesce rclone's small HTTP writes into chunk_size
+                    # (1 MiB) ASGI messages: small writes through Caddy/HTTP2
+                    # over the internet capped throughput around 15 Mo/s.
                     sent = 0
+                    pending = bytearray()
+
+                    async def flush(force: bool = False) -> None:
+                        while len(pending) >= self.chunk_size or (force and pending):
+                            take = self.chunk_size if len(pending) >= self.chunk_size else len(pending)
+                            body_out = bytes(pending[:take])
+                            del pending[:take]
+                            await send({"type": "http.response.body", "body": body_out, "more_body": True})
+
                     while chunk:
                         if expected is not None:
                             remaining = expected - sent
@@ -179,8 +191,9 @@ class StreamingFileResponse(FileResponse):
                                 break
                             if len(chunk) > remaining:
                                 chunk = chunk[:remaining]
-                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                        pending.extend(chunk)
                         sent += len(chunk)
+                        await flush()
                         if expected is not None and sent >= expected:
                             break
                         try:
@@ -189,6 +202,7 @@ class StreamingFileResponse(FileResponse):
                             break
                     if expected is not None and sent < expected:
                         raise RuntimeError(f"short_read {sent}/{expected}")
+                    await flush(force=True)
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
                     return True
             except Exception as exc:
