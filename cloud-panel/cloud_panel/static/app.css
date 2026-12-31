@@ -1079,3 +1079,85 @@
   min-height: 44px;
   width: auto;
 }
+
+/* ── Gestionnaire de téléchargements Gofile ── */
+.downloads-toolbar-btn { gap: var(--space-8); }
+.downloads-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: var(--space-24);
+  padding: var(--space-2) var(--space-8);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.downloads-view { display: grid; gap: var(--space-16); }
+.downloads-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-16); margin-bottom: 0; }
+.downloads-head h2 { margin: 0; }
+.downloads-head .muted { margin: var(--space-4) 0 0; }
+.downloads-summary { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.downloads-summary-item {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 112px;
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.downloads-summary-item span { color: var(--muted); font-size: var(--fs-xs); }
+.downloads-summary-item strong { font-size: var(--fs-lg); font-variant-numeric: tabular-nums; }
+.downloads-section { display: grid; gap: var(--space-12); }
+.downloads-section h3 { margin: 0; font-size: var(--fs-lg); }
+.downloads-list { display: grid; gap: var(--space-12); }
+.download-card {
+  display: grid;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+}
+.download-card[data-state="error"] { border-color: var(--danger-border); }
+.download-card[data-state="done"] { border-color: var(--success-border); }
+.download-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); min-width: 0; }
+.download-card-title { display: grid; gap: var(--space-4); min-width: 0; }
+.download-title { overflow: hidden; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.download-subtitle { overflow: hidden; color: var(--muted); font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
+.download-status {
+  flex: none;
+  padding: var(--space-2) var(--space-8);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--muted);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+.download-card[data-state="running"] .download-status { border-color: color-mix(in oklab, var(--accent), transparent 70%); color: var(--accent); }
+.download-card[data-state="paused"] .download-status { border-color: var(--warning-border); color: var(--warning); }
+.download-card[data-state="error"] .download-status { border-color: var(--danger-border); color: var(--danger); }
+.download-card[data-state="done"] .download-status { border-color: var(--success-border); color: var(--success); }
+.download-progress { inline-size: 100%; block-size: var(--space-8); accent-color: var(--accent); }
+.download-meta { display: flex; flex-wrap: wrap; gap: var(--space-8) var(--space-16); color: var(--muted); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.download-meta strong { color: var(--text); font-weight: 600; }
+.download-body-row { display: flex; align-items: center; gap: var(--space-12); min-width: 0; }
+.download-body-row .download-progress { flex: 1; min-width: 0; }
+.download-sparkline { flex: none; inline-size: 120px; block-size: 28px; color: var(--accent); }
+.download-error { display: grid; gap: var(--space-2); color: var(--danger); font-size: var(--fs-sm); }
+.download-error small { color: var(--muted); }
+.download-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.download-actions .button { min-height: 44px; padding: var(--space-8) var(--space-12); font-size: var(--fs-sm); }
+.downloads-view .skeleton-card { min-block-size: 132px; }
+
+@media (max-width: 767px) {
+  .downloads-head { flex-direction: column; align-items: stretch; }
+  .downloads-summary-item { flex: 1 1 auto; }
+  .download-card-head { align-items: flex-start; }
+  .download-sparkline { inline-size: 72px; }
+}

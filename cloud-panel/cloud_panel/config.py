@@ -68,6 +68,10 @@ JOB_HEAVY_WORKERS = int(os.getenv("CLOUD_PANEL_JOB_HEAVY_WORKERS", "2"))
 JOB_MAX_QUEUED = int(os.getenv("CLOUD_PANEL_JOB_MAX_QUEUED", "32"))
 JOB_MAX_ENTRIES = int(os.getenv("CLOUD_PANEL_JOB_MAX_ENTRIES", "256"))
 JOB_STATE_PATH = Path(os.getenv("CLOUD_PANEL_JOB_STATE_PATH", str(DATA_DIR / "jobs-state.json")))
+DOWNLOADS_STATE_PATH = Path(
+    os.getenv("CLOUD_PANEL_DOWNLOADS_STATE_PATH", str(DATA_DIR / "downloads-state.json"))
+)
+DOWNLOADS_MAX_ENTRIES = max(1, int(os.getenv("CLOUD_PANEL_DOWNLOADS_MAX_ENTRIES", "100")))
 
 EVENTS_INTERVAL_SECONDS = float(os.getenv("CLOUD_PANEL_EVENTS_INTERVAL_SECONDS", "0.5"))
 EVENTS_KEEPALIVE_SECONDS = float(os.getenv("CLOUD_PANEL_EVENTS_KEEPALIVE_SECONDS", "15"))
@@ -186,3 +190,11 @@ GOFILE_RETRY_MAX_BACKOFF_SECONDS = max(
 GOFILE_RETRY_AFTER_MAX_SECONDS = max(
     1.0, float(os.getenv("CLOUD_PANEL_GOFILE_RETRY_AFTER_MAX_SECONDS", "300"))
 )
+# Resumable remote-chunk transport (rclone mode): committed chunk objects stay
+# on the remote until the whole file is assembled. A failed/interrupted import
+# re-downloads only missing chunks. Peak remote space is ~2x the file size
+# during assembly (chunks + final .part).
+GOFILE_REMOTE_CHUNK_BYTES = max(
+    1, int(os.getenv("CLOUD_PANEL_GOFILE_REMOTE_CHUNK_BYTES", str(1024 * 1024 * 1024)))
+)
+GOFILE_PARTS_PATH = os.getenv("CLOUD_PANEL_GOFILE_PARTS_PATH", "gofile/.partial").strip().strip("/") or "gofile/.partial"

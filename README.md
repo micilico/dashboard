@@ -107,7 +107,12 @@ plan est prêt sans conflit ; sinon les fichiers restent dans le dossier de
 transit et la tâche se termine en « à vérifier ». La tâche d'arrière-plan
 `gofile_import` (progression, annulation) est soumise via `POST /api/jobs` et
 se configure avec les variables `CLOUD_PANEL_GOFILE_*` de
-`cloud-panel/.env.example`.
+`cloud-panel/.env.example`. La vue **Téléchargements** de Cloud Panel
+(`GET /api/downloads`, flux SSE `/api/downloads/events`, actions
+pause/reprise/annulation/retrait) affiche les imports en cours avec vitesse,
+ETA, courbe de débit et historique ; les téléchargements en mode `rclone`
+peuvent être repris après échec ou redémarrage (le mot de passe éventuel
+d’un lien protégé est redemandé et n’est jamais persisté).
 
 Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
 
@@ -127,9 +132,16 @@ Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
   le rangement. Les gros fichiers servis en HTTP Range sont récupérés en
   blocs fixes (32 Mio par défaut) sur plusieurs connexions parallèles
   (`CLOUD_PANEL_GOFILE_PARALLEL_STREAMS`, défaut 4) puis réécrits dans
-  l'ordre vers un seul `rclone rcat`, avec une fenêtre mémoire bornée — un
-  seul flux Gofile plafonne vers 25 Mo/s alors que le lien du VPS tient
-  ~45 Mo/s.
+  l'ordre vers des chunks distants (`CLOUD_PANEL_GOFILE_REMOTE_CHUNK_BYTES`,
+  défaut 1 Gio) sous `gofile/.partial/<downloadId>/`, avec une fenêtre
+  mémoire bornée — un seul flux Gofile plafonne vers 25 Mo/s alors que le
+  lien du VPS tient ~45 Mo/s. Une fois tous les chunks committés, le fichier
+  final est assemblé par flux `rclone cat` → `rclone rcat`. En cas d'échec
+  (ou de pause/interruption), les chunks committés sont conservés : la
+  reprise via l'onglet **Téléchargements** de Cloud Panel ne récupère que
+  les chunks manquants avant l'assemblage. L'espace distant utilisé atteint
+  temporairement ~2× la taille du fichier pendant l'assemblage. Le mode
+  `mount` reste sans reprise.
 - `mount` (repli) : écriture dans le montage rclone. Le cache VFS conserve
   le fichier entier jusqu'à sa fermeture (l'upload ne démarre qu'après) :
   un fichier plus gros que `CLOUD_PANEL_GOFILE_MOUNT_MAX_FILE_BYTES`

@@ -325,6 +325,12 @@ curl -I http://127.0.0.1:3130/healthz
 | GET | `/api/session` | Token CSRF |
 | POST | `/api/jobs` | Tâche d'arrière-plan (`organize_preview`, `organize_apply`, `copy`, `gofile_import`, …) |
 | POST | `/api/jobs/{id}/cancel` | Annuler une tâche en cours (import Gofile compris) |
+| GET | `/api/downloads` | Gestionnaire de téléchargements Gofile : actifs, historique, résumé (vitesse totale, restant) |
+| GET | `/api/downloads/events` | Flux SSE des téléchargements (section `downloads`) |
+| POST | `/api/downloads/{id}/pause` | Pause coopérative d'un import Gofile (chunks conservés) |
+| POST | `/api/downloads/{id}/resume` | Reprise d'un import échoué/interrompu/en pause (mot de passe optionnel jamais persisté) |
+| POST | `/api/downloads/{id}/cancel` | Annulation + purge des chunks/staging |
+| POST | `/api/downloads/{id}/remove` | Retirer une entrée terminale de l'historique |
 | GET | `/api/files` | Liste des fichiers (query: path, offset, limit, search) |
 | GET | `/api/files/search` | Recherche récursive des noms (query: q, path, offset, limit) |
 | POST | `/api/files/upload` | Upload fichier (streaming, conflit : rename/overwrite/skip) |
@@ -539,6 +545,8 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_GOFILE_RETRY_MAX_ATTEMPTS` | Tentatives par bloc/flux sur 429/5xx ou coupure réseau avant d'abandonner l'import (défaut 20) |
 | `CLOUD_PANEL_GOFILE_RETRY_BACKOFF_SECONDS` / `CLOUD_PANEL_GOFILE_RETRY_MAX_BACKOFF_SECONDS` | Backoff exponentiel des retries Gofile, base 0,5 s plafonné à 30 s par défaut |
 | `CLOUD_PANEL_GOFILE_RETRY_AFTER_MAX_SECONDS` | Plafond appliqué à l'en-tête `Retry-After` honoré par les retries (défaut 300 s) |
+| `CLOUD_PANEL_GOFILE_REMOTE_CHUNK_BYTES` / `CLOUD_PANEL_GOFILE_PARTS_PATH` | Reprise des imports `rclone` : chunks distants committés (défaut 1 Gio) sous `gofile/.partial/<downloadId>/`, assemblés par `rclone cat` → `rcat` (pic distant ~2× la taille du fichier) |
+| `CLOUD_PANEL_DOWNLOADS_STATE_PATH` / `CLOUD_PANEL_DOWNLOADS_MAX_ENTRIES` | État persistant du gestionnaire de téléchargements Cloud Panel (`data/downloads-state.json`, 100 entrées par défaut) |
 
 ### Prowlarr Panel (`prowlarr-panel/.env`)
 

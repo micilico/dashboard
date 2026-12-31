@@ -1022,4 +1022,112 @@ suite('Import Gofile', () => {
   });
 });
 
+suite('Gestionnaire de téléchargements Gofile', () => {
+  const appSource = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "app.js"),
+    "utf8",
+  );
+  const html = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "index.html"),
+    "utf8",
+  );
+  const css = fs.readFileSync(
+    path.join(__dirname, "..", "cloud_panel", "static", "app.css"),
+    "utf8",
+  );
+
+  test('la vue Téléchargements, le badge et le dialogue mot de passe sont présents', () => {
+    assert.ok(html.includes('id="btnDownloads"'));
+    assert.ok(html.includes('id="downloadsBadge"'));
+    assert.ok(html.includes('id="downloadsView"'));
+    assert.ok(html.includes('id="downloadsActiveList"'));
+    assert.ok(html.includes('id="downloadsHistoryList"'));
+    assert.ok(html.includes('id="downloadsTotalSpeed"'));
+    assert.ok(html.includes('id="downloadsRemaining"'));
+    assert.ok(html.includes('id="downloadPasswordDialog"'));
+    assert.ok(html.includes('id="downloadPasswordInput"'));
+    assert.ok(html.includes('data-nav="downloads"'));
+  });
+
+  test('le front consomme les APIs de téléchargement et le flux SSE', () => {
+    assert.ok(appSource.includes('au("/downloads")'));
+    assert.ok(appSource.includes('au("/downloads/events")'));
+    assert.ok(appSource.includes('/downloads/${encodeURIComponent(downloadId)}/${action}'));
+    assert.ok(appSource.includes('runDownloadAction(download.id, action'));
+    assert.ok(appSource.includes('requestDownloadPassword(download)'));
+    assert.ok(appSource.includes('loadDownloads({ silent: true })'));
+    assert.ok(appSource.includes('startDownloadsLive()'));
+    assert.ok(appSource.includes('stopDownloadsLive()'));
+  });
+
+  test('les actions pause, reprise, annulation et retrait sont exposées', () => {
+    assert.ok(appSource.includes('addAction("Pause", "pause")'));
+    assert.ok(appSource.includes('addAction("Reprendre", "resume"'));
+    assert.ok(appSource.includes('addAction("Annuler", "cancel"'));
+    assert.ok(appSource.includes('addAction("Retirer", "remove"'));
+  });
+
+  test('le rendu des téléchargements reste sans innerHTML sur les données distantes', () => {
+    const start = appSource.indexOf('function renderDownloadCard');
+    const end = appSource.indexOf('function renderDownloads');
+    assert.ok(start >= 0 && end > start);
+    const section = appSource.slice(start, end);
+    assert.ok(!section.includes('innerHTML'));
+    assert.ok(section.includes('textContent'));
+    assert.ok(section.includes('dataset.state'));
+    assert.ok(section.includes('speedHistory'));
+  });
+
+  test('les formats vitesse, durée et ETA sont corrects', () => {
+    const fmtSizeFn = appSource.match(/function fmtSize\(b\) \{[\s\S]*?\n\}/);
+    const speedFn = appSource.match(/function fmtSpeed\(bytesPerSecond\) \{[\s\S]*?\n\}/)[0];
+    const durationFn = appSource.match(/function fmtDuration\(seconds\) \{[\s\S]*?\n\}/)[0];
+    const etaFn = appSource.match(/function fmtEta\(seconds\) \{[\s\S]*?\n\}/)[0];
+    const fmtSize = fmtSizeFn
+      ? new Function(`${fmtSizeFn[0]}; return fmtSize;`)()
+      : (n) => {
+          const v = Number(n) || 0;
+          if (v === 0) return "0 o";
+          const u = ["o", "Ko", "Mo", "Go", "To"];
+          const i = Math.min(Math.floor(Math.log(Math.abs(v)) / Math.log(1024)), 4);
+          return `${(v / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
+        };
+    const helpers = new Function(
+      `const fmtSize = arguments[0]; ${speedFn}\n${durationFn}\n${etaFn}\nreturn { fmtSpeed, fmtDuration, fmtEta };`,
+    )(fmtSize);
+    assert.strictEqual(helpers.fmtSpeed(0), "0 o/s");
+    assert.strictEqual(helpers.fmtSpeed(1024), "1.0 Ko/s");
+    assert.strictEqual(helpers.fmtDuration(45), "45 s");
+    assert.strictEqual(helpers.fmtDuration(125), "2 min 5 s");
+    assert.strictEqual(helpers.fmtDuration(3720), "1 h 2 min");
+    assert.strictEqual(helpers.fmtEta(null), "—");
+    assert.strictEqual(helpers.fmtEta(0), "—");
+    assert.strictEqual(helpers.fmtEta(90), "1 min 30 s");
+  });
+
+  test('les libellés de statut couvrent phases et états terminaux', () => {
+    const start = appSource.indexOf('const DOWNLOAD_ACTIVE_STATUSES');
+    const end = appSource.indexOf('function fmtSpeed');
+    assert.ok(start >= 0 && end > start);
+    const status = new Function(
+      `${appSource.slice(start, end)}; return { downloadStatusLabel, downloadState };`,
+    )();
+    assert.strictEqual(status.downloadStatusLabel({ status: "running", phase: "downloading" }), "Téléchargement");
+    assert.strictEqual(status.downloadStatusLabel({ status: "running", phase: "assembling" }), "Assemblage");
+    assert.strictEqual(status.downloadStatusLabel({ status: "paused" }), "En pause");
+    assert.strictEqual(status.downloadStatusLabel({ status: "failed" }), "Échec");
+    assert.strictEqual(status.downloadState({ status: "running" }), "running");
+    assert.strictEqual(status.downloadState({ status: "failed" }), "error");
+    assert.strictEqual(status.downloadState({ status: "completed" }), "done");
+  });
+
+  test('les styles du gestionnaire utilisent les tokens et le responsive', () => {
+    assert.ok(css.includes(".download-card"));
+    assert.ok(css.includes(".download-sparkline"));
+    assert.ok(css.includes(".downloads-summary"));
+    assert.ok(css.includes("@media (max-width: 767px)"));
+    assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css.slice(css.indexOf("Gestionnaire de téléchargements"))));
+  });
+});
+
 console.log('\nTous les tests passes.');

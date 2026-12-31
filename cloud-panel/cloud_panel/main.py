@@ -48,11 +48,13 @@ from .config import (
     THUMBNAIL_RATE_LIMIT_CALLS,
     THUMBNAIL_RATE_LIMIT_SECONDS,
 )
+from .routes.downloads import router as downloads_router
 from .routes.events import router as events_router
 from .routes.files import router as files_router
 from .routes.favorites import router as favorites_router
 from .routes.jobs import router as jobs_router
 from .routes.share import download_share, router as share_router
+from .services.downloads import get_registry
 from logging import basicConfig, getLogger
 
 
@@ -186,6 +188,13 @@ app.state.section_hub = SharedSectionHub(
     job_manager=app.state.job_manager,
     default_interval=EVENTS_INTERVAL_SECONDS,
     heartbeat_interval=EVENTS_KEEPALIVE_SECONDS,
+)
+app.state.download_registry = get_registry()
+app.state.section_hub.register(
+    "downloads",
+    lambda: app.state.download_registry.snapshot(),
+    interval=0.5,
+    fingerprint_factory=lambda: app.state.download_registry.fingerprint(),
 )
 
 
@@ -357,10 +366,12 @@ app.include_router(files_router, prefix="/api")
 app.include_router(favorites_router, prefix="/api")
 app.include_router(share_router, prefix="/api")
 app.include_router(jobs_router, prefix="/api")
+app.include_router(downloads_router, prefix="/api")
 app.include_router(events_router, prefix="/api")
 if PUBLIC_PREFIX:
     app.include_router(files_router, prefix=f"{PUBLIC_PREFIX}/api")
     app.include_router(favorites_router, prefix=f"{PUBLIC_PREFIX}/api")
     app.include_router(share_router, prefix=f"{PUBLIC_PREFIX}/api")
     app.include_router(jobs_router, prefix=f"{PUBLIC_PREFIX}/api")
+    app.include_router(downloads_router, prefix=f"{PUBLIC_PREFIX}/api")
     app.include_router(events_router, prefix=f"{PUBLIC_PREFIX}/api")

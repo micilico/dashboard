@@ -15,6 +15,7 @@ to very large files).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -38,6 +39,7 @@ from .. import config, rclone_refresh
 from ..security import resolve_path_within
 from ..storage import invalidate_after_mutation
 from . import media
+from .downloads import DownloadRegistry, SpeedTracker, get_registry, utc_now
 
 logger = logging.getLogger("cloud_panel.services.gofile")
 
@@ -353,6 +355,118 @@ class RcloneRemote:
             self._run("purge", target, timeout=max(config.RCLONE_CONTROL_TIMEOUT_SECONDS, 120.0))
         except RcloneError:
             pass
+
+    def list_files(self, relative: str, *, recursive: bool = False) -> dict[str, int]:
+        """Return ``{relative_path: size}`` for committed remote objects."""
+        try:
+            target = self.path(relative)
+        except RcloneError:
+            return {}
+        command = [*self._base_args("lsjson"), "--files-only"]
+        if recursive:
+            command.append("--recursive")
+        command.append(target)
+        try:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=config.RCLONE_CONTROL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        if completed.returncode != 0:
+            # A missing directory is an empty checkpoint, not a fatal error.
+            return {}
+        try:
+            entries = json.loads((completed.stdout or b"[]").decode("utf-8", "replace"))
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(entries, list):
+            return {}
+        result: dict[str, int] = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("IsDir"):
+                continue
+            if "Size" not in entry:
+                continue
+            try:
+                size = int(entry.get("Size"))
+            except (TypeError, ValueError):
+                continue
+            raw_path = entry.get("Path")
+            if not isinstance(raw_path, str) or not raw_path:
+                raw_path = str(entry.get("Name") or "")
+            normalized = raw_path.replace("\\", "/").strip("/")
+            if normalized:
+                result[normalized] = max(0, size)
+        return result
+
+    def cat_file(self, relative: str):
+        """Yield bytes of one remote file through a dedicated ``rclone cat``."""
+        target = self.path(relative)
+        command = [*self._base_args("cat"), "--log-level", "ERROR", target]
+        stderr = tempfile.TemporaryFile()
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+            )
+        except OSError as exc:
+            stderr.close()
+            raise RcloneError("rclone_cat", exc.__class__.__name__) from exc
+
+        def stderr_tail() -> str:
+            try:
+                stderr.seek(0)
+                raw = stderr.read() or b""
+            except (OSError, ValueError):
+                return ""
+            lines = [
+                line.strip()
+                for line in raw.decode("utf-8", "replace").splitlines()
+                if line.strip()
+            ]
+            return lines[-1][:200] if lines else ""
+
+        finished = False
+        try:
+            stream = process.stdout
+            if stream is None:
+                raise RcloneError("rclone_cat", "stdout unavailable")
+            while True:
+                chunk = stream.read(max(1, config.GOFILE_CHUNK_SIZE))
+                if not chunk:
+                    break
+                yield chunk
+            code = process.wait()
+            finished = True
+            if code != 0:
+                raise RcloneError("rclone_cat", f"exit={code} {stderr_tail()}".strip())
+        finally:
+            if not finished and process.poll() is None:
+                try:
+                    process.terminate()
+                    process.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        process.kill()
+                        process.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+            try:
+                stderr.close()
+            except OSError:
+                pass
 
     def start_upload(self, target: str) -> _RcatWriter:
         command = [*self._base_args("rcat"), "--log-level", "ERROR"]
@@ -1000,6 +1114,8 @@ class GofileClient:
         cancelled: Callable[[], bool] | None,
         current_request: Callable[[], tuple[str, dict[str, str], int]],
         refresh_download: Callable[[int], bool],
+        range_start: int = 0,
+        range_end: int | None = None,
     ) -> None:
         """Fetch fixed-size blocks in parallel and write them in order.
 
@@ -1009,12 +1125,18 @@ class GofileClient:
         block per worker stay in memory, and the window semaphore pauses the
         readers when the upload is slower than the downloads.
 
+        ``range_start``/``range_end`` select a byte window of the file (used
+        by the resumable remote-chunk transport); the default is the whole file.
+
         Transient answers (429/5xx, network cuts) retry with capped exponential
         backoff up to ``GOFILE_RETRY_MAX_ATTEMPTS``, honoring Retry-After. A
         429/5xx sets a shared cooldown so every worker pauses before retrying.
         """
         total = item.size
-        block_count = (total + block_size - 1) // block_size
+        window_start = max(0, min(total, int(range_start)))
+        window_end = total if range_end is None else max(window_start, min(total, int(range_end)))
+        span = window_end - window_start
+        block_count = (span + block_size - 1) // block_size if span > 0 else 0
         stop = threading.Event()
         cond = threading.Condition()
         ready: dict[int, bytes] = {}
@@ -1167,8 +1289,8 @@ class GofileClient:
                             slots.release()
                             return
                         claims["next"] = index + 1
-                    start = index * block_size
-                    end = min(total, start + block_size)
+                    start = window_start + index * block_size
+                    end = min(window_end, start + block_size)
                     try:
                         data = fetch_block(start, end)
                     except BaseException:
@@ -1439,6 +1561,224 @@ class GofileClient:
                     ) from exc
                 self._sleep(_retry_delay(attempt))
 
+    def download_remote_chunked(
+        self,
+        item: GofileFile,
+        remote_relative: str,
+        *,
+        uploader: RcloneRemote,
+        parts_relative: str,
+        on_chunk: Callable[[int], None] | None = None,
+        on_existing: Callable[[int], None] | None = None,
+        on_phase: Callable[[str], None] | None = None,
+        on_assembled: Callable[[int], None] | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        content_id: str | None = None,
+        password: str | None = None,
+    ) -> None:
+        """Download one Gofile file as resumable remote chunks, then assemble it.
+
+        Each completed chunk is committed on the remote as a separate object
+        (``<parts_relative>/chunk-NNNNNN``) before the next chunk starts.
+        Failures keep committed chunks; a later call lists the remote folder
+        and downloads only missing chunks before streaming them in order into
+        the final file through ``rclone rcat``.
+        """
+        headers = self._download_headers(item)
+        if not self._supports_range(item, headers):
+            logger.info("gofile_chunked_range_unsupported file=%r", item.name)
+            self.download_remote(
+                item,
+                remote_relative,
+                uploader=uploader,
+                on_chunk=on_chunk,
+                cancelled=cancelled,
+                content_id=content_id,
+                password=password,
+            )
+            return
+
+        base = _safe_relative(parts_relative, fallback="")
+        if not base:
+            raise RcloneError("gofile_upload_path", "invalid parts path")
+        chunk_bytes = max(1, int(config.GOFILE_REMOTE_CHUNK_BYTES))
+        chunk_count = (
+            (item.size + chunk_bytes - 1) // chunk_bytes if item.size > 0 else 0
+        )
+
+        def chunk_name(index: int) -> str:
+            return f"chunk-{index:06d}"
+
+        def chunk_size(index: int) -> int:
+            return min(chunk_bytes, item.size - index * chunk_bytes)
+
+        remote_files = uploader.list_files(base, recursive=False)
+        committed_bytes = 0
+        missing: list[int] = []
+        expected_names = {chunk_name(index) for index in range(chunk_count)}
+        for index in range(chunk_count):
+            name = chunk_name(index)
+            expected = chunk_size(index)
+            actual = remote_files.get(name)
+            if actual == expected:
+                committed_bytes += expected
+            else:
+                if actual is not None:
+                    uploader.delete_quietly(uploader.path(posixpath.join(base, name)))
+                missing.append(index)
+        for name in remote_files:
+            if name in expected_names:
+                continue
+            if name.endswith(".part") or name.startswith("chunk-"):
+                uploader.delete_quietly(uploader.path(posixpath.join(base, name)))
+        if on_existing is not None:
+            on_existing(committed_bytes)
+
+        state_lock = threading.Lock()
+        refresh_lock = threading.Lock()
+        state = {
+            "link": item.link,
+            "headers": self._download_headers(item),
+            "generation": 0,
+            "refreshes": 0,
+            "failed_generation": -1,
+        }
+
+        def current_request() -> tuple[str, dict[str, str], int]:
+            with state_lock:
+                return state["link"], state["headers"], state["generation"]
+
+        def refresh_download(expected_generation: int) -> bool:
+            if not content_id:
+                return False
+            with refresh_lock:
+                with state_lock:
+                    if state["generation"] > expected_generation:
+                        return True
+                    if state["failed_generation"] == expected_generation:
+                        return False
+                    if state["refreshes"] >= _MAX_LINK_REFRESHES:
+                        return False
+                try:
+                    files = self.resolve(content_id, password=password or None)
+                except GofileError as exc:
+                    if exc.code in _RETRYABLE_REFRESH_ERRORS:
+                        raise _RetryableRangeError(None) from exc
+                    raise
+                refreshed = self._match_refreshed_file(item, files)
+                if refreshed is None:
+                    with state_lock:
+                        state["failed_generation"] = expected_generation
+                    return False
+                try:
+                    new_headers = self._download_headers(refreshed)
+                except GofileError as exc:
+                    if exc.code in _RETRYABLE_REFRESH_ERRORS:
+                        raise _RetryableRangeError(None) from exc
+                    raise
+                with state_lock:
+                    if state["generation"] == expected_generation:
+                        state["link"] = refreshed.link
+                        state["headers"] = new_headers
+                        state["generation"] += 1
+                        state["refreshes"] += 1
+                return True
+
+        streams = max(1, min(8, int(config.GOFILE_PARALLEL_STREAMS)))
+        block_size = max(256 * 1024, int(config.GOFILE_PARALLEL_CHUNK_SIZE))
+        max_window = max(1, min(64, int(config.GOFILE_PARALLEL_QUEUE_CHUNKS)))
+
+        for index in missing:
+            _raise_if_cancelled(cancelled)
+            name = chunk_name(index)
+            start = index * chunk_bytes
+            end = min(item.size, start + chunk_bytes)
+            span = end - start
+            blocks = max(1, (span + block_size - 1) // block_size) if span > 0 else 0
+            usable_streams = min(streams, max(1, blocks))
+            window = max(usable_streams, min(max_window, max(1, blocks)))
+            part_rel = posixpath.join(base, f"{name}.part")
+            final_rel = posixpath.join(base, name)
+            writer: _RcatWriter | None = None
+            try:
+                writer = uploader.start_upload(uploader.path(part_rel))
+                if span > 0:
+                    self._ranged_download(
+                        item,
+                        writer,
+                        streams=usable_streams,
+                        block_size=block_size,
+                        window=window,
+                        on_chunk=on_chunk,
+                        cancelled=cancelled,
+                        current_request=current_request,
+                        refresh_download=refresh_download,
+                        range_start=start,
+                        range_end=end,
+                    )
+                writer.finish(cancelled=cancelled)
+                writer = None
+                uploader.move(uploader.path(part_rel), uploader.path(final_rel))
+            except GofileError:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(uploader.path(part_rel))
+                raise
+            except RcloneError as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(uploader.path(part_rel))
+                logger.warning("gofile remote chunk upload failed (%s)", exc.code)
+                raise GofileError(
+                    "gofile_upload_failed",
+                    f"Envoi de « {item.name} » vers la bibliothèque impossible.",
+                    "Réessayer plus tard ; vérifier l'espace et la connexion rclone",
+                ) from exc
+
+        if on_phase is not None:
+            on_phase("assembling")
+        final_path = uploader.path(remote_relative)
+        final_part = f"{final_path}.part"
+        writer = None
+        assembled = 0
+        try:
+            _raise_if_cancelled(cancelled)
+            writer = uploader.start_upload(final_part)
+            for index in range(chunk_count):
+                _raise_if_cancelled(cancelled)
+                chunk_rel = posixpath.join(base, chunk_name(index))
+                stream = uploader.cat_file(chunk_rel)
+                try:
+                    for data in stream:
+                        _raise_if_cancelled(cancelled)
+                        writer.write(data)
+                        assembled += len(data)
+                        if on_assembled is not None:
+                            on_assembled(assembled)
+                finally:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        close()
+            writer.finish(cancelled=cancelled)
+            writer = None
+            uploader.move(final_part, final_path)
+        except GofileError:
+            if writer is not None:
+                writer.abort()
+            uploader.delete_quietly(final_part)
+            raise
+        except RcloneError as exc:
+            if writer is not None:
+                writer.abort()
+            uploader.delete_quietly(final_part)
+            logger.warning("gofile remote assembly failed (%s)", exc.code)
+            raise GofileError(
+                "gofile_upload_failed",
+                f"Envoi de « {item.name} » vers la bibliothèque impossible.",
+                "Réessayer plus tard ; vérifier l'espace et la connexion rclone",
+            ) from exc
+        uploader.purge_quietly(base)
+
 
 def _remove_quietly(path: str) -> None:
     try:
@@ -1512,6 +1852,8 @@ def run_gofile_import(
     url: str,
     password: str = "",
     client: GofileClient | None = None,
+    download_id: str | None = None,
+    registry: DownloadRegistry | None = None,
 ) -> dict[str, Any]:
     """Job body: resolve, download, organize and report the import."""
     if not config.GOFILE_ENABLED:
@@ -1528,16 +1870,59 @@ def run_gofile_import(
             "Mot de passe Gofile invalide.",
             "Vérifier le mot de passe du lien",
         )
+    active_registry = registry
+    if active_registry is None and download_id:
+        active_registry = get_registry()
     staging_root_rel = _safe_relative(config.GOFILE_STAGING_PATH, fallback="gofile")
     library_root = _safe_relative(config.GOFILE_LIBRARY_ROOT, fallback="") if config.GOFILE_LIBRARY_ROOT else ""
+    parts_root_rel = _safe_relative(config.GOFILE_PARTS_PATH, fallback="gofile/.partial")
+    tracker = SpeedTracker() if active_registry is not None and download_id else None
 
     def report(**kwargs: Any) -> None:
         reporter = getattr(context, "report", None)
         if callable(reporter):
             reporter(**kwargs)
+        if active_registry is None or not download_id:
+            return
+        data = kwargs.get("data") if isinstance(kwargs.get("data"), dict) else {}
+        phase = data.get("phase")
+        speed = average = eta = None
+        progress = kwargs.get("progress")
+        total = kwargs.get("total")
+        if phase == "organizing":
+            # Organize progress counts library items; keep byte progress for
+            # the download manager's summary and resume display.
+            progress = None
+            total = None
+        if phase == "downloading" and tracker is not None and progress is not None:
+            speed, average, eta = tracker.update(
+                int(progress or 0),
+                total_bytes=total,
+            )
+        elif phase in {"resolving", "assembling", "organizing"}:
+            speed, average, eta = 0, 0, None
+        active_registry.update_progress(
+            download_id,
+            message=kwargs.get("message"),
+            progress=progress,
+            total=total,
+            data=data,
+            speed=speed,
+            average_speed=average,
+            eta_seconds=eta,
+        )
+
+    def control_intent() -> str | None:
+        if active_registry is not None and download_id:
+            intent = active_registry.control_intent(download_id)
+            if intent:
+                return intent
+        if bool(getattr(context, "cancelled", False)):
+            return "cancel"
+        return None
 
     def cancelled() -> bool:
-        return bool(getattr(context, "cancelled", False))
+        return control_intent() is not None
 
     own_client = client is None
     active_client = client or GofileClient(token=config.GOFILE_TOKEN)
@@ -1545,7 +1930,27 @@ def run_gofile_import(
     job_dir_rel: str | None = None
     job_dir_abs: str | None = None
     stage = "resolving"
+    resumable_transport = False
+    if active_registry is not None and download_id:
+        active_registry.update(
+            download_id,
+            status="running",
+            phase="resolving",
+            message="Résolution du lien Gofile…",
+            startedAt=utc_now(),
+            finishedAt=None,
+            error=None,
+            speed=0,
+            averageSpeed=0,
+            etaSeconds=None,
+            persist=True,
+        )
     try:
+        initial_intent = control_intent()
+        if initial_intent == "pause":
+            raise GofileError("gofile_paused", "Téléchargement mis en pause.", "Reprendre")
+        if initial_intent == "cancel":
+            raise GofileError("gofile_cancelled", "Téléchargement annulé.", "Relancer l'import")
         upload_mode = config.GOFILE_UPLOAD_MODE
         if upload_mode == "rclone":
             try:
@@ -1558,6 +1963,7 @@ def run_gofile_import(
                 ) from None
         elif upload_mode != "mount":
             logger.warning("unknown gofile upload mode %r, falling back to mount", upload_mode)
+        resumable_transport = uploader is not None and download_id is not None
         report(message="Résolution du lien Gofile…", progress=0, total=None, data={"phase": "resolving"})
         files = active_client.resolve(content_id, password=password or None)
         if not files:
@@ -1566,6 +1972,10 @@ def run_gofile_import(
                 "Ce lien Gofile ne contient aucun fichier.",
                 "Vérifier le lien",
             )
+        if active_registry is not None and download_id:
+            first_name = files[0].name if files else "Lien Gofile"
+            label = first_name if len(files) == 1 else f"{first_name} (+{len(files) - 1})"
+            active_registry.update(download_id, label=label, fileCount=len(files), persist=True)
         if uploader is None and config.GOFILE_MOUNT_MAX_FILE_BYTES:
             oversized = next(
                 (item for item in files if item.size > config.GOFILE_MOUNT_MAX_FILE_BYTES),
@@ -1590,13 +2000,45 @@ def run_gofile_import(
             _format_bytes(total_bytes),
             "rclone" if uploader is not None else "mount",
         )
-        job_dir_rel, job_dir_abs = _reserve_job_dir(staging_root_rel, content_id)
+        stored_staging = ""
+        if active_registry is not None and download_id and resumable_transport:
+            stored_record = active_registry.get(download_id) or {}
+            stored_staging = _safe_relative(
+                str(stored_record.get("stagingPath") or ""),
+                fallback="",
+            )
+        if stored_staging:
+            job_dir_rel = stored_staging
+            try:
+                job_dir_abs = resolve_path_within(
+                    config.MOUNT_PATH,
+                    job_dir_rel,
+                    must_exist=False,
+                )
+            except ValueError:
+                stored_staging = ""
+        if not stored_staging:
+            job_dir_rel, job_dir_abs = _reserve_job_dir(staging_root_rel, content_id)
+        try:
+            os.makedirs(job_dir_abs, exist_ok=True)
+        except OSError:
+            pass
+        if active_registry is not None and download_id:
+            active_registry.update(
+                download_id,
+                stagingPath=job_dir_rel,
+                phase="downloading",
+                message="Préparation du téléchargement…",
+                persist=True,
+            )
         stage = "downloading"
         done_bytes = 0
         started_at = time.monotonic()
         last_report = started_at
         last_log = started_at
         last_log_bytes = 0
+        if tracker is not None:
+            tracker.reset(0)
 
         def emit_download(force: bool, *, index: int, name: str, file_bytes: int) -> None:
             nonlocal last_report, last_log, last_log_bytes
@@ -1637,34 +2079,131 @@ def run_gofile_import(
                 },
             )
 
+        existing_remote: dict[str, int] = {}
+        if resumable_transport and uploader is not None and job_dir_rel:
+            existing_remote = uploader.list_files(job_dir_rel, recursive=True)
+
         downloaded = 0
         for index, item in enumerate(files, start=1):
             if cancelled():
                 raise GofileError("gofile_cancelled", "Téléchargement annulé.", "Relancer l'import")
             target_parts = (*item.parts, item.name)
+            target_rel = posixpath.join(*target_parts)
             destination = resolve_path_within(
                 config.MOUNT_PATH,
                 posixpath.join(job_dir_rel, *target_parts),
                 must_exist=False,
             )
             os.makedirs(os.path.dirname(destination), exist_ok=True)
+            if resumable_transport and existing_remote.get(target_rel) == item.size:
+                done_bytes += item.size
+                if tracker is not None:
+                    tracker.reset(done_bytes)
+                downloaded += 1
+                emit_download(True, index=index, name=item.name, file_bytes=item.size)
+                continue
             emit_download(True, index=index, name=item.name, file_bytes=0)
             # One-element tracker: the callback cannot rebind the loop local.
-            tracker = [0]
+            tracker_file = [0]
+            last_assembly_report = [0.0]
 
-            def on_chunk(count: int, *, item: GofileFile = item, index: int = index, tracker: list[int] = tracker) -> None:
+            def on_chunk(count: int, *, item: GofileFile = item, index: int = index, tracker_file: list[int] = tracker_file) -> None:
                 nonlocal done_bytes
-                tracker[0] += count
+                tracker_file[0] += count
                 done_bytes += count
-                if config.GOFILE_MAX_FILE_BYTES and tracker[0] > config.GOFILE_MAX_FILE_BYTES:
+                if config.GOFILE_MAX_FILE_BYTES and tracker_file[0] > config.GOFILE_MAX_FILE_BYTES:
                     raise GofileError(
                         "gofile_too_large",
                         f"Le fichier « {item.name} » dépasse la taille maximale autorisée.",
                         "Augmenter CLOUD_PANEL_GOFILE_MAX_FILE_BYTES ou retirer la limite",
                     )
-                emit_download(False, index=index, name=item.name, file_bytes=tracker[0])
+                emit_download(False, index=index, name=item.name, file_bytes=tracker_file[0])
 
-            if uploader is not None:
+            if resumable_transport and uploader is not None:
+                file_key = hashlib.sha256(
+                    (item.file_id or item.relative_path).encode("utf-8")
+                ).hexdigest()[:16]
+                parts_relative = posixpath.join(parts_root_rel, str(download_id), file_key)
+
+                def on_existing(
+                    count: int,
+                    *,
+                    item: GofileFile = item,
+                    index: int = index,
+                    tracker_file: list[int] = tracker_file,
+                ) -> None:
+                    nonlocal done_bytes
+                    if count:
+                        tracker_file[0] += count
+                        done_bytes += count
+                        if tracker is not None:
+                            tracker.reset(done_bytes)
+                    emit_download(True, index=index, name=item.name, file_bytes=tracker_file[0])
+
+                def on_phase(
+                    phase: str,
+                    *,
+                    item: GofileFile = item,
+                    index: int = index,
+                ) -> None:
+                    if phase != "assembling":
+                        return
+                    report(
+                        message=f"Assemblage de {item.name}…",
+                        progress=done_bytes,
+                        total=total_bytes or None,
+                        data={
+                            "phase": "assembling",
+                            "file": item.name,
+                            "fileIndex": index,
+                            "fileCount": file_count,
+                            "fileBytes": item.size,
+                            "doneBytes": done_bytes,
+                            "totalBytes": total_bytes,
+                        },
+                    )
+
+                def on_assembled(
+                    copied: int,
+                    *,
+                    item: GofileFile = item,
+                    index: int = index,
+                    last: list[float] = last_assembly_report,
+                ) -> None:
+                    now = time.monotonic()
+                    if now - last[0] < 0.25:
+                        return
+                    last[0] = now
+                    report(
+                        message=f"Assemblage de {item.name}…",
+                        progress=done_bytes,
+                        total=total_bytes or None,
+                        data={
+                            "phase": "assembling",
+                            "file": item.name,
+                            "fileIndex": index,
+                            "fileCount": file_count,
+                            "fileBytes": item.size,
+                            "assembledBytes": copied,
+                            "doneBytes": done_bytes,
+                            "totalBytes": total_bytes,
+                        },
+                    )
+
+                active_client.download_remote_chunked(
+                    item,
+                    posixpath.join(job_dir_rel, *target_parts),
+                    uploader=uploader,
+                    parts_relative=parts_relative,
+                    on_chunk=on_chunk,
+                    on_existing=on_existing,
+                    on_phase=on_phase,
+                    on_assembled=on_assembled,
+                    cancelled=cancelled,
+                    content_id=content_id,
+                    password=password or None,
+                )
+            elif uploader is not None:
                 active_client.download_remote(
                     item,
                     posixpath.join(job_dir_rel, *target_parts),
@@ -1677,8 +2216,10 @@ def run_gofile_import(
             else:
                 active_client.download(item, destination, on_chunk=on_chunk, cancelled=cancelled)
             downloaded += 1
-            emit_download(True, index=index, name=item.name, file_bytes=tracker[0])
+            emit_download(True, index=index, name=item.name, file_bytes=tracker_file[0])
 
+        if resumable_transport and uploader is not None and download_id:
+            uploader.purge_quietly(posixpath.join(parts_root_rel, str(download_id)))
         if uploader is not None:
             # Files were written outside the mount by rclone: refresh the VFS
             # listing before the organizer scans the staging folder.
@@ -1785,15 +2326,90 @@ def run_gofile_import(
             total_bytes,
         )
         report(message=message)
+        if active_registry is not None and download_id:
+            active_registry.update(
+                download_id,
+                status="completed",
+                phase="completed",
+                progress=total_bytes,
+                total=total_bytes,
+                speed=0,
+                averageSpeed=0,
+                etaSeconds=None,
+                stagingPath=result["stagingPath"],
+                outcome=outcome,
+                reason=reason or "",
+                message=message,
+                error=None,
+                finishedAt=utc_now(),
+                persist=True,
+            )
+            active_registry.clear_controls(download_id)
         return result
-    except GofileError:
+    except Exception as exc:
+        intent = control_intent()
+        if active_registry is not None and download_id:
+            if intent == "pause":
+                active_registry.update(
+                    download_id,
+                    status="paused",
+                    phase="downloading",
+                    speed=0,
+                    averageSpeed=0,
+                    etaSeconds=None,
+                    message="Téléchargement mis en pause.",
+                    error=None,
+                    finishedAt=utc_now(),
+                    persist=True,
+                )
+                active_registry.clear_controls(download_id)
+                raise GofileError(
+                    "gofile_paused",
+                    "Téléchargement mis en pause.",
+                    "Reprendre le téléchargement",
+                ) from exc
+            if intent == "cancel":
+                if uploader is not None and job_dir_rel:
+                    uploader.purge_quietly(job_dir_rel)
+                if uploader is not None and download_id:
+                    uploader.purge_quietly(posixpath.join(parts_root_rel, str(download_id)))
+                if job_dir_abs:
+                    shutil.rmtree(job_dir_abs, ignore_errors=True)
+                active_registry.mark_cancelled(download_id)
+                active_registry.clear_controls(download_id)
+                raise GofileError(
+                    "gofile_cancelled",
+                    "Téléchargement annulé.",
+                    "Relancer l'import",
+                ) from exc
+            if not resumable_transport and stage == "downloading" and job_dir_abs:
+                _cleanup_staging(uploader, job_dir_abs, job_dir_rel)
+            if isinstance(exc, GofileError):
+                public = exc.public_error
+            else:
+                logger.exception("gofile import failed")
+                public = {
+                    "code": "job_failed",
+                    "message": "Le téléchargement a échoué.",
+                    "recovery": "Vérifier les journaux puis réessayer",
+                }
+            active_registry.update(
+                download_id,
+                status="failed",
+                speed=0,
+                averageSpeed=0,
+                etaSeconds=None,
+                message=public["message"],
+                error=public,
+                finishedAt=utc_now(),
+                persist=True,
+            )
+            active_registry.clear_controls(download_id)
+            raise
         if stage == "downloading" and job_dir_abs:
             _cleanup_staging(uploader, job_dir_abs, job_dir_rel)
-        raise
-    except Exception:
-        if stage == "downloading" and job_dir_abs:
-            _cleanup_staging(uploader, job_dir_abs, job_dir_rel)
-        logger.exception("gofile import failed")
+        if not isinstance(exc, GofileError):
+            logger.exception("gofile import failed")
         raise
     finally:
         if own_client:

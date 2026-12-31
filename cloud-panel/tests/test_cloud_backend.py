@@ -3632,12 +3632,16 @@ rest = args[1:]
 positional = []
 i = 0
 value_flags = {"--config", "--cache-dir", "--sftp-chunk-size", "--sftp-concurrency", "--log-level"}
+bool_flags = {"--files-only", "--recursive", "--no-mimetype", "--no-modtime"}
 while i < len(rest):
     if rest[i] in value_flags and i + 1 < len(rest):
         i += 2
+    elif rest[i] in bool_flags:
+        i += 1
     else:
         positional.append(rest[i])
         i += 1
+recursive = "--recursive" in rest
 with open(LOG, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"args": args}) + "\\n")
 if sub == FAIL_ON:
@@ -3662,6 +3666,34 @@ elif sub == "deletefile":
         pass
 elif sub == "purge":
     shutil.rmtree(local(positional[0]), ignore_errors=True)
+elif sub == "lsjson":
+    target = local(positional[0])
+    if not os.path.isdir(target):
+        sys.stderr.write("directory not found\\n")
+        sys.exit(3)
+    entries = []
+    if recursive:
+        for base, _dirs, files in os.walk(target):
+            for name in sorted(files):
+                full = os.path.join(base, name)
+                rel = os.path.relpath(full, target).replace(os.sep, "/")
+                entries.append({"Path": rel, "Name": name, "Size": os.path.getsize(full), "IsDir": False})
+    else:
+        for name in sorted(os.listdir(target)):
+            full = os.path.join(target, name)
+            if os.path.isfile(full):
+                entries.append({"Path": name, "Name": name, "Size": os.path.getsize(full), "IsDir": False})
+            elif os.path.isdir(full):
+                entries.append({"Path": name, "Name": name, "Size": 0, "IsDir": True})
+    sys.stdout.write(json.dumps(entries))
+elif sub == "cat":
+    path = local(positional[-1])
+    with open(path, "rb") as src:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
 else:
     sys.exit(2)
 '''
@@ -4358,6 +4390,7 @@ else:
         import time
         monkeypatch.setattr("cloud_panel.config.MOUNT_PATH", str(tmp_path))
         monkeypatch.setattr("cloud_panel.config.JOB_STATE_PATH", tmp_path / "jobs-state.json")
+        monkeypatch.setattr("cloud_panel.config.DOWNLOADS_STATE_PATH", tmp_path / "downloads-state.json")
         import cloud_panel.main
         importlib.reload(cloud_panel.main)
         import cloud_panel.routes.jobs as jobs_module
@@ -4366,7 +4399,7 @@ else:
         app = cloud_panel.main.app
         app.state.action_limiter = type("L", (), {"allow": lambda self, key: True})()
 
-        def fake_run(context, *, url, password=""):
+        def fake_run(context, *, url, password="", download_id=None, registry=None):
             context.report(message="Téléchargement…", progress=1, total=2, data={"phase": "downloading"})
             return {"outcome": "organized", "message": "ok", "stagingPath": "", "files": 1, "bytes": 2}
 
@@ -4402,6 +4435,145 @@ else:
             assert cancelled.status_code == 200
             assert cancelled.json()["job"]["id"] == job_id
 
+    def test_run_import_chunked_resumable_assembles_and_cleans_parts(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_AUTO_ORGANIZE", False)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_REMOTE_CHUNK_BYTES", 16)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_STREAMS", 2)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_BACKOFF_SECONDS", 0.0)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_MAX_BACKOFF_SECONDS", 0.0)
+        log, _root, _refreshes = self._fake_rclone(tmp_path, monkeypatch, remote_root=tmp_path)
+        payload = bytes(range(40))
+        seen: list[str | None] = []
+        files = [self._file("data.bin", size=len(payload), file_id="f1")]
+
+        class MixedClient(gofile.GofileClient):
+            def resolve(self, content_id, password=None):
+                return list(files)
+
+        client = MixedClient(
+            token="acct",
+            transport=httpx.MockTransport(self._range_handler(payload, seen)),
+        )
+        from cloud_panel.services.downloads import DownloadRegistry
+
+        registry = DownloadRegistry(tmp_path / "downloads.json")
+        record = registry.create(content_id="CODE", has_password=False, resumable=True)
+        try:
+            result = gofile.run_gofile_import(
+                self._Ctx(),
+                url="https://gofile.io/d/CODE",
+                client=client,
+                download_id=record["id"],
+                registry=registry,
+            )
+        finally:
+            client.close()
+        assert result["outcome"] == "review"
+        assert result["stagingPath"] == "gofile/CODE"
+        assert (tmp_path / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert not (tmp_path / "gofile" / ".partial" / record["id"]).exists()
+        assert not list(tmp_path.glob("gofile/**/*.part"))
+        final_record = registry.get(record["id"])
+        assert final_record["status"] == "completed"
+        assert final_record["progress"] == len(payload)
+        assert final_record["total"] == len(payload)
+        ranged = [header for header in seen if header and header != "bytes=0-0"]
+        assert ranged == ["bytes=0-15", "bytes=16-31", "bytes=32-39"]
+        calls = self._rclone_calls(log)
+        subs = [call[0] for call in calls]
+        assert "rcat" in subs and "cat" in subs and "moveto" in subs
+
+    def test_run_import_chunked_resumes_after_failure_without_refetching_committed_chunks(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_AUTO_ORGANIZE", False)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_REMOTE_CHUNK_BYTES", 16)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_STREAMS", 2)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_MAX_ATTEMPTS", 2)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_BACKOFF_SECONDS", 0.0)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_MAX_BACKOFF_SECONDS", 0.0)
+        _log, _root, _refreshes = self._fake_rclone(tmp_path, monkeypatch, remote_root=tmp_path)
+        payload = bytes(range(40))
+        ranges: list[str | None] = []
+        state = {"fail_second": True}
+
+        def handler(request):
+            header = request.headers.get("range")
+            ranges.append(header)
+            if header:
+                first, _, last = header.partition("=")[2].partition("-")
+                start, end = int(first), int(last)
+                if state["fail_second"] and start >= 16:
+                    return httpx.Response(503, json={})
+                return httpx.Response(
+                    206,
+                    headers={"content-range": f"bytes {start}-{end}/{len(payload)}"},
+                    stream=httpx.ByteStream(payload[start : end + 1]),
+                )
+            return httpx.Response(200, stream=httpx.ByteStream(payload))
+
+        files = [self._file("data.bin", size=len(payload), file_id="f1")]
+
+        class MixedClient(gofile.GofileClient):
+            def resolve(self, content_id, password=None):
+                return list(files)
+
+        from cloud_panel.services.downloads import DownloadRegistry
+
+        registry = DownloadRegistry(tmp_path / "downloads.json")
+        record = registry.create(content_id="CODE", has_password=False, resumable=True)
+        client = MixedClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            with pytest.raises(gofile.GofileError) as info:
+                gofile.run_gofile_import(
+                    self._Ctx(),
+                    url="https://gofile.io/d/CODE",
+                    client=client,
+                    download_id=record["id"],
+                    registry=registry,
+                )
+            assert info.value.code == "gofile_unavailable"
+            failed = registry.get(record["id"])
+            assert failed["status"] == "failed"
+            assert failed["error"]["code"] == "gofile_unavailable"
+            assert failed["resumable"] is True
+            assert failed["stagingPath"] == "gofile/CODE"
+            assert (tmp_path / "gofile" / "CODE").exists()
+            parts_root = tmp_path / "gofile" / ".partial" / record["id"]
+            committed = list(parts_root.rglob("chunk-*"))
+            assert len(committed) == 1
+            assert committed[0].name == "chunk-000000"
+            assert committed[0].stat().st_size == 16
+            assert not list(parts_root.rglob("*.part"))
+            assert not (tmp_path / "gofile" / "CODE" / "data.bin").exists()
+
+            state["fail_second"] = False
+            ranges.clear()
+            result = gofile.run_gofile_import(
+                self._Ctx(),
+                url="https://gofile.io/d/CODE",
+                client=client,
+                download_id=record["id"],
+                registry=registry,
+            )
+        finally:
+            client.close()
+        assert result["stagingPath"] == "gofile/CODE"
+        assert (tmp_path / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert not parts_root.exists()
+        assert not list(tmp_path.glob("gofile/**/*.part"))
+        done = registry.get(record["id"])
+        assert done["status"] == "completed"
+        assert done["progress"] == len(payload)
+        data_ranges = [value for value in ranges if value and value != "bytes=0-0"]
+        assert "bytes=0-15" not in data_ranges
+        assert "bytes=16-31" in data_ranges
+        assert "bytes=32-39" in data_ranges
+
     def test_run_import_logs_download_speed(self, tmp_path, monkeypatch, caplog):
         gofile, _media = self._mount(tmp_path, monkeypatch)
         monkeypatch.setattr("cloud_panel.config.GOFILE_LOG_INTERVAL_SECONDS", 0.0)
@@ -4416,6 +4588,215 @@ else:
         assert "file='random.bin'" in speed[0]
         assert "speed=" in speed[0] and "/s" in speed[0]
         assert any(message.startswith("gofile_import_done") for message in messages)
+
+
+class TestDownloadManager:
+    def test_registry_persists_reconciles_and_tracks_speed(self, tmp_path):
+        from cloud_panel.services.downloads import DownloadRegistry, SpeedTracker
+
+        path = tmp_path / "downloads.json"
+        registry = DownloadRegistry(path)
+        record = registry.create(content_id="CODE", has_password=True, resumable=True)
+        registry.update(
+            record["id"],
+            status="running",
+            phase="downloading",
+            progress=10,
+            total=100,
+            message="Téléchargement…",
+        )
+        snapshot = registry.snapshot()
+        assert snapshot["summary"]["activeCount"] == 1
+        assert snapshot["downloads"][0]["resumable"] is True
+        assert "hasPassword" in snapshot["downloads"][0]
+        assert "password" not in snapshot["downloads"][0]
+        assert "secret" not in path.read_text(encoding="utf-8")
+
+        restored = DownloadRegistry(path)
+        record_after = restored.get(record["id"])
+        assert record_after["status"] == "interrupted"
+        assert record_after["resumable"] is True
+        assert record_after["error"]["code"] == "job_interrupted"
+
+        registry.update(record["id"], status="running")
+        paused = registry.request_pause(record["id"])
+        assert paused["status"] == "pausing"
+        assert registry.control_intent(record["id"]) == "pause"
+        registry.clear_controls(record["id"])
+        registry.update(record["id"], status="running")
+        cancelled = registry.request_cancel(record["id"])
+        assert cancelled["status"] == "cancelling"
+        assert registry.control_intent(record["id"]) == "cancel"
+
+        tracker = SpeedTracker(window_seconds=5.0)
+        tracker.reset(0, now=10.0)
+        instant, average, eta = tracker.update(500, total_bytes=1000, now=11.0)
+        assert instant == 500
+        assert average == 500
+        assert eta == 1
+        instant, average, eta = tracker.update(1000, total_bytes=1000, now=12.0)
+        assert instant == 500
+        assert average == 500
+        assert eta == 0
+
+    def test_downloads_api_sanitizes_state_and_resumes_protected_link(self, tmp_path, monkeypatch):
+        import importlib
+        import json
+        import time
+        import cloud_panel.config as config
+
+        monkeypatch.setattr(config, "MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr(config, "JOB_STATE_PATH", tmp_path / "jobs-state.json")
+        monkeypatch.setattr(config, "DOWNLOADS_STATE_PATH", tmp_path / "downloads.json")
+        monkeypatch.setattr(config, "GOFILE_UPLOAD_MODE", "rclone")
+        import cloud_panel.main
+        import cloud_panel.routes.jobs as jobs_module
+        importlib.reload(cloud_panel.main)
+        from fastapi.testclient import TestClient
+
+        app = cloud_panel.main.app
+        app.state.action_limiter = type("L", (), {"allow": lambda self, key: True})()
+        calls: list[dict] = []
+
+        def fake_run(context, *, url, password="", download_id=None, registry=None):
+            calls.append({"url": url, "password": password, "downloadId": download_id})
+            context.report(
+                message="Téléchargement…",
+                progress=5,
+                total=10,
+                data={"phase": "downloading", "file": "data.bin"},
+            )
+            if registry is not None and download_id:
+                registry.update(
+                    download_id,
+                    status="completed",
+                    phase="completed",
+                    progress=10,
+                    total=10,
+                    message="ok",
+                    persist=True,
+                )
+            return {"outcome": "organized", "message": "ok", "stagingPath": "", "files": 1, "bytes": 10}
+
+        monkeypatch.setattr(jobs_module, "run_gofile_import", fake_run)
+        with TestClient(app) as client:
+            session = client.get("/cloud-panel/api/session").json()
+            headers = {"X-Cloud-Panel-CSRF": session["csrfToken"]}
+            created = client.post(
+                "/cloud-panel/api/jobs",
+                json={
+                    "type": "gofile_import",
+                    "params": {"url": "https://gofile.io/d/CODE", "password": "topsecret"},
+                },
+                headers=headers,
+            )
+            assert created.status_code == 202
+            job_id = created.json()["job"]["id"]
+            job = created.json()["job"]
+            for _ in range(200):
+                job = client.get(f"/cloud-panel/api/jobs/{job_id}").json()
+                if job["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(0.02)
+            assert job["status"] == "completed"
+            snapshot = client.get("/cloud-panel/api/downloads").json()
+            assert snapshot["summary"]["activeCount"] == 0
+            record = snapshot["downloads"][0]
+            assert record["hasPassword"] is True
+            assert "password" not in record
+            assert "topsecret" not in json.dumps(snapshot)
+            assert "topsecret" not in (tmp_path / "downloads.json").read_text(encoding="utf-8")
+
+            registry = app.state.download_registry
+            failed = registry.create(content_id="PROT", has_password=True, resumable=True)
+            registry.update(
+                failed["id"],
+                status="failed",
+                error={
+                    "code": "gofile_unavailable",
+                    "message": "Gofile est temporairement indisponible.",
+                    "recovery": "Réessayer plus tard",
+                },
+                progress=50,
+                total=100,
+                persist=True,
+            )
+            no_password = client.post(
+                f"/cloud-panel/api/downloads/{failed['id']}/resume",
+                json={},
+                headers=headers,
+            )
+            assert no_password.status_code == 422
+            assert no_password.json()["detail"]["code"] == "gofile_password_required"
+            resumed = client.post(
+                f"/cloud-panel/api/downloads/{failed['id']}/resume",
+                json={"password": "pw"},
+                headers=headers,
+            )
+            assert resumed.status_code == 202
+            resumed_job_id = resumed.json()["job"]["id"]
+            job = resumed.json()["job"]
+            for _ in range(200):
+                job = client.get(f"/cloud-panel/api/jobs/{resumed_job_id}").json()
+                if job["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(0.02)
+            assert job["status"] == "completed"
+            assert any(call["password"] == "pw" and call["downloadId"] == failed["id"] for call in calls)
+            assert registry.get(failed["id"])["status"] == "completed"
+
+            removed = client.post(
+                f"/cloud-panel/api/downloads/{failed['id']}/remove",
+                headers=headers,
+            )
+            assert removed.status_code == 200
+            assert removed.json()["removed"] is True
+            assert registry.get(failed["id"]) is None
+
+    def test_downloads_api_pause_cancel_and_cleanup(self, tmp_path, monkeypatch):
+        import importlib
+        import cloud_panel.config as config
+
+        monkeypatch.setattr(config, "MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr(config, "JOB_STATE_PATH", tmp_path / "jobs-state.json")
+        monkeypatch.setattr(config, "DOWNLOADS_STATE_PATH", tmp_path / "downloads.json")
+        monkeypatch.setattr(config, "GOFILE_UPLOAD_MODE", "mount")
+        import cloud_panel.main
+        importlib.reload(cloud_panel.main)
+        from fastapi.testclient import TestClient
+
+        app = cloud_panel.main.app
+        app.state.action_limiter = type("L", (), {"allow": lambda self, key: True})()
+        registry = app.state.download_registry
+        with TestClient(app) as client:
+            session = client.get("/cloud-panel/api/session").json()
+            headers = {"X-Cloud-Panel-CSRF": session["csrfToken"]}
+            active = registry.create(content_id="CODE", has_password=False, resumable=False)
+            registry.update(active["id"], status="running", persist=True)
+            paused = client.post(f"/cloud-panel/api/downloads/{active['id']}/pause", headers=headers)
+            assert paused.status_code == 200
+            assert paused.json()["download"]["status"] == "pausing"
+            assert registry.control_intent(active["id"]) == "pause"
+
+            staging = tmp_path / "gofile" / "CODE"
+            staging.mkdir(parents=True)
+            (staging / "file.bin").write_bytes(b"data")
+            paused_record = registry.create(content_id="CODE2", has_password=False, resumable=True)
+            registry.update(
+                paused_record["id"],
+                status="paused",
+                stagingPath="gofile/CODE",
+                persist=True,
+            )
+            cancelled = client.post(
+                f"/cloud-panel/api/downloads/{paused_record['id']}/cancel",
+                headers=headers,
+            )
+            assert cancelled.status_code == 200
+            assert cancelled.json()["download"]["status"] == "cancelled"
+            assert not staging.exists()
+            missing = client.post("/cloud-panel/api/downloads/doesnotexist/remove", headers=headers)
+            assert missing.status_code == 404
 
 
 class TestPkgShareHeader:

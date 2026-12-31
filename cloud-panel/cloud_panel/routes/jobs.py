@@ -11,8 +11,10 @@ from fastapi.responses import JSONResponse
 from common import error_detail
 from common.performance import JobContext, JobManager, JobNotFound, JobQueueFull
 
+from .. import config
 from ..config import SEARCH_MAX_RESULTS, SEARCH_MIN_LENGTH
 from ..security import validate_public_id
+from ..services.downloads import DownloadRegistry, get_registry
 from ..services.gofile import GofileError, parse_gofile_url, run_gofile_import
 from ..services.media import apply_organization_plan, build_organization_plan, is_qbittorrent_tree
 from ..storage import copy_item, get_folder_sizes, search_files
@@ -44,7 +46,17 @@ def _bounded_int(value: object, *, name: str, minimum: int, maximum: int) -> int
     return max(minimum, min(maximum, parsed))
 
 
-def _build_factory(kind: str, params: Mapping) -> Callable[[JobContext], object]:
+def _registry(request: Request) -> DownloadRegistry:
+    return getattr(request.app.state, "download_registry", None) or get_registry()
+
+
+def _build_factory(
+    kind: str,
+    params: Mapping,
+    *,
+    registry: DownloadRegistry | None = None,
+    download_id: str | None = None,
+) -> Callable[[JobContext], object]:
     if kind == "recursive_search":
         raw_query = params.get("q")
         query = raw_query.strip() if isinstance(raw_query, str) else ""
@@ -208,7 +220,12 @@ def _build_factory(kind: str, params: Mapping) -> Callable[[JobContext], object]
         password = raw_password
 
         def factory(context: JobContext) -> dict:
-            return run_gofile_import(context, url=url, password=password)
+            extra = (
+                {"download_id": download_id, "registry": registry}
+                if download_id is not None
+                else {}
+            )
+            return run_gofile_import(context, url=url, password=password, **extra)
 
         return factory
 
@@ -231,7 +248,26 @@ async def create_job(
             status_code=422,
             detail=error_detail("invalid_job", "Demande de tâche invalide.", "Corriger la demande"),
         )
-    factory = _build_factory(kind, params)
+    registry = _registry(request)
+    download_id: str | None = None
+    if kind == "gofile_import":
+        # Validate the parameters through the regular factory first so invalid
+        # links never create a download record.
+        _build_factory(kind, params)
+        content_id = parse_gofile_url(str(params.get("url") or "").strip())
+        password = str(params.get("password") or "")
+        record = registry.create(
+            content_id=content_id,
+            has_password=bool(password),
+            resumable=config.GOFILE_UPLOAD_MODE == "rclone",
+        )
+        download_id = record["id"]
+    factory = _build_factory(
+        kind,
+        params,
+        registry=registry if download_id else None,
+        download_id=download_id,
+    )
     signature = hashlib.sha256(
         json.dumps(
             {"kind": kind, "params": params},
@@ -240,17 +276,29 @@ async def create_job(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+    metadata = {"kind": kind}
+    if download_id is not None:
+        metadata["downloadId"] = download_id
     try:
         job = await _manager(request).submit_thread(
             f"cloud:{kind}:{signature}",
             factory,
-            metadata={"kind": kind},
+            metadata=metadata,
         )
     except JobQueueFull:
+        if download_id is not None:
+            registry.remove(download_id)
         raise HTTPException(
             status_code=429,
             detail=error_detail("job_queue_full", "Trop de traitements en attente.", "Attendre la fin d’une tâche puis réessayer"),
         )
+    if download_id is not None:
+        existing_download = (job.get("metadata") or {}).get("downloadId")
+        if existing_download != download_id:
+            # Deduplicated onto an already active job: drop the unused record.
+            registry.remove(download_id)
+        else:
+            registry.update(download_id, jobId=str(job.get("id") or ""), persist=False)
     return JSONResponse({"job": job}, status_code=202)
 
 
