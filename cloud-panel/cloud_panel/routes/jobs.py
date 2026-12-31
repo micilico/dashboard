@@ -14,6 +14,7 @@ from common.performance import JobContext, JobManager, JobNotFound, JobQueueFull
 from .. import config
 from ..config import SEARCH_MAX_RESULTS, SEARCH_MIN_LENGTH
 from ..security import validate_public_id
+from ..services.direct import run_direct_import, validate_direct_url
 from ..services.downloads import DownloadRegistry, get_registry
 from ..services.gofile import GofileError, parse_gofile_url, run_gofile_import
 from ..services.media import apply_organization_plan, build_organization_plan, is_qbittorrent_tree
@@ -229,6 +230,35 @@ def _build_factory(
 
         return factory
 
+    if kind == "direct_import":
+        raw_url = params.get("url")
+        if not isinstance(raw_url, str) or len(raw_url) > 4096:
+            raise HTTPException(
+                status_code=422,
+                detail=error_detail(
+                    "direct_invalid_url",
+                    "Lien direct invalide.",
+                    "Coller une URL http(s) publique vers un fichier",
+                ),
+            )
+        try:
+            url = validate_direct_url(raw_url)
+        except GofileError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=error_detail(exc.code, exc.message, exc.recovery),
+            ) from None
+
+        def factory(context: JobContext) -> dict:
+            extra = (
+                {"download_id": download_id, "registry": registry}
+                if download_id is not None
+                else {}
+            )
+            return run_direct_import(context, url=url, **extra)
+
+        return factory
+
     raise HTTPException(
         status_code=422,
         detail=error_detail("unknown_job_type", "Type de tâche inconnu.", "Choisir une action proposée"),
@@ -250,17 +280,31 @@ async def create_job(
         )
     registry = _registry(request)
     download_id: str | None = None
-    if kind == "gofile_import":
+    if kind in {"gofile_import", "direct_import"}:
         # Validate the parameters through the regular factory first so invalid
         # links never create a download record.
         _build_factory(kind, params)
-        content_id = parse_gofile_url(str(params.get("url") or "").strip())
-        password = str(params.get("password") or "")
-        record = registry.create(
-            content_id=content_id,
-            has_password=bool(password),
-            resumable=config.GOFILE_UPLOAD_MODE == "rclone",
-        )
+        if kind == "gofile_import":
+            content_id = parse_gofile_url(str(params.get("url") or "").strip())
+            password = str(params.get("password") or "")
+            record = registry.create(
+                content_id=content_id,
+                has_password=bool(password),
+                resumable=config.GOFILE_UPLOAD_MODE == "rclone",
+            )
+        else:
+            target_url = validate_direct_url(str(params.get("url") or "").strip())
+            from urllib.parse import urlsplit
+
+            host = (urlsplit(target_url).hostname or "Lien direct").lower()
+            record = registry.create(
+                provider="http",
+                content_id="",
+                has_password=False,
+                resumable=config.GOFILE_UPLOAD_MODE == "rclone",
+                label=f"Lien direct · {host}",
+                internal={"_url": target_url},
+            )
         download_id = record["id"]
     factory = _build_factory(
         kind,

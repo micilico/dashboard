@@ -4607,6 +4607,82 @@ else:
         assert "bytes=16-31" in data_ranges
         assert "bytes=32-39" in data_ranges
 
+    def test_direct_url_validation_and_chunked_import(self, tmp_path, monkeypatch):
+        import httpx
+        import cloud_panel.services.direct as direct
+        from cloud_panel.services.downloads import DownloadRegistry
+
+        for invalid in (
+            "",
+            "ftp://example.com/file.bin",
+            "https://user:pass@example.com/file.bin",
+            "https://localhost/file.bin",
+            "http://127.0.0.1/file.bin",
+        ):
+            with pytest.raises(Exception) as info:
+                direct.validate_direct_url(invalid)
+            assert getattr(info.value, "code", "") == "direct_invalid_url"
+        assert direct.validate_direct_url(" https://ffdl.cybar.to/ej73mg8lr6zc ") == "https://ffdl.cybar.to/ej73mg8lr6zc"
+
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_UPLOAD_MODE", "rclone")
+        monkeypatch.setattr("cloud_panel.config.GOFILE_AUTO_ORGANIZE", False)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_REMOTE_CHUNK_BYTES", 16)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_PARALLEL_STREAMS", 2)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_BACKOFF_SECONDS", 0.0)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_MAX_BACKOFF_SECONDS", 0.0)
+        _log, _root, _refreshes = self._fake_rclone(tmp_path, monkeypatch, remote_root=tmp_path)
+        payload = bytes(range(40))
+        ranges: list[str | None] = []
+
+        def handler(request):
+            range_header = request.headers.get("range")
+            ranges.append(range_header)
+            if range_header:
+                first, _, last = range_header.partition("=")[2].partition("-")
+                start, end = int(first), int(last)
+                headers = {"content-range": f"bytes {start}-{end}/{len(payload)}"}
+                if start == 0 and end == 0:
+                    headers["content-disposition"] = 'attachment; filename="archive.7z"'
+                return httpx.Response(206, headers=headers, stream=httpx.ByteStream(payload[start : end + 1]))
+            return httpx.Response(200, headers={"content-length": str(len(payload))}, stream=httpx.ByteStream(payload))
+
+        source = "https://ffdl.example.test/abc?token=hidden"
+        client = direct.DirectHttpClient(source, transport=httpx.MockTransport(handler))
+        registry = DownloadRegistry(tmp_path / "downloads.json")
+        record = registry.create(
+            provider="http",
+            content_id="",
+            has_password=False,
+            resumable=True,
+            label="Lien direct · ffdl.example.test",
+            internal={"_url": source},
+        )
+        try:
+            result = direct.run_direct_import(
+                self._Ctx(),
+                url=source,
+                client=client,
+                download_id=record["id"],
+                registry=registry,
+            )
+        finally:
+            client.close()
+        assert result["outcome"] == "review"
+        stage_name = f"direct-{record['id'][:8]}"
+        assert result["stagingPath"] == f"gofile/{stage_name}"
+        assert (tmp_path / "gofile" / stage_name / "archive.7z").read_bytes() == payload
+        assert not (tmp_path / "gofile" / ".partial" / record["id"]).exists()
+        done = registry.get(record["id"])
+        assert done["provider"] == "http"
+        assert done["status"] == "completed"
+        assert done["progress"] == len(payload)
+        assert "_url" not in done
+        assert source not in str(registry.snapshot())
+        assert registry.get_internal(record["id"])["_url"] == source
+        data_ranges = [value for value in ranges if value and value != "bytes=0-0"]
+        assert data_ranges == ["bytes=0-15", "bytes=16-31", "bytes=32-39"]
+
     def test_run_import_logs_download_speed(self, tmp_path, monkeypatch, caplog):
         gofile, _media = self._mount(tmp_path, monkeypatch)
         monkeypatch.setattr("cloud_panel.config.GOFILE_LOG_INTERVAL_SECONDS", 0.0)
@@ -4785,6 +4861,109 @@ class TestDownloadManager:
             assert removed.status_code == 200
             assert removed.json()["removed"] is True
             assert registry.get(failed["id"]) is None
+
+    def test_direct_import_api_hides_url_and_resumes(self, tmp_path, monkeypatch):
+        import importlib
+        import json
+        import time
+        import cloud_panel.config as config
+
+        monkeypatch.setattr(config, "MOUNT_PATH", str(tmp_path))
+        monkeypatch.setattr(config, "JOB_STATE_PATH", tmp_path / "jobs-state.json")
+        monkeypatch.setattr(config, "DOWNLOADS_STATE_PATH", tmp_path / "downloads.json")
+        monkeypatch.setattr(config, "GOFILE_UPLOAD_MODE", "rclone")
+        import cloud_panel.main
+        import cloud_panel.routes.jobs as jobs_module
+        importlib.reload(cloud_panel.main)
+        from fastapi.testclient import TestClient
+
+        app = cloud_panel.main.app
+        app.state.action_limiter = type("L", (), {"allow": lambda self, key: True})()
+        calls: list[dict] = []
+
+        def fake_run(context, *, url, download_id=None, registry=None):
+            calls.append({"url": url, "downloadId": download_id})
+            if registry is not None and download_id:
+                registry.update(
+                    download_id,
+                    status="completed",
+                    phase="completed",
+                    progress=5,
+                    total=5,
+                    message="ok",
+                    persist=True,
+                )
+            return {"outcome": "organized", "message": "ok", "stagingPath": "", "files": 1, "bytes": 5}
+
+        monkeypatch.setattr(jobs_module, "run_direct_import", fake_run)
+        with TestClient(app) as client:
+            session = client.get("/cloud-panel/api/session").json()
+            headers = {"X-Cloud-Panel-CSRF": session["csrfToken"]}
+            invalid = client.post(
+                "/cloud-panel/api/jobs",
+                json={"type": "direct_import", "params": {"url": "ftp://example.com/file"}},
+                headers=headers,
+            )
+            assert invalid.status_code == 422
+            assert invalid.json()["detail"]["code"] == "direct_invalid_url"
+            created = client.post(
+                "/cloud-panel/api/jobs",
+                json={
+                    "type": "direct_import",
+                    "params": {"url": "https://ffdl.example.test/abc?token=topsecret"},
+                },
+                headers=headers,
+            )
+            assert created.status_code == 202
+            job_id = created.json()["job"]["id"]
+            job = created.json()["job"]
+            for _ in range(200):
+                job = client.get(f"/cloud-panel/api/jobs/{job_id}").json()
+                if job["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(0.02)
+            assert job["status"] == "completed"
+            snapshot = client.get("/cloud-panel/api/downloads").json()
+            assert "topsecret" not in json.dumps(snapshot)
+            assert "_url" not in snapshot["downloads"][0]
+            assert snapshot["downloads"][0]["provider"] == "http"
+            assert calls and calls[0]["url"] == "https://ffdl.example.test/abc?token=topsecret"
+            assert json.loads((tmp_path / "downloads.json").read_text(encoding="utf-8"))
+
+            registry = app.state.download_registry
+            failed = registry.create(
+                provider="http",
+                content_id="",
+                has_password=False,
+                resumable=True,
+                label="Lien direct · ffdl.example.test",
+                internal={"_url": "https://ffdl.example.test/resume?token=resumeonly"},
+            )
+            registry.update(
+                failed["id"],
+                status="failed",
+                error={"code": "download_failed", "message": "Échec", "recovery": "Réessayer"},
+                persist=True,
+            )
+            resumed = client.post(
+                f"/cloud-panel/api/downloads/{failed['id']}/resume",
+                headers=headers,
+            )
+            assert resumed.status_code == 202
+            resumed_job_id = resumed.json()["job"]["id"]
+            job = resumed.json()["job"]
+            for _ in range(200):
+                job = client.get(f"/cloud-panel/api/jobs/{resumed_job_id}").json()
+                if job["status"] in {"completed", "failed", "interrupted"}:
+                    break
+                time.sleep(0.02)
+            assert job["status"] == "completed"
+            assert any(
+                call["downloadId"] == failed["id"]
+                and call["url"] == "https://ffdl.example.test/resume?token=resumeonly"
+                for call in calls
+            )
+            assert "resumeonly" not in json.dumps(client.get("/cloud-panel/api/downloads").json())
 
     def test_downloads_api_pause_cancel_and_cleanup(self, tmp_path, monkeypatch):
         import importlib

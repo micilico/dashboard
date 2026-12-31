@@ -323,7 +323,7 @@ curl -I http://127.0.0.1:3130/healthz
 | Méthode | Endpoint | Description |
 |---|---|---|
 | GET | `/api/session` | Token CSRF |
-| POST | `/api/jobs` | Tâche d'arrière-plan (`organize_preview`, `organize_apply`, `copy`, `gofile_import`, …) |
+| POST | `/api/jobs` | Tâche d'arrière-plan (`organize_preview`, `organize_apply`, `copy`, `gofile_import`, `direct_import`, …) |
 | POST | `/api/jobs/{id}/cancel` | Annuler une tâche en cours (import Gofile compris) |
 | GET | `/api/downloads` | Gestionnaire de téléchargements Gofile : actifs, historique, résumé (vitesse totale, restant) |
 | GET | `/api/downloads/events` | Flux SSE des téléchargements (section `downloads`) |

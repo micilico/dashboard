@@ -1128,6 +1128,33 @@ suite('Gestionnaire de téléchargements Gofile', () => {
     assert.ok(css.includes("@media (max-width: 767px)"));
     assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(css.slice(css.indexOf("Gestionnaire de téléchargements"))));
   });
+
+  test('le dialogue Lien direct et son API sont présents', () => {
+    assert.ok(html.includes('id="btnDirect"'));
+    assert.ok(html.includes("Lien direct"));
+    assert.ok(html.includes('id="directDialog"'));
+    assert.ok(html.includes('id="directUrl"'));
+    assert.ok(html.includes('id="directProgress"'));
+    assert.ok(html.includes('id="directProgressBar"'));
+    assert.ok(html.includes('id="directAbortBtn"'));
+    assert.ok(html.includes('id="confirmDirectBtn"'));
+    assert.ok(appSource.includes("CFG.directEnabled === false"));
+    assert.ok(appSource.includes('type: "direct_import"'));
+    assert.ok(appSource.includes("function renderDirectProgress"));
+    assert.ok(appSource.includes("function renderDirectResult"));
+    assert.ok(appSource.includes("download.provider === \"http\""));
+  });
+
+  test('parseDirectLink accepte les URLs http(s) publiques et refuse le reste', () => {
+    const fn = new Function(`${appSource.match(/function parseDirectLink\(value\) \{[\s\S]*?\n\}/)[0]}; return parseDirectLink;`)();
+    assert.strictEqual(fn("https://ffdl.cybar.to/ej73mg8lr6zc"), "https://ffdl.cybar.to/ej73mg8lr6zc");
+    assert.strictEqual(fn(" http://example.com/file.7z "), "http://example.com/file.7z");
+    assert.strictEqual(fn("ftp://example.com/file.7z"), null);
+    assert.strictEqual(fn("https://user:pass@example.com/file.7z"), null);
+    assert.strictEqual(fn("javascript:alert(1)"), null);
+    assert.strictEqual(fn(""), null);
+    assert.strictEqual(fn("https://" + "a".repeat(5000)), null);
+  });
 });
 
 console.log('\nTous les tests passes.');

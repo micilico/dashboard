@@ -213,13 +213,36 @@ async def resume_download(
         reason="",
         persist=True,
     )
-    url = f"https://gofile.io/d/{record['contentId']}"
-    factory = _build_factory(
-        "gofile_import",
-        {"url": url, "password": password},
-        registry=registry,
-        download_id=valid,
-    )
+    if record.get("provider") == "http":
+        internal = registry.get_internal(valid) or {}
+        target_url = str(internal.get("_url") or "")
+        if not target_url:
+            raise HTTPException(
+                status_code=409,
+                detail=error_detail(
+                    "download_not_resumable",
+                    "L’URL de ce téléchargement direct n’est plus disponible.",
+                    "Relancer un nouvel import avec le lien",
+                ),
+            )
+        try:
+            factory = _build_factory(
+                "direct_import",
+                {"url": target_url},
+                registry=registry,
+                download_id=valid,
+            )
+        except HTTPException:
+            registry.update(valid, status=previous_status, persist=True)
+            raise
+    else:
+        url = f"https://gofile.io/d/{record['contentId']}"
+        factory = _build_factory(
+            "gofile_import",
+            {"url": url, "password": password},
+            registry=registry,
+            download_id=valid,
+        )
     manager = request.app.state.job_manager
     try:
         job = await manager.submit_thread(

@@ -633,9 +633,11 @@ class GofileClient:
         transport: httpx.BaseTransport | None = None,
         api_base: str | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        service_name: str = "Gofile",
     ) -> None:
         self._token = token or ""
         self._cached_token = ""
+        self._service_name = str(service_name or "Gofile")
         self._user_agent = user_agent
         self._sleep = sleep
         self._api_base = (api_base or config.GOFILE_API_BASE).rstrip("/")
@@ -1069,7 +1071,7 @@ class GofileClient:
                     )
                     raise GofileError(
                         "gofile_unavailable",
-                        "Gofile est temporairement indisponible.",
+                        f"{self._service_name} est temporairement indisponible.",
                         "Réessayer plus tard",
                     ) from exc
                 delay = _retry_delay(attempt, exc.retry_after)
@@ -1144,7 +1146,7 @@ class GofileClient:
                     )
                     raise GofileError(
                         "gofile_unavailable",
-                        "Gofile est temporairement indisponible.",
+                        f"{self._service_name} est temporairement indisponible.",
                         "Réessayer plus tard",
                     ) from exc
                 delay = _retry_delay(attempt, exc.retry_after)
@@ -1267,7 +1269,7 @@ class GofileClient:
                         if response.status_code == 200:
                             raise GofileError(
                                 "gofile_range_unsupported",
-                                "Gofile a ignoré le téléchargement segmenté.",
+                                f"{self._service_name} a ignoré le téléchargement segmenté.",
                                 "Réessayer ; si cela persiste, désactiver CLOUD_PANEL_GOFILE_PARALLEL_STREAMS",
                             )
                         if response.status_code != 206:
@@ -1344,7 +1346,7 @@ class GofileClient:
                         )
                         raise GofileError(
                             "gofile_unavailable",
-                            "Gofile est temporairement indisponible.",
+                            f"{self._service_name} est temporairement indisponible.",
                             "Réessayer plus tard",
                         ) from None
                     delay = _retry_delay(attempt, exc.retry_after)
@@ -1616,7 +1618,7 @@ class GofileClient:
                     )
                     raise GofileError(
                         "gofile_unavailable",
-                        "Gofile est temporairement indisponible.",
+                        f"{self._service_name} est temporairement indisponible.",
                         "Réessayer plus tard",
                     ) from exc
                 delay = _retry_delay(attempt, exc.retry_after)
@@ -1641,7 +1643,7 @@ class GofileClient:
                         if attempt >= max_attempts:
                             raise GofileError(
                                 "gofile_unavailable",
-                                "Gofile est temporairement indisponible.",
+                                f"{self._service_name} est temporairement indisponible.",
                                 "Réessayer plus tard",
                             ) from retry_exc
                         self._sleep(_retry_delay(attempt, retry_exc.retry_after))

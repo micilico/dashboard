@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Cloud · Dashboard</title>
-    <link rel="stylesheet" href="./static/dist/app.min.css?v=d4842ef72dae">
+    <link rel="stylesheet" href="./static/dist/app.min.css?v=e842b3c8229e">
   </head>
   <body>
     <a class="skip-link" href="#content">Aller au contenu</a>
@@ -267,6 +267,10 @@
               <button id="btnGofile" class="button secondary" type="button" title="Coller un lien Gofile pour le télécharger et le ranger">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 17.25v1.5A2.25 2.25 0 0 0 7.25 21h9.5A2.25 2.25 0 0 0 19 18.75v-1.5"/></svg>
                 <span>Lien Gofile</span>
+              </button>
+              <button id="btnDirect" class="button secondary" type="button" title="Coller un lien direct http(s) vers un fichier">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 13.5a4 4 0 0 0 5.66 0l2.5-2.5a4 4 0 0 0-5.66-5.66l-1.25 1.25"/><path d="M13.5 10.5a4 4 0 0 0-5.66 0l-2.5 2.5a4 4 0 0 0 5.66 5.66l1.25-1.25"/></svg>
+                <span>Lien direct</span>
               </button>
               <button id="btnDownloads" class="button secondary downloads-toolbar-btn" type="button" title="Voir les téléchargements Gofile en cours et l’historique">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5M5 17.25v1.5A2.25 2.25 0 0 0 7.25 21h9.5A2.25 2.25 0 0 0 19 18.75v-1.5"/></svg>
@@ -604,6 +608,31 @@
       </form>
     </dialog>
 
+    <dialog id="directDialog" class="dialog">
+      <form method="dialog" id="directForm">
+        <h2>Lien direct</h2>
+        <p class="muted">Collez une URL http(s) publique vers un fichier : le contenu est téléchargé avec reprise possible puis rangé automatiquement avec le reste de la bibliothèque.</p>
+        <label>URL directe
+          <input id="directUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" required placeholder="https://exemple.tld/fichier.7z">
+        </label>
+        <div id="directProgress" class="organize-progress" role="status" aria-live="polite" hidden>
+          <div class="organize-progress-head">
+            <span id="directProgressLabel" class="organize-progress-label">Préparation…</span>
+            <span id="directProgressCount" class="organize-progress-count">En cours…</span>
+          </div>
+          <progress id="directProgressBar" class="organize-progress-bar" max="1" value="0" aria-label="Progression du téléchargement direct"></progress>
+          <p id="directProgressDetail" class="organize-progress-detail"></p>
+        </div>
+        <p id="directMessage" class="field-message" aria-live="polite"></p>
+        <div class="dialog-actions">
+          <button id="cancelDirectBtn" class="button secondary" type="button">Fermer</button>
+          <button id="directOpenBtn" class="button secondary" type="button" hidden>Ouvrir le dossier</button>
+          <button id="directAbortBtn" class="button danger" type="button" hidden>Annuler le téléchargement</button>
+          <button id="confirmDirectBtn" class="button primary" type="submit">Télécharger et ranger</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="downloadPasswordDialog" class="dialog">
       <form method="dialog" id="downloadPasswordForm">
         <h2>Reprendre le téléchargement</h2>
@@ -639,7 +668,7 @@
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <div id="fileActionMenu" class="action-menu" role="menu" hidden></div>
 
-    <script src="./config.js?v=d4842ef72dae"></script>
-    <script src="./static/dist/app.min.js?v=d4842ef72dae" defer></script>
+    <script src="./config.js?v=e842b3c8229e"></script>
+    <script src="./static/dist/app.min.js?v=e842b3c8229e" defer></script>
   </body>
 </html>

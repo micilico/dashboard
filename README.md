@@ -107,12 +107,17 @@ plan est prêt sans conflit ; sinon les fichiers restent dans le dossier de
 transit et la tâche se termine en « à vérifier ». La tâche d'arrière-plan
 `gofile_import` (progression, annulation) est soumise via `POST /api/jobs` et
 se configure avec les variables `CLOUD_PANEL_GOFILE_*` de
-`cloud-panel/.env.example`. La vue **Téléchargements** de Cloud Panel
-(`GET /api/downloads`, flux SSE `/api/downloads/events`, actions
-pause/reprise/annulation/retrait) affiche les imports en cours avec vitesse,
-ETA, courbe de débit et historique ; les téléchargements en mode `rclone`
-peuvent être repris après échec ou redémarrage (le mot de passe éventuel
-d’un lien protégé est redemandé et n’est jamais persisté).
+`cloud-panel/.env.example`. Le bouton **Lien direct** accepte en plus une URL
+`http(s)` publique vers un fichier (`direct_import`, même transport `rclone`
+resumable, même dossier de transit et même rangement) ; seules les adresses
+publiques sont autorisées (redirections contrôlées, IP privées refusées) et
+l’URL source reste un champ interne jamais renvoyé par l’API. La vue
+**Téléchargements** de Cloud Panel (`GET /api/downloads`, flux SSE
+`/api/downloads/events`, actions pause/reprise/annulation/retrait) affiche les
+imports en cours avec vitesse, ETA, courbe de débit et historique ; les
+téléchargements en mode `rclone` peuvent être repris après échec ou
+redémarrage (le mot de passe éventuel d’un lien Gofile protégé est redemandé
+et n’est jamais persisté).
 
 Deux transports existent (`CLOUD_PANEL_GOFILE_UPLOAD_MODE`) :
 

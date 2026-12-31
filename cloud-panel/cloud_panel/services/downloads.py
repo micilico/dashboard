@@ -57,6 +57,18 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+_INTERNAL_FIELDS = frozenset({"_url"})
+
+
+def _public_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy safe for the browser (internal URL fields stripped)."""
+    return {
+        key: copy.deepcopy(value)
+        for key, value in record.items()
+        if not str(key).startswith("_")
+    }
+
+
 def _clamp_int(value: object, default: int | None = 0) -> int | None:
     if value is None:
         return default
@@ -113,11 +125,14 @@ class DownloadRegistry:
             logger.warning("Unable to load downloads state")
 
     def _normalize_loaded(self, row: dict[str, Any]) -> dict[str, Any]:
+        provider = str(row.get("provider") or "gofile")
+        if provider not in {"gofile", "http"}:
+            provider = "gofile"
         record = {
             "id": str(row.get("id") or ""),
-            "provider": "gofile",
+            "provider": provider,
             "contentId": str(row.get("contentId") or "")[:128],
-            "label": str(row.get("label") or "Lien Gofile")[:200],
+            "label": str(row.get("label") or ("Lien direct" if provider == "http" else "Lien Gofile"))[:200],
             "hasPassword": bool(row.get("hasPassword")),
             "status": str(row.get("status") or "interrupted")[:20],
             "phase": str(row.get("phase") or "")[:20],
@@ -151,6 +166,10 @@ class DownloadRegistry:
                 key: str(record["error"].get(key, ""))[:500]
                 for key in ("code", "message", "recovery")
             }
+        for key in _INTERNAL_FIELDS:
+            value = row.get(key)
+            if isinstance(value, str) and value:
+                record[key] = value[:4096]
         return record
 
     def _reconcile_interrupted(self) -> None:
@@ -226,17 +245,21 @@ class DownloadRegistry:
     def create(
         self,
         *,
-        content_id: str,
+        content_id: str = "",
         has_password: bool,
         resumable: bool,
         label: str | None = None,
+        provider: str = "gofile",
+        internal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now()
         download_id = uuid.uuid4().hex
-        clean_label = str(label or f"Gofile {content_id}")[:200] or "Lien Gofile"
+        clean_provider = provider if provider in {"gofile", "http"} else "gofile"
+        fallback_label = "Lien direct" if clean_provider == "http" else "Lien Gofile"
+        clean_label = str(label or fallback_label)[:200] or fallback_label
         record = {
             "id": download_id,
-            "provider": "gofile",
+            "provider": clean_provider,
             "contentId": str(content_id)[:128],
             "label": clean_label,
             "hasPassword": bool(has_password),
@@ -263,15 +286,24 @@ class DownloadRegistry:
             "updatedAt": now,
             "speedHistory": [],
         }
+        if isinstance(internal, dict):
+            for key, value in internal.items():
+                if key in _INTERNAL_FIELDS and isinstance(value, str) and value:
+                    record[key] = value[:4096]
         with self._lock:
             self._records[download_id] = record
             self._controls[download_id] = {"pause": False, "cancel": False}
             self._trim_locked()
             self._revision += 1
             self._save_now()
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     def get(self, download_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            record = self._records.get(download_id)
+            return _public_record(record) if record is not None else None
+
+    def get_internal(self, download_id: str) -> dict[str, Any] | None:
         with self._lock:
             record = self._records.get(download_id)
             return copy.deepcopy(record) if record is not None else None
@@ -315,11 +347,11 @@ class DownloadRegistry:
                     record[key] = value
                     changed = True
             if not changed:
-                return copy.deepcopy(record)
+                return _public_record(record)
             record["updatedAt"] = utc_now()
             self._revision += 1
             self._maybe_persist(force=persist)
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     def update_progress(
         self,
@@ -394,7 +426,7 @@ class DownloadRegistry:
                 record["updatedAt"] = utc_now()
                 self._revision += 1
                 self._save_now()
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     def request_cancel(self, download_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -408,7 +440,7 @@ class DownloadRegistry:
                 record["updatedAt"] = utc_now()
                 self._revision += 1
                 self._save_now()
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     def clear_controls(self, download_id: str) -> None:
         with self._lock:
@@ -432,7 +464,7 @@ class DownloadRegistry:
             record["jobId"] = ""
             self._revision += 1
             self._save_now()
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     def remove(self, download_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -443,13 +475,13 @@ class DownloadRegistry:
                 return None
             self._revision += 1
             self._save_now()
-            return copy.deepcopy(record)
+            return _public_record(record)
 
     # ── public views ──
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            records = [copy.deepcopy(record) for record in self._ordered_records()]
+            records = [_public_record(record) for record in self._ordered_records()]
             revision = self._revision
         active_first = sorted(
             records,
