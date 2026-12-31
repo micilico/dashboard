@@ -3905,6 +3905,39 @@ else:
         subs = [call[0] for call in self._rclone_calls(log)]
         assert "rcat" in subs and "moveto" in subs
 
+    def test_client_download_remote_probe_retries_transient_without_disabling_parallel(self, tmp_path, monkeypatch):
+        import httpx
+        gofile, _media = self._mount(tmp_path, monkeypatch)
+        _log, root, _refreshes = self._fake_rclone(tmp_path, monkeypatch)
+        self._enable_small_parallel(monkeypatch)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_BACKOFF_SECONDS", 0.0)
+        monkeypatch.setattr("cloud_panel.config.GOFILE_RETRY_MAX_BACKOFF_SECONDS", 0.0)
+        payload = bytes(range(64))
+        seen: list[str | None] = []
+        failures = {"left": 1}
+        inner = self._range_handler(payload, seen)
+
+        def handler(request):
+            if request.headers.get("range") == "bytes=0-0" and failures["left"] > 0:
+                failures["left"] -= 1
+                seen.append(request.headers.get("range"))
+                return httpx.Response(503, json={})
+            return inner(request)
+
+        client = gofile.GofileClient(token="acct", transport=httpx.MockTransport(handler))
+        try:
+            client.download_remote(
+                self._file("data.bin", size=len(payload)),
+                "gofile/CODE/data.bin",
+                uploader=gofile.RcloneRemote(),
+            )
+        finally:
+            client.close()
+        assert (root / "gofile" / "CODE" / "data.bin").read_bytes() == payload
+        assert failures["left"] == 0
+        assert seen.count("bytes=0-0") >= 1
+        assert any(header and header != "bytes=0-0" for header in seen)
+
     def test_client_download_remote_falls_back_when_range_ignored(self, tmp_path, monkeypatch):
         import httpx
         gofile, _media = self._mount(tmp_path, monkeypatch)
