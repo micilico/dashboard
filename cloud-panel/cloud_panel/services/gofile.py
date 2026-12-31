@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import posixpath
 import queue
@@ -26,6 +27,8 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, BinaryIO, Callable
 from urllib.parse import quote, urlsplit
 
@@ -90,8 +93,84 @@ class GofileError(Exception):
         return {"code": self.code, "message": self.message, "recovery": self.recovery}
 
 
+_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+_LINK_EXPIRED_STATUSES = frozenset({401, 403, 404, 410})
+_MAX_LINK_REFRESHES = 5
+_RETRYABLE_REFRESH_ERRORS = frozenset(
+    {
+        "gofile_rate_limited",
+        "gofile_unavailable",
+        "gofile_unreachable",
+        "gofile_token_invalid",
+    }
+)
+
+
 class _RetryableRangeError(Exception):
     """Transient Gofile answer (429/5xx) while fetching one Range block."""
+
+    def __init__(self, retry_after: float | None = None) -> None:
+        super().__init__("retryable Gofile status")
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse Retry-After as delay-seconds or an HTTP-date."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        seconds = (moment - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
+    """Capped exponential backoff, honoring Retry-After when it is longer."""
+    base = config.GOFILE_RETRY_BACKOFF_SECONDS
+    cap = config.GOFILE_RETRY_MAX_BACKOFF_SECONDS
+    if base <= 0.0 or cap <= 0.0:
+        delay = 0.0
+    else:
+        exponent = max(0, min(int(attempt) - 1, 30))
+        delay = min(cap, base * (2.0**exponent))
+    if retry_after is not None:
+        capped = min(max(0.0, retry_after), config.GOFILE_RETRY_AFTER_MAX_SECONDS)
+        delay = max(delay, capped)
+    return delay
+
+
+class _RetryCoordinator:
+    """Shared cooldown so a 429/5xx pauses every parallel worker at once."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._until = 0.0
+
+    def postpone(self, delay: float) -> float:
+        now = time.monotonic()
+        until = now + max(0.0, float(delay))
+        with self._lock:
+            if until > self._until:
+                self._until = until
+            return max(0.0, self._until - now)
+
+    def remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._until - time.monotonic())
 
 
 class RcloneError(Exception):
@@ -795,14 +874,13 @@ class GofileClient:
     @staticmethod
     def _check_download_response(response: httpx.Response, item: GofileFile) -> None:
         if response.status_code != 200:
-            retryable = response.status_code in {429, 500, 502, 503, 504}
+            if response.status_code in _RETRYABLE_STATUSES:
+                raise _RetryableRangeError(
+                    _parse_retry_after(response.headers.get("retry-after"))
+                )
             raise GofileError(
-                "gofile_file_unavailable" if not retryable else "gofile_unavailable",
-                (
-                    f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment."
-                    if not retryable
-                    else "Gofile est temporairement indisponible."
-                ),
+                "gofile_file_unavailable",
+                f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment.",
                 "Réessayer plus tard",
             )
         content_type = response.headers.get("content-type", "").lower()
@@ -812,6 +890,17 @@ class GofileClient:
                 f"Le lien de téléchargement de « {item.name} » a expiré.",
                 "Réessayer",
             )
+
+    @staticmethod
+    def _match_refreshed_file(item: GofileFile, files: list[GofileFile]) -> GofileFile | None:
+        if item.file_id:
+            for candidate in files:
+                if candidate.file_id == item.file_id and candidate.size == item.size:
+                    return candidate
+        for candidate in files:
+            if candidate.relative_path == item.relative_path and candidate.size == item.size:
+                return candidate
+        return None
 
     def download(
         self,
@@ -829,9 +918,10 @@ class GofileClient:
         """
         headers = self._download_headers(item)
         temporary = f"{destination}.part"
-        attempts = 3
+        attempt = 0
+        max_attempts = config.GOFILE_RETRY_MAX_ATTEMPTS
 
-        for attempt in range(attempts):
+        while True:
             _raise_if_cancelled(cancelled)
             try:
                 with self._client.stream("GET", item.link, headers=headers) as response:
@@ -846,19 +936,31 @@ class GofileClient:
                                 on_chunk(len(chunk))
                 os.replace(temporary, destination)
                 return
+            except _RetryableRangeError as exc:
+                _remove_quietly(temporary)
+                attempt += 1
+                if attempt >= max_attempts:
+                    logger.warning("gofile download unavailable after %d attempts", attempt)
+                    raise GofileError(
+                        "gofile_unavailable",
+                        "Gofile est temporairement indisponible.",
+                        "Réessayer plus tard",
+                    ) from exc
+                self._sleep(_retry_delay(attempt, exc.retry_after))
             except GofileError:
                 _remove_quietly(temporary)
                 raise
             except (httpx.HTTPError, OSError) as exc:
                 _remove_quietly(temporary)
-                if attempt + 1 >= attempts:
+                attempt += 1
+                if attempt >= max_attempts:
                     logger.warning("gofile download failed (%s)", exc.__class__.__name__)
                     raise GofileError(
                         "gofile_download_failed",
                         f"Téléchargement de « {item.name} » impossible.",
                         "Réessayer plus tard",
                     ) from exc
-                self._sleep(float(attempt + 1))
+                self._sleep(_retry_delay(attempt))
 
     def _supports_range(self, item: GofileFile, headers: dict[str, str]) -> bool:
         """Probe (without reading a body) whether the link honours Range."""
@@ -890,13 +992,14 @@ class GofileClient:
         self,
         item: GofileFile,
         writer: _RcatWriter,
-        headers: dict[str, str],
         *,
         streams: int,
         block_size: int,
         window: int,
         on_chunk: Callable[[int], None] | None,
         cancelled: Callable[[], bool] | None,
+        current_request: Callable[[], tuple[str, dict[str, str], int]],
+        refresh_download: Callable[[int], bool],
     ) -> None:
         """Fetch fixed-size blocks in parallel and write them in order.
 
@@ -905,6 +1008,10 @@ class GofileClient:
         At most ``window`` claimed-but-unwritten blocks plus one in-progress
         block per worker stay in memory, and the window semaphore pauses the
         readers when the upload is slower than the downloads.
+
+        Transient answers (429/5xx, network cuts) retry with capped exponential
+        backoff up to ``GOFILE_RETRY_MAX_ATTEMPTS``, honoring Retry-After. A
+        429/5xx sets a shared cooldown so every worker pauses before retrying.
         """
         total = item.size
         block_count = (total + block_size - 1) // block_size
@@ -914,6 +1021,7 @@ class GofileClient:
         errors: list[BaseException] = []
         claims = {"next": 0}
         slots = threading.Semaphore(window)
+        coordinator = _RetryCoordinator()
 
         def stopped() -> bool:
             return stop.is_set() or (cancelled is not None and cancelled())
@@ -927,16 +1035,28 @@ class GofileClient:
                 time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
             return not stopped()
 
+        def wait_cooldown() -> bool:
+            while True:
+                remaining = coordinator.remaining()
+                if remaining <= 0.0:
+                    return True
+                if not backoff(remaining):
+                    return False
+
         def fetch_block(start: int, end: int) -> bytes | None:
             buffer = bytearray()
             offset = start
             attempt = 0
+            max_attempts = config.GOFILE_RETRY_MAX_ATTEMPTS
             while offset < end:
                 if stopped():
                     return None
+                if not wait_cooldown():
+                    return None
+                link, headers, generation = current_request()
                 range_headers = {**headers, "Range": f"bytes={offset}-{end - 1}"}
                 try:
-                    with self._client.stream("GET", item.link, headers=range_headers) as response:
+                    with self._client.stream("GET", link, headers=range_headers) as response:
                         if response.status_code == 200:
                             raise GofileError(
                                 "gofile_range_unsupported",
@@ -944,8 +1064,22 @@ class GofileClient:
                                 "Réessayer ; si cela persiste, désactiver CLOUD_PANEL_GOFILE_PARALLEL_STREAMS",
                             )
                         if response.status_code != 206:
-                            if response.status_code in {429, 500, 502, 503, 504}:
-                                raise _RetryableRangeError
+                            if response.status_code in _RETRYABLE_STATUSES:
+                                raise _RetryableRangeError(
+                                    _parse_retry_after(response.headers.get("retry-after"))
+                                )
+                            if (
+                                response.status_code in _LINK_EXPIRED_STATUSES
+                                and refresh_download(generation)
+                            ):
+                                attempt += 1
+                                if attempt >= max_attempts:
+                                    raise GofileError(
+                                        "gofile_file_unavailable",
+                                        f"Le lien de téléchargement de « {item.name} » a expiré.",
+                                        "Réessayer",
+                                    )
+                                continue
                             raise GofileError(
                                 "gofile_file_unavailable",
                                 f"Le fichier « {item.name} » n'est pas téléchargeable pour le moment.",
@@ -953,6 +1087,15 @@ class GofileClient:
                             )
                         content_type = response.headers.get("content-type", "").lower()
                         if content_type.startswith("text/html"):
+                            if refresh_download(generation):
+                                attempt += 1
+                                if attempt >= max_attempts:
+                                    raise GofileError(
+                                        "gofile_file_unavailable",
+                                        f"Le lien de téléchargement de « {item.name} » a expiré.",
+                                        "Réessayer",
+                                    )
+                                continue
                             raise GofileError(
                                 "gofile_file_unavailable",
                                 f"Le lien de téléchargement de « {item.name} » a expiré.",
@@ -974,35 +1117,37 @@ class GofileClient:
                     if offset < end:
                         # Short read: resume from the first missing byte.
                         attempt += 1
-                        if attempt >= 3:
+                        if attempt >= max_attempts:
                             raise GofileError(
                                 "gofile_download_failed",
                                 f"Téléchargement de « {item.name} » impossible.",
                                 "Réessayer plus tard",
                             )
-                        if stop.wait(float(attempt)):
+                        if not backoff(_retry_delay(attempt)):
                             return None
-                except _RetryableRangeError:
+                except _RetryableRangeError as exc:
                     attempt += 1
-                    if attempt >= 4:
+                    if attempt >= max_attempts:
                         raise GofileError(
                             "gofile_unavailable",
                             "Gofile est temporairement indisponible.",
                             "Réessayer plus tard",
                         ) from None
-                    if not backoff(0.5 * attempt):
+                    delay = _retry_delay(attempt, exc.retry_after)
+                    coordinator.postpone(delay)
+                    if not backoff(delay):
                         return None
                 except GofileError:
                     raise
                 except (httpx.HTTPError, OSError) as exc:
                     attempt += 1
-                    if attempt >= 4:
+                    if attempt >= max_attempts:
                         raise GofileError(
                             "gofile_download_failed",
                             f"Téléchargement de « {item.name} » impossible.",
                             "Réessayer plus tard",
                         ) from exc
-                    if not backoff(0.5 * attempt):
+                    if not backoff(_retry_delay(attempt)):
                         return None
             return bytes(buffer)
 
@@ -1096,6 +1241,8 @@ class GofileClient:
         uploader: RcloneRemote,
         on_chunk: Callable[[int], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
+        content_id: str | None = None,
+        password: str | None = None,
     ) -> None:
         """Stream one file straight to the remote through ``rclone rcat``.
 
@@ -1104,7 +1251,8 @@ class GofileClient:
         cancellation deletes it so a partial upload never reaches the library.
         Large files served with HTTP Range support are fetched over several
         parallel connections (see ``_ranged_download``) to lift the single
-        Gofile stream ceiling.
+        Gofile stream ceiling. When ``content_id`` is given, an expired CDN
+        link is refreshed by re-resolving the share instead of aborting.
         """
         headers = self._download_headers(item)
         final = uploader.path(remote_relative)
@@ -1121,38 +1269,74 @@ class GofileClient:
                 _format_bytes(parallel[1]),
                 parallel[2],
             )
-        attempts = 3 if parallel is None else 1
+        state_lock = threading.Lock()
+        refresh_lock = threading.Lock()
+        state = {
+            "link": item.link,
+            "headers": headers,
+            "generation": 0,
+            "refreshes": 0,
+            "failed_generation": -1,
+        }
 
-        for attempt in range(attempts):
-            _raise_if_cancelled(cancelled)
+        def current_request() -> tuple[str, dict[str, str], int]:
+            with state_lock:
+                return state["link"], state["headers"], state["generation"]
+
+        def refresh_download(expected_generation: int) -> bool:
+            if not content_id:
+                return False
+            with refresh_lock:
+                with state_lock:
+                    if state["generation"] > expected_generation:
+                        return True
+                    if state["failed_generation"] == expected_generation:
+                        return False
+                    if state["refreshes"] >= _MAX_LINK_REFRESHES:
+                        return False
+                try:
+                    files = self.resolve(content_id, password=password or None)
+                except GofileError as exc:
+                    if exc.code in _RETRYABLE_REFRESH_ERRORS:
+                        raise _RetryableRangeError(None) from exc
+                    raise
+                refreshed = self._match_refreshed_file(item, files)
+                if refreshed is None:
+                    with state_lock:
+                        state["failed_generation"] = expected_generation
+                    return False
+                try:
+                    new_headers = self._download_headers(refreshed)
+                except GofileError as exc:
+                    if exc.code in _RETRYABLE_REFRESH_ERRORS:
+                        raise _RetryableRangeError(None) from exc
+                    raise
+                with state_lock:
+                    if state["generation"] == expected_generation:
+                        state["link"] = refreshed.link
+                        state["headers"] = new_headers
+                        state["generation"] += 1
+                        state["refreshes"] += 1
+                return True
+
+        max_attempts = config.GOFILE_RETRY_MAX_ATTEMPTS
+        if parallel is not None:
+            streams, block_size, window = parallel
             writer: _RcatWriter | None = None
             try:
-                if parallel is not None:
-                    streams, block_size, window = parallel
-                    writer = uploader.start_upload(temporary)
-                    self._ranged_download(
-                        item,
-                        writer,
-                        headers,
-                        streams=streams,
-                        block_size=block_size,
-                        window=window,
-                        on_chunk=on_chunk,
-                        cancelled=cancelled,
-                    )
-                else:
-                    with self._client.stream("GET", item.link, headers=headers) as response:
-                        self._check_download_response(response, item)
-                        writer = uploader.start_upload(temporary)
-                        for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
-                            if not chunk:
-                                continue
-                            _raise_if_cancelled(cancelled)
-                            # Blocks when rclone is slower than Gofile: natural
-                            # backpressure, progress still counts accepted bytes.
-                            writer.write(chunk)
-                            if on_chunk is not None:
-                                on_chunk(len(chunk))
+                _raise_if_cancelled(cancelled)
+                writer = uploader.start_upload(temporary)
+                self._ranged_download(
+                    item,
+                    writer,
+                    streams=streams,
+                    block_size=block_size,
+                    window=window,
+                    on_chunk=on_chunk,
+                    cancelled=cancelled,
+                    current_request=current_request,
+                    refresh_download=refresh_download,
+                )
                 writer.finish(cancelled=cancelled)
                 writer = None
                 uploader.move(temporary, final)
@@ -1172,18 +1356,88 @@ class GofileClient:
                     f"Envoi de « {item.name} » vers la bibliothèque impossible.",
                     "Réessayer plus tard ; vérifier l'espace et la connexion rclone",
                 ) from exc
+
+        attempt = 0
+        while True:
+            _raise_if_cancelled(cancelled)
+            link, current_headers, generation = current_request()
+            writer = None
+            try:
+                with self._client.stream("GET", link, headers=current_headers) as response:
+                    self._check_download_response(response, item)
+                    writer = uploader.start_upload(temporary)
+                    for chunk in response.iter_raw(max(1, config.GOFILE_CHUNK_SIZE)):
+                        if not chunk:
+                            continue
+                        _raise_if_cancelled(cancelled)
+                        # Blocks when rclone is slower than Gofile: natural
+                        # backpressure, progress still counts accepted bytes.
+                        writer.write(chunk)
+                        if on_chunk is not None:
+                            on_chunk(len(chunk))
+                writer.finish(cancelled=cancelled)
+                writer = None
+                uploader.move(temporary, final)
+                return
+            except _RetryableRangeError as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
+                attempt += 1
+                if attempt >= max_attempts:
+                    logger.warning("gofile download unavailable after %d attempts", attempt)
+                    raise GofileError(
+                        "gofile_unavailable",
+                        "Gofile est temporairement indisponible.",
+                        "Réessayer plus tard",
+                    ) from exc
+                self._sleep(_retry_delay(attempt, exc.retry_after))
+            except GofileError as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
+                if exc.code == "gofile_file_unavailable":
+                    try:
+                        refreshed = refresh_download(generation)
+                    except _RetryableRangeError as retry_exc:
+                        attempt += 1
+                        if attempt >= max_attempts:
+                            raise GofileError(
+                                "gofile_unavailable",
+                                "Gofile est temporairement indisponible.",
+                                "Réessayer plus tard",
+                            ) from retry_exc
+                        self._sleep(_retry_delay(attempt, retry_exc.retry_after))
+                        continue
+                    if refreshed:
+                        attempt += 1
+                        if attempt >= max_attempts:
+                            raise
+                        continue
+                raise
+            except RcloneError as exc:
+                if writer is not None:
+                    writer.abort()
+                uploader.delete_quietly(temporary)
+                logger.warning("gofile remote upload failed (%s)", exc.code)
+                raise GofileError(
+                    "gofile_upload_failed",
+                    f"Envoi de « {item.name} » vers la bibliothèque impossible.",
+                    "Réessayer plus tard ; vérifier l'espace et la connexion rclone",
+                ) from exc
             except (httpx.HTTPError, OSError) as exc:
                 if writer is not None:
                     writer.abort()
                 uploader.delete_quietly(temporary)
-                if attempt + 1 >= attempts:
+                attempt += 1
+                if attempt >= max_attempts:
                     logger.warning("gofile download failed (%s)", exc.__class__.__name__)
                     raise GofileError(
                         "gofile_download_failed",
                         f"Téléchargement de « {item.name} » impossible.",
                         "Réessayer plus tard",
                     ) from exc
-                self._sleep(float(attempt + 1))
+                self._sleep(_retry_delay(attempt))
 
 
 def _remove_quietly(path: str) -> None:
@@ -1417,6 +1671,8 @@ def run_gofile_import(
                     uploader=uploader,
                     on_chunk=on_chunk,
                     cancelled=cancelled,
+                    content_id=content_id,
+                    password=password or None,
                 )
             else:
                 active_client.download(item, destination, on_chunk=on_chunk, cancelled=cancelled)

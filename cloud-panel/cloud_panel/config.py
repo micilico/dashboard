@@ -171,3 +171,18 @@ GOFILE_PARALLEL_QUEUE_CHUNKS = max(
 GOFILE_PARALLEL_MIN_BYTES = max(
     0, int(os.getenv("CLOUD_PANEL_GOFILE_PARALLEL_MIN_BYTES", str(64 * 1024 * 1024)))
 )
+# Transient failures (429/5xx, network cuts) while streaming Gofile retry with
+# capped exponential backoff instead of aborting a multi-hour import. A shared
+# cooldown pauses every parallel worker after a retryable status.
+GOFILE_RETRY_MAX_ATTEMPTS = max(
+    1, int(os.getenv("CLOUD_PANEL_GOFILE_RETRY_MAX_ATTEMPTS", "20"))
+)
+GOFILE_RETRY_BACKOFF_SECONDS = max(
+    0.0, float(os.getenv("CLOUD_PANEL_GOFILE_RETRY_BACKOFF_SECONDS", "0.5"))
+)
+GOFILE_RETRY_MAX_BACKOFF_SECONDS = max(
+    0.0, float(os.getenv("CLOUD_PANEL_GOFILE_RETRY_MAX_BACKOFF_SECONDS", "30"))
+)
+GOFILE_RETRY_AFTER_MAX_SECONDS = max(
+    1.0, float(os.getenv("CLOUD_PANEL_GOFILE_RETRY_AFTER_MAX_SECONDS", "300"))
+)

@@ -536,6 +536,9 @@ pour alimenter le bouton « Réparer les fichiers manquants (N) ».
 | `CLOUD_PANEL_GOFILE_PARALLEL_STREAMS` | Mode `rclone` uniquement : nombre de connexions HTTP Range parallèles pour un même fichier (défaut 4, borné 1..8 ; 1 = flux unique). Le lien est sondé (`Range: bytes=0-0`) et retombe en flux unique si Gofile ignore Range |
 | `CLOUD_PANEL_GOFILE_PARALLEL_CHUNK_SIZE` / `CLOUD_PANEL_GOFILE_PARALLEL_QUEUE_CHUNKS` | Taille d'un bloc Range (défaut 32 Mio, min 256 Kio ; mesuré ~28 Mo/s à 32 Mio contre ~15 Mo/s à 8 Mio à cause de la latence de démarrage de chaque requête) et fenêtre de blocs réclamés non encore écrits (défaut 8, borné 1..64, toujours ≥ streams) : les workers récupèrent des blocs fixes en parallèle et le consommateur les écrit dans l'ordre ; mémoire bornée à (window + streams) × chunk (~384 Mio par défaut) |
 | `CLOUD_PANEL_GOFILE_PARALLEL_MIN_BYTES` | Taille minimale d'un fichier pour tenter le téléchargement segmenté (défaut 64 Mio) |
+| `CLOUD_PANEL_GOFILE_RETRY_MAX_ATTEMPTS` | Tentatives par bloc/flux sur 429/5xx ou coupure réseau avant d'abandonner l'import (défaut 20) |
+| `CLOUD_PANEL_GOFILE_RETRY_BACKOFF_SECONDS` / `CLOUD_PANEL_GOFILE_RETRY_MAX_BACKOFF_SECONDS` | Backoff exponentiel des retries Gofile, base 0,5 s plafonné à 30 s par défaut |
+| `CLOUD_PANEL_GOFILE_RETRY_AFTER_MAX_SECONDS` | Plafond appliqué à l'en-tête `Retry-After` honoré par les retries (défaut 300 s) |
 
 ### Prowlarr Panel (`prowlarr-panel/.env`)
 
